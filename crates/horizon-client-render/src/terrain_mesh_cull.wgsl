@@ -127,9 +127,9 @@ fn write_2d_mesh_dispatch(base_slot: u32, stride_slot: u32, total_slices: u32) {
         atomicStore(&indirect_state[stride_slot], 1u);
         return;
     }
-    let wg_x = min(total_slices, max_dim);
-    let raw_y = (total_slices + wg_x - 1u) / wg_x;
-    let max_y = min(max_dim, max(max_total / wg_x, 1u));
+    let wg_x = min(total_slices, min(max_dim, max_total));
+    let raw_y = ((total_slices - 1u) / wg_x) + 1u;
+    let max_y = min(max_dim, max_total / wg_x);
     let wg_y = min(raw_y, max_y);
     let clamped_total = min(total_slices, wg_x * wg_y);
     indirect_args[base_slot] = wg_x;
