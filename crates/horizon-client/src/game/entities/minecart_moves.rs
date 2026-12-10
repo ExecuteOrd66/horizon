@@ -51,22 +51,29 @@ impl Game<'_> {
             0.0,
             c.on_ground,
         ) {
-            c.fall_distance = self.vehicle_fall_reset(c.fall_distance, c.position, moved);
-            c.position = Vec3::new(
-                c.position.x + moved.x,
-                c.position.y + moved.y,
-                c.position.z + moved.z,
-            );
+            // `Entity.move`: a step cut short to under `sqrt(1e-7)` is dropped, as for items and
+            // TNT; a derailed cart that has nearly stopped on the ground stays put.
+            if horizon_client::entities::move_applies(delta, moved) {
+                c.fall_distance = self.vehicle_fall_reset(c.fall_distance, c.position, moved);
+                c.position = Vec3::new(
+                    c.position.x + moved.x,
+                    c.position.y + moved.y,
+                    c.position.z + moved.z,
+                );
+            }
             c.on_ground = delta.y < 0.0 && moved.y > delta.y;
+            // Entity.restituteMovementAfterCollisions: Mth.equal uses a
+            // 1e-5 tolerance on x/z (exact on y), so a tiny clip is not a
+            // collision. TNT carts use horizontalCollision to detonate.
             c.horizontal_collision =
-                (moved.x - delta.x).abs() > 1.0e-7 || (moved.z - delta.z).abs() > 1.0e-7;
-            if (moved.x - delta.x).abs() > 1.0e-7 {
+                (moved.x - delta.x).abs() >= 1.0e-5 || (moved.z - delta.z).abs() >= 1.0e-5;
+            if (moved.x - delta.x).abs() >= 1.0e-5 {
                 c.velocity.x = 0.0;
             }
-            if (moved.z - delta.z).abs() > 1.0e-7 {
+            if (moved.z - delta.z).abs() >= 1.0e-5 {
                 c.velocity.z = 0.0;
             }
-            if (moved.y - delta.y).abs() > 1.0e-7 {
+            if moved.y != delta.y {
                 c.velocity.y = 0.0;
             }
             // Entity.checkFallDamage: the move's drop counts (not in water, as of

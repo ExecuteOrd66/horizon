@@ -1,6 +1,6 @@
 //! `WanderingTraderSpawner`: every 1200 ticks the spawn delay counts down;
-//! when it runs out a trader may appear near the player (or the nearest
-//! bell), bringing two llamas on leads, and wanders off after two days.
+//! when it runs out a trader may appear near the player (or the first
+//! meeting POI within 48 blocks), bringing two llamas on leads, and wanders off after two days.
 use super::{Dim, Game, creatures::Creatures};
 use horizon_client::save::{read_dat, write_dat};
 use horizon_gameplay::wandering_trader::TraderLevel;
@@ -66,18 +66,14 @@ impl Game<'_> {
     fn find_trader_spawn_near(&mut self, reference: [i32; 3], radius: i32) -> Option<[i32; 3]> {
         horizon_gameplay::wandering_trader::find_spawn_near(self, reference, radius)
     }
-    /// `hasEnoughSpace`: no collision in the 2 by 3 by 2 box.
+    /// `hasEnoughSpace`: no collision shape in the 2 by 3 by 2 box.
     fn trader_has_space(&self, pos: [i32; 3]) -> bool {
-        horizon_gameplay::wandering_trader::has_space(&self.world, self.res.facts(), pos)
+        horizon_gameplay::wandering_trader::has_space(&self.world, self.collision, pos)
     }
-    /// The closest bell (`PoiTypes.MEETING`) within `range` blocks.
+    /// `PoiManager.find` of a bell (`PoiTypes.MEETING`) within `range` blocks: the first in
+    /// chunk order inside the sphere, not the closest.
     fn nearest_bell(&self, from: [i32; 3], range: i32) -> Option<[i32; 3]> {
-        horizon_gameplay::wandering_trader::nearest_bell(
-            &self.world,
-            self.res.facts(),
-            from,
-            range,
-        )
+        horizon_gameplay::wandering_trader::nearest_bell(&self.world, self.res.facts(), from, range)
     }
 }
 
@@ -98,3 +94,7 @@ impl TraderLevel for Game<'_> {
         Game::nearest_bell(self, from, range)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/wandering_trader_tests.rs"]
+mod wandering_trader_tests;

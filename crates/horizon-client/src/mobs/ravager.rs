@@ -61,12 +61,7 @@ pub fn on_attack(m: &mut Mob, events: &mut Vec<MobEvent>) {
         event: 4,
         at: [m.position.x, m.position.y, m.position.z],
     });
-    events.push(MobEvent::Sound(
-        "entity.ravager.attack",
-        [m.position.x, m.position.y, m.position.z],
-        1.0,
-        1.0,
-    ));
+    events.extend(m.play_sound("entity.ravager.attack", 1.0, 1.0));
 }
 /// `Ravager.blockedByItem`: a raised shield stuns it half the time (else
 /// flings the defender); returns whether it was stunned.
@@ -82,12 +77,7 @@ pub fn blocked(m: &mut Mob, events: &mut Vec<MobEvent>) -> bool {
             event: 39,
             at: [m.position.x, m.position.y, m.position.z],
         });
-        events.push(MobEvent::Sound(
-            "entity.ravager.stunned",
-            [m.position.x, m.position.y, m.position.z],
-            1.0,
-            1.0,
-        ));
+        events.extend(m.play_sound("entity.ravager.stunned", 1.0, 1.0));
         true
     } else {
         false
@@ -190,23 +180,21 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         if m.random.next_int_bound(6).unwrap_or(1) == 0 {
             let yaw = m.body_yaw.to_radians();
             let width = f64::from(m.width());
-            events.push(MobEvent::Particles {
-                kind: "entity_effect",
+            // Ravager.stunEffect: two nextDouble jitters and the dark grey
+            // ENTITY_EFFECT colour, both part of the mob's random stream.
+            let jx = m.random.next_double();
+            let jz = m.random.next_double();
+            events.push(MobEvent::ParticleColored {
                 at: [
-                    m.position.x - width * f64::from(yaw.msin()),
+                    m.position.x - width * f64::from(yaw.msin()) + jx * 0.6 - 0.3,
                     m.position.y + f64::from(m.height()) - 0.3,
-                    m.position.z + width * f64::from(yaw.mcos()),
+                    m.position.z + width * f64::from(yaw.mcos()) + jz * 0.6 - 0.3,
                 ],
-                count: 0,
+                color: [0.49803922, 0.5137255, 0.57254905],
             });
         }
         if m.extra.counter2 == 0 {
-            events.push(MobEvent::Sound(
-                "entity.ravager.roar",
-                [m.position.x, m.position.y, m.position.z],
-                1.0,
-                1.0,
-            ));
+            events.extend(m.play_sound("entity.ravager.roar", 1.0, 1.0));
             m.extra.anim_ticks = 20;
         }
     }
@@ -255,7 +243,13 @@ fn roar(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         && p.alive
         && p.bounds.intersects(area)
     {
-        events.push(w.route_player_event(MobEvent::AttackPlayer(6.0, from)));
+        // `hurtServer(mobAttack(this), 6)` and no `doPostAttackEffects`: no Thorns.
+        events.push(w.route_player_event(MobEvent::DamagePlayer {
+            amount: 6.0,
+            from,
+            kind: "minecraft:mob_attack",
+            attack: false,
+        }));
         events.push(w.route_player_event(MobEvent::Push {
             target: Who::Player,
             velocity: fling(p.position),

@@ -12,6 +12,39 @@ mod nested_worker;
 mod calls;
 
 #[test]
+fn wasm_clipboard_imports_are_denied_without_a_host() {
+    use crate::boundary::{import_by_name, import_name};
+
+    let read = import_name("ClientHost", "clipboard_text").unwrap();
+    let write = import_name("ClientHost", "set_clipboard_text").unwrap();
+    let mut cx = Cx::default();
+    let mut reply = Writer::new();
+
+    // SAFETY: the context is live and exclusively borrowed. It has no native frame,
+    // so a regression that tries to acquire a clipboard-capable host will fail here.
+    unsafe { serve(import_by_name(read).unwrap(), &mut cx, &[], &mut reply) }.unwrap();
+    assert_eq!(
+        Reader::decode::<Option<String>>(reply.bytes()).unwrap(),
+        None
+    );
+
+    let mut input = Writer::new();
+    input.put("sample");
+    reply.clear();
+    // SAFETY: same live context, and input and reply use separate buffers.
+    unsafe {
+        serve(
+            import_by_name(write).unwrap(),
+            &mut cx,
+            input.bytes(),
+            &mut reply,
+        )
+    }
+    .unwrap();
+    assert!(!Reader::decode::<bool>(reply.bytes()).unwrap());
+}
+
+#[test]
 fn released_queue_empty_fast_path_does_not_wait_for_its_mutex() {
     let releases = Arc::new(Releases::<Id>::default());
     let guard = releases.entries.lock().unwrap();
@@ -327,6 +360,34 @@ fn guest_panic_text_is_logged_with_mod_id_and_no_reply() {
                 .count(),
             1
         );
+    })
+}
+
+#[test]
+fn an_oversized_guest_log_line_is_cut_before_it_is_copied() {
+    crate::test_stack::on_guest_stack(|| {
+        capture_logs();
+        let module = module(&format!(
+            "i32.const {} local.get 1 local.get 2 i32.const -1 i32.const 0 call $host i32.const 0 i32.ne if unreachable end i64.const 0",
+            mod_api::wire::HOST_LOG
+        ));
+        let long = "x".repeat(50_000);
+        let answer = module.call(
+            CallClass::Hook,
+            Frame::default(),
+            0,
+            None,
+            |w| w.put(&format!("oversized-log-line {long}")),
+            |r| r.take::<()>(),
+        );
+        assert_eq!(answer, Some(()));
+        let messages = CAPTURE.0.lock().unwrap();
+        let line = messages
+            .iter()
+            .find(|message| message.starts_with("wasm mod test: oversized-log-line "))
+            .expect("the line is still logged");
+        assert!(line.len() < 5000, "{} bytes", line.len());
+        assert!(line.ends_with("(truncated)"));
     })
 }
 
@@ -786,34 +847,6 @@ fn layout_mismatch_is_a_mods_page_refusal() {
         assert!(refusal.to_string().contains("rebuild it"), "{refusal}");
     })
 }
-#[test]
-fn point_record_layout_mismatch_is_refused() {
-    crate::test_stack::on_guest_stack(|| {
-        let bytes = wat::parse_str(format!(
-            r#"(module (@custom "dylink.0" "\01\04\00\00\00\00")
-        (func (export "horizon_layout") (result i64) i64.const {})
-        (func (export "horizon_layout_ext") (result i64) i64.const {})
-        (func (export "horizon_in") (param i32) (result i32) i32.const 0)
-        (func (export "horizon_hook") (param i32) (result i64) i64.const 0))"#,
-            *mod_api::wire::LAYOUT,
-            mod_points::POINT_LAYOUT ^ 1
-        ))
-        .unwrap();
-        let refusal = WasmMod::instantiate(
-            &engine().unwrap(),
-            DEFAULT_GROUP_MEMORY_MIB,
-            &[Member {
-                name: "points",
-                module: &bytes,
-            }],
-            None,
-        )
-        .err()
-        .unwrap();
-        assert!(matches!(refusal, Refusal::PointLayout { .. }));
-    })
-}
-
 #[test]
 fn callback_borrows_only_the_lent_context_and_restores_depth() {
     crate::test_stack::on_guest_stack(|| {

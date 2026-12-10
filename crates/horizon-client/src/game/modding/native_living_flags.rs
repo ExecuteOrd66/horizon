@@ -335,25 +335,46 @@ impl Game<'_> {
         };
         let mut world = FlagClimbing {
             world: &self.world,
+            cached_shapes: self.collision.cached_shapes(),
             context: &self.loop_context,
             entity: living.id(),
             position: BlockPos::containing(position),
             spectator,
             gliding,
         };
-        Some(climbing::on_climbable(&mut world, &self.motion.climbing).unwrap_or(false))
+        Some(climbing::on_climbable(&mut world, self.world_climbing()).unwrap_or(false))
+    }
+    /// `Player.onClimbable` at the current player's feet (never while flying).
+    pub(super) fn player_on_climbable(&self) -> bool {
+        let Some(p) = self.player.as_ref() else {
+            return false;
+        };
+        if p.flying {
+            return false;
+        }
+        let mut world = FlagClimbing {
+            world: &self.world,
+            cached_shapes: self.collision.cached_shapes(),
+            context: &self.loop_context,
+            entity: self.native_acting_entity(),
+            position: BlockPos::containing(p.position),
+            spectator: p.spectator,
+            gliding: p.fall_flying,
+        };
+        climbing::on_climbable(&mut world, &self.motion.climbing).unwrap_or(false)
     }
     /// The climbing decision for a mob currently lent out of the game's list.
     pub(super) fn native_mob_is_climbing(&self, mob: &horizon_client::mobs::Mob) -> bool {
         let mut world = FlagClimbing {
             world: &self.world,
+            cached_shapes: self.collision.cached_shapes(),
             context: &self.loop_context,
             entity: mob.id,
             position: BlockPos::containing(mob.position),
             spectator: false,
             gliding: mob.extra.fall_flying,
         };
-        climbing::on_climbable(&mut world, &self.motion.climbing).unwrap_or(false)
+        climbing::on_climbable(&mut world, self.world_climbing()).unwrap_or(false)
     }
 
     /// Whether the entity is a baby (`LivingEntity.isBaby`): a mob answers
@@ -379,6 +400,7 @@ impl Game<'_> {
 /// walks the level the flag's entity stands in, at its feet.
 struct FlagClimbing<'a> {
     world: &'a horizon_client::world::World,
+    cached_shapes: &'a horizon_world::collision::CachedCollisionRegistry<'a>,
     context: &'a horizon_world::native_load_context::LoopContext,
     entity: u32,
     position: BlockPos,
@@ -405,7 +427,7 @@ impl ClimbingWorld for FlagClimbing<'_> {
     }
     fn set_last_climbable_position(&mut self, _: BlockPos) {}
     fn adjust_ladder(&mut self, position: BlockPos, state: BlockStateId, tagged: bool) -> bool {
-        let mut ladder = tagged;
+        let mut ladder = tagged || self.cached_shapes.is_scaffolding_collision(state);
         horizon_client::motion::native_is_ladder(
             self.context,
             self.entity,

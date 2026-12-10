@@ -109,6 +109,39 @@ fn cpu(records: &[Record]) -> Vec<&Record> {
     records.iter().filter(|r| r.kind == Kind::Cpu).collect()
 }
 
+#[test]
+fn cpu_rate_uses_cpu_time_and_counts_signals_even_when_the_ring_is_full() {
+    let (ready, wait) = mpsc::channel();
+    let (go, start) = mpsc::channel::<()>();
+    let worker = thread::spawn(move || {
+        assert!(sampled_thread("t-rate"));
+        ready.send(()).unwrap();
+        start.recv().unwrap();
+        on_deep_stack(|| {
+            spin_known(150);
+            thread::sleep(Duration::from_millis(150));
+            spin_known(150);
+        });
+    });
+    wait.recv().unwrap();
+    let session = start_session(
+        Config {
+            hz: 100,
+            ring_samples: 1,
+            wall: true,
+            ..COPY_1K
+        },
+        "t-rate",
+    );
+    go.send(()).unwrap();
+    worker.join().unwrap();
+    let stats = session.stop(|_, _| {});
+    // 100 Hz is below the CPU-timer ceiling of both the 250 Hz and 1 kHz kernels.
+    // Sleeping and wall samples must not dilute or inflate the rate, nor must lost records.
+    assert!((75.0..=125.0).contains(&stats.cpu_hz.unwrap()), "{stats:?}");
+    assert!(stats.dropped > stats.samples, "{stats:?}");
+}
+
 fn busy_function_is_in_its_threads_samples(name: &'static str, config: Config) {
     first_passing_run(|| {
         let (records, stats, ()) = sampled(name, config, || spin_known(200));
@@ -511,4 +544,41 @@ fn a_spinning_thread_has_wall_samples_that_are_running() {
             format!("the CPU timer sampled too: {stats:?}")
         })
     });
+}
+
+/// Set in the child process `a_zero_rt_time_limit_refuses_cpu_timers_instead_of_killing` starts.
+const ZERO_RT_TIME_CHILD: &str = "HORIZON_TEST_ZERO_RT_TIME_CHILD";
+
+#[test]
+#[ignore = "daily"]
+fn a_zero_rt_time_limit_refuses_cpu_timers_instead_of_killing() {
+    if std::env::var_os(ZERO_RT_TIME_CHILD).is_some() {
+        // An unprivileged process cannot raise a lowered hard limit again, so this runs in its own process.
+        let zero = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: zero is a live, initialised rlimit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &zero) }, 0);
+        assert!(sampled_thread("t-rttime"));
+        let started = start(HZ_1K, |n| n == "t-rttime");
+        // Before the fix the kernel killed the process here, at the timer's first expiry.
+        spin_known(50);
+        assert_eq!(
+            started.err().map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sampler::tests::a_zero_rt_time_limit_refuses_cpu_timers_instead_of_killing",
+            "--include-ignored",
+            "--test-threads=1",
+        ])
+        .env(ZERO_RT_TIME_CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child process ended with {status}");
 }

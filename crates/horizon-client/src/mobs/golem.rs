@@ -454,12 +454,9 @@ pub fn iron_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
             amount,
             source: super::Damage::mob(m.id, from),
         }));
-    cx.events.push(MobEvent::Sound(
-        "entity.iron_golem.attack",
-        m.center(),
-        1.0,
-        1.0,
-    ));
+    // IronGolem.doHurtTarget: `playSound(IRON_GOLEM_ATTACK, 1, 1)`.
+    cx.events
+        .extend(m.play_sound("entity.iron_golem.attack", 1.0, 1.0));
 }
 /// `Level.broadcastEntityEvent` for an iron golem (guests run `client_event`).
 fn entity_event(m: &Mob, event: i8, cx: &mut Cx) {
@@ -580,12 +577,8 @@ fn snowball_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     p.shoot_own([xd, yd + yo - start.y, zd], 1.6, 12.0);
     cx.events.push(MobEvent::Projectile(p));
     let pitch = 0.4 / (m.random.next_float() * 0.4 + 0.8);
-    cx.events.push(MobEvent::Sound(
-        "entity.snow_golem.shoot",
-        m.center(),
-        1.0,
-        pitch,
-    ));
+    cx.events
+        .extend(m.play_sound("entity.snow_golem.shoot", 1.0, pitch));
 }
 /// `SnowGolem.aiStep`: melting in hot biomes, the snow trail.
 pub fn snow_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
@@ -1002,7 +995,8 @@ mod tests {
     }
 
     /// The golems' target predicates test `instanceof Enemy`: the zombie
-    /// horse and camel husk share the monster category but are not `Enemy`.
+    /// horse, camel husk and sulfur cube share the monster category but are
+    /// not `Enemy`.
     #[test]
     fn mounts_in_the_monster_category_are_not_golem_prey() {
         let prey = |sp| {
@@ -1016,6 +1010,7 @@ mod tests {
         assert!(!prey(Species::Creeper));
         assert!(!prey(Species::ZombieHorse));
         assert!(!prey(Species::CamelHusk));
+        assert!(!prey(Species::SulfurCube));
     }
 
     /// `IronGolem.canAttack` refuses creepers, and `HurtByTargetGoal.canUse`
@@ -1274,6 +1269,23 @@ mod crack_sound_tests {
         other.absorption = 4.0;
         other.damage(level, 1.5, Damage::of(crate::mobs::DamageKind::Generic));
         assert_eq!(other.dealt_absorbed, 0);
+    }
+    /// `LivingEntity.getDamageAfterMagicAbsorb`: what Resistance takes off a player's hit is
+    /// credited in tenths; another attacker's hit credits nothing.
+    #[test]
+    fn player_hit_credits_dealt_resisted() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let mut m = golem();
+        // Resistance II takes 40%: 4 of a 10 hit.
+        m.add_effect("minecraft:resistance", 600, 1);
+        assert!(m.damage(level, 10.0, Damage::player([0.0, 0.0, 1.0])));
+        assert_eq!(m.dealt_resisted, 40);
+        assert_eq!(m.health, 94.0);
+        let mut other = golem();
+        other.add_effect("minecraft:resistance", 600, 1);
+        other.damage(level, 10.0, Damage::of(crate::mobs::DamageKind::Generic));
+        assert_eq!(other.dealt_resisted, 0);
     }
     /// One hit of `amount` past the golem's hurt frames: how often it played
     /// `entity.iron_golem.damage`.

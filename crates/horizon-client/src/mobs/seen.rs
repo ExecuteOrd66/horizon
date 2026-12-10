@@ -58,6 +58,9 @@ pub struct Seen {
     pub hurt_by: Option<(Who, i32)>,
     /// `Entity.isInvisible`: the flag, or the invisibility effect.
     pub invisible: bool,
+    /// Whether other mobs' target selection may pick it: false once a mod switched it off
+    /// (`BehaviourFlags::untargetable`).
+    pub targetable: bool,
     /// What decides how visible it is to a mob that looks for it.
     pub cover: visibility::Cover,
     /// `PathfinderMob.isPanicking`: a running panic goal or the brain's
@@ -117,6 +120,9 @@ pub struct Seen {
     pub huntable: bool,
     /// A happy ghast's `isOnStillTimeout` (a player on its back holds it).
     pub still: bool,
+    /// `Armadillo.isScared`: rolling, rolled up or unrolling (spiders avoid
+    /// only an armadillo that isn't).
+    pub armadillo_scared: bool,
     /// `Entity.isVehicle`: something rides it.
     pub carrying: bool,
     /// Pushes given or taken so far this tick, while the collision cap is on.

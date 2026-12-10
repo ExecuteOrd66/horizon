@@ -104,7 +104,7 @@ impl FinalizeLevel for LaneFinalize<'_, '_> {
         .collect()
     }
     fn moon_phase(&self, _: [i32; 3]) -> usize {
-        (self.l.w.day_time.div_euclid(24000).rem_euclid(8)) as usize
+        self.l.w.dimension_type.moon_phase(self.l.w.day_time)
     }
     fn spawning_monsters(&self) -> bool {
         self.l.host.spawning_monsters
@@ -183,7 +183,11 @@ impl Level<'_, NoGame> {
         } else {
             self.group.borrow().clone()
         };
-        let difficulty = local_difficulty_in(self.w.world, r.position);
+        let difficulty = super::super::creatures::local_difficulty_in(
+            self.w.world,
+            self.w.dimension_type,
+            r.position,
+        );
         let mut level = LaneFinalize {
             l: self,
             rides: Vec::new(),
@@ -216,7 +220,11 @@ impl Level<'_, NoGame> {
                 school,
                 cluster_size: None,
             },
-            Made { mob, created, rides },
+            Made {
+                mob,
+                created,
+                rides,
+            },
         ))
     }
 }
@@ -247,8 +255,9 @@ pub(super) fn propose(
         (level.nearest.len() > PLAYERS_SCANNED).then(|| PlayerSquares::new(&level.nearest));
     let rebuild = prep::hookless(&level.w);
     let game_time = level.w.game_time;
-    let (host, players, nearest, costed) =
-        (&level.host, &level.players, &level.nearest, &level.costed);
+    // Listed here, once, for every lane (a lazy list is not shared between threads).
+    let (players, nearest): (&Vec<LevelPlayer>, &Vec<[f64; 3]>) = (&level.players, &level.nearest);
+    let (host, costed) = (&level.host, &level.costed);
     let attempts = AtomicU64::new(0);
     let part = |part: &[(i32, i32)], out: &mut Vec<Pack<Made>>| {
         let lane_level = Level {
@@ -258,8 +267,8 @@ pub(super) fn propose(
             shared_squares: squares.as_ref(),
             shared_chickens: Some(&chickens),
             w: rebuild(),
-            players: players.clone(),
-            nearest: nearest.clone(),
+            players: super::ready_list(players.clone()),
+            nearest: super::ready_list(nearest.clone()),
             player_squares: Default::default(),
             pending: Default::default(),
             pending_ids: Default::default(),

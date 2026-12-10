@@ -7,6 +7,8 @@ mod item_fallthrough_tests;
 mod item_used_on_block_tests;
 #[path = "predicted_use_tests.rs"]
 mod predicted_use_tests;
+#[path = "primed_tnt_crosshair_tests.rs"]
+mod primed_tnt_crosshair_tests;
 #[path = "use_item_hand_tests.rs"]
 mod use_item_hand_tests;
 #[path = "use_item_result_tests.rs"]
@@ -281,6 +283,39 @@ impl ItemPart for Observer {
 fn with_interaction_game(client: bool, test: impl FnOnce(&mut Game<'_>)) {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     with_interaction_game_at(client, root, test);
+}
+
+#[test]
+#[ignore = "daily"]
+fn changing_terrain_distances_keeps_resident_sections() {
+    with_interaction_game(true, |game| {
+        game.remote.as_mut().unwrap().view_distance = 8;
+        game.streaming
+            .insert_remote(&mut game.world, Chunk::empty(0, 0));
+
+        game.settings.render_distance = 6;
+        game.apply_settings();
+        game.world.dirty_sections.clear();
+
+        game.settings.render_distance = 12;
+        game.apply_settings();
+        assert_eq!(game.streaming.radius, 9);
+        assert!(game.world.dirty_sections.is_empty());
+
+        game.settings.render_distance = 5;
+        game.apply_settings();
+        assert_eq!(game.streaming.radius, 5);
+        assert!(game.world.dirty_sections.is_empty());
+
+        game.settings.horizon.lod_distance = 32;
+        game.apply_settings();
+        assert_eq!(game.streaming.radius, 5);
+        assert!(game.world.dirty_sections.is_empty());
+
+        game.settings.smooth_lighting = !game.settings.smooth_lighting;
+        game.apply_settings();
+        assert!(!game.world.dirty_sections.is_empty());
+    });
 }
 
 fn with_interaction_game_at(
@@ -1747,7 +1782,11 @@ fn resource_gated_unknown_held_item_forced_use_predicts_pass_without_a_swing() {
                 let stack = ItemStack::new("minecraft:pig_spawn_egg", 2);
                 assert!(mod_api::__private::item_key(&stack.item).is_some());
                 let mut items = game.items().clone();
-                assert!(items.items.remove(&stack.item).is_some());
+                assert!(
+                    Arc::make_mut(&mut items.items)
+                        .remove(&stack.item)
+                        .is_some()
+                );
                 game.server_items = Some(Arc::new(items));
                 assert!(game.items().get(&stack.item).is_none());
                 game.inventory[game.selected] = Some(stack.clone());

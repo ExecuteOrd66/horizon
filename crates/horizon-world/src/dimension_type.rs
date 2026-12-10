@@ -6,6 +6,7 @@ use std::sync::{LazyLock, RwLock};
 use horizon_core::level_key::LevelKey;
 use serde_json::Value;
 
+use crate::environment_attributes::{Entry, Value as AttributeValue, attribute};
 use crate::worldgen::overrides::LevelHeight;
 use crate::worldgen::value_provider::IntProvider;
 
@@ -99,6 +100,9 @@ impl BedRule {
         })
     }
 }
+
+/// `DimensionType.MOON_BRIGHTNESS_PER_PHASE`, by `MoonPhase.index()`.
+pub const MOON_BRIGHTNESS_PER_PHASE: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
 
 /// A dimension type, with the gameplay attributes `EnvironmentAttributes` defaults fill in.
 #[derive(Clone, Debug)]
@@ -315,6 +319,41 @@ impl DimensionFacts {
         &VANILLA[0]
     }
 
+    /// `EnvironmentAttributeMap.Entry.createCodec`: the dimension layer applies its entries to
+    /// the attribute defaults. An omitted entry leaves Horizon's inherited fact untouched.
+    fn cloud_attributes(attributes: &Value, height: f32, alpha: f32) -> Result<(f32, f32), String> {
+        let parse = |id: &str, inherited: AttributeValue| -> Result<AttributeValue, String> {
+            let entry = attributes
+                .get(id)
+                .or_else(|| attributes.get(id.strip_prefix("minecraft:")?));
+            let Some(entry) = entry.filter(|entry| !entry.is_null()) else {
+                return Ok(inherited);
+            };
+            let attribute = attribute(id).ok_or_else(|| format!("{id} is not registered"))?;
+            let default = attribute
+                .default_value()
+                .expect("cloud attributes have registered defaults");
+            Ok(Entry::parse(attribute, entry)
+                .map_err(|e| format!("{id}: {e}"))?
+                .apply(&default))
+        };
+        let AttributeValue::Float(height) = parse(
+            "minecraft:visual/cloud_height",
+            AttributeValue::Float(height),
+        )?
+        else {
+            unreachable!("cloud height is a float")
+        };
+        let AttributeValue::Argb(color) = parse(
+            "minecraft:visual/cloud_color",
+            AttributeValue::Argb([0.0, 0.0, 0.0, alpha]),
+        )?
+        else {
+            unreachable!("cloud color is ARGB")
+        };
+        Ok((height, color[3]))
+    }
+
     /// Reads a dimension type's JSON; `timeline_tag` expands a timeline tag id to its timelines.
     pub fn from_json(
         id: &str,
@@ -328,23 +367,7 @@ impl DimensionFacts {
         let attributes = &json["attributes"];
         let attribute = |k: &str| &attributes[format!("minecraft:gameplay/{k}")];
         let bool_attr = |k: &str, default: bool| attribute(k).as_bool().unwrap_or(default);
-        // `EnvironmentAttributes.CLOUD_HEIGHT` and `CLOUD_COLOR`, the two visual
-        // attributes `Entity.isInClouds` reads.
-        let visual = |k: &str| &attributes[format!("minecraft:visual/{k}")];
-        let cloud_height = visual("cloud_height").as_f64().unwrap_or(192.33) as f32;
-        let cloud_color_alpha = match visual("cloud_color") {
-            Value::Null => 0.0,
-            v => {
-                let attribute = crate::environment_attributes::attribute("visual/cloud_color")
-                    .ok_or("visual/cloud_color is not registered")?;
-                match crate::environment_attributes::Entry::parse(attribute, v)?
-                    .apply(&crate::environment_attributes::Value::Argb([0.0; 4]))
-                {
-                    crate::environment_attributes::Value::Argb(c) => c[3],
-                    _ => 0.0,
-                }
-            }
-        };
+        let (cloud_height, cloud_color_alpha) = Self::cloud_attributes(attributes, 192.33, 0.0)?;
         let bed = |k: &str, default: BedRule| match attribute(k) {
             Value::Null => Ok(default),
             v => BedRule::from_json(v),
@@ -516,6 +539,8 @@ impl DimensionFacts {
         if let Some(v) = attribute("sky_light_level").as_f64() {
             out.sky_light_level = v as f32;
         }
+        (out.cloud_height, out.cloud_color_alpha) =
+            Self::cloud_attributes(attributes, base.cloud_height, base.cloud_color_alpha)?;
         for (key, rule) in [
             ("bed_rule", &mut out.bed_rule),
             ("straw_bed_rule", &mut out.straw_bed_rule),
@@ -535,6 +560,22 @@ impl DimensionFacts {
     /// (`DimensionType.java:89`, the float widened). Inside it the ratio of two scales is finite.
     pub fn valid_coordinate_scale(scale: f64) -> bool {
         (f64::from(1.0e-5_f32)..=3.0e7).contains(&scale)
+    }
+
+    /// `EnvironmentAttributes.MOON_PHASE`'s index at the overworld clock's `total`
+    /// ticks: the `minecraft:moon` timeline's keyframes (`MoonPhase.startTick`), or
+    /// `FULL_MOON` where the dimension's timelines do not have it, as in the Nether
+    /// and the End, where the attribute keeps its default.
+    pub fn moon_phase(&self, total: i64) -> usize {
+        if !self.has_timeline("minecraft:moon") {
+            return 0;
+        }
+        total.div_euclid(24_000).rem_euclid(8) as usize
+    }
+
+    /// `ServerLevel.getMoonBrightness`.
+    pub fn moon_brightness(&self, total: i64) -> f32 {
+        MOON_BRIGHTNESS_PER_PHASE[self.moon_phase(total)]
     }
 
     /// `DimensionType.getTeleportationScale`.
@@ -622,6 +663,28 @@ mod tests {
             "minecraft:overworld"
         );
         assert!(DimensionFacts::vanilla("example:sky").is_none());
+    }
+
+    #[test]
+    fn only_the_overworld_timelines_carry_a_moon() {
+        let facts = |id: &str| DimensionFacts::vanilla(id).expect(id);
+        // The `minecraft:moon` timeline's keyframes: `MoonPhase.startTick`, every
+        // 24000 ticks of the overworld clock, over a period of eight phases.
+        let overworld = facts("minecraft:overworld");
+        assert_eq!(overworld.moon_phase(0), 0);
+        assert_eq!(overworld.moon_phase(24_000), 1);
+        assert_eq!(overworld.moon_phase(102_000), 4);
+        assert_eq!(overworld.moon_phase(191_999), 7);
+        assert_eq!(overworld.moon_phase(192_000), 0);
+        assert_eq!(overworld.moon_brightness(102_000), 0.0);
+        // `#minecraft:in_nether` and `#minecraft:in_end` hold only
+        // `#minecraft:universal`: `visual/moon_phase` keeps its `FULL_MOON` default.
+        for id in ["minecraft:the_nether", "minecraft:the_end"] {
+            for total in [0, 102_000, 4 * 24_000 + 1] {
+                assert_eq!(facts(id).moon_phase(total), 0, "{id} at {total}");
+                assert_eq!(facts(id).moon_brightness(total), 1.0, "{id} at {total}");
+            }
+        }
     }
 
     #[test]

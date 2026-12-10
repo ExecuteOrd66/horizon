@@ -395,12 +395,12 @@ pub(crate) fn closest<'s>(old: &Surface, new: &'s Surface, id: &str) -> Option<R
 
 /// What moving the pin from the build the mod is pinned to to `to` (the current Nightly when
 /// `None`) breaks in this mod, item by item with the lines that use it; printed before `update`
-/// repins. A mod made for exactly one build is only named.
+/// repins: the build reported. A mod made for exactly one build is only named.
 pub(crate) fn update_report(
     entry: ChildEntry,
     root: &Path,
     to: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let manifest =
         std::fs::read_to_string(root.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
     let name = display_name(&manifest)?;
@@ -411,7 +411,7 @@ pub(crate) fn update_report(
     let table: toml::Table = toml::from_str(&manifest).map_err(|e| format!("{MANIFEST}: {e}"))?;
     if mod_source::mod_uses::exact(&table).is_some() {
         exact_line();
-        return Ok(());
+        return Ok(None);
     }
     let old = ensure_sdk(root)?;
     let old_surface = surface_of(&old)?;
@@ -419,7 +419,7 @@ pub(crate) fn update_report(
         Scanned::Uses(uses) => uses,
         Scanned::Exact(_) => {
             exact_line();
-            return Ok(());
+            return Ok(None);
         }
         Scanned::Unread(why) => return Err(why),
     };
@@ -430,7 +430,7 @@ pub(crate) fn update_report(
         "{}",
         report(&name, &old, &new, &uses, &old_surface, &new_surface, &notes)
     );
-    Ok(())
+    Ok(Some(new.build))
 }
 
 /// The change notes `sdk`'s `sdk.json` carries (`surface.notes`): those of the changes since the
@@ -515,7 +515,7 @@ fn report(
 pub(crate) fn check_mod(entry: ChildEntry, args: &[String]) -> Result<(), String> {
     let root = Path::new(".");
     let package = Package::read(root)?;
-    package.directory_files(root)?;
+    let cargo_toml = package.directory_files(root)?.remove("Cargo.toml");
     let code = package.manifest.native.is_some() || package.manifest.wasm.is_some();
     if !code {
         println!("{}: the package rules hold.", package.manifest.name);
@@ -537,7 +537,7 @@ pub(crate) fn check_mod(entry: ChildEntry, args: &[String]) -> Result<(), String
             return Err(format!("cargo check for {on} failed"));
         }
     }
-    match uses_table::scan(entry, root, &surface)? {
+    let uses = match uses_table::scan(entry, root, &surface)? {
         Scanned::Uses(uses) => {
             print!(
                 "{}",
@@ -546,14 +546,33 @@ pub(crate) fn check_mod(entry: ChildEntry, args: &[String]) -> Result<(), String
             if args.iter().any(|a| a == "--uses") {
                 print!("{}", uses_table::list(&uses));
             }
+            if package.manifest.native.is_some() && crate::sdk_fetch::game_tree(root)?.is_none() {
+                Ok(Some(uses.table(sdk.build).to_json()))
+            } else {
+                Ok(None)
+            }
         }
-        Scanned::Exact(_) => println!(
-            "{} is made for exactly one build ({}); it has no uses table.",
-            package.manifest.name, sdk.name
-        ),
-        Scanned::Unread(why) => return Err(why),
+        Scanned::Exact(_) => {
+            println!(
+                "{} is made for exactly one build ({}); it has no uses table.",
+                package.manifest.name, sdk.name
+            );
+            Ok(None)
+        }
+        Scanned::Unread(why) => Err(why),
+    };
+    if let Some(hint) = uses_table::compatibility_hint(
+        &package.manifest,
+        cargo_toml.as_deref(),
+        Ok(uses
+            .as_ref()
+            .ok()
+            .and_then(Option::as_deref)
+            .map(str::as_bytes)),
+    ) {
+        eprintln!("{hint}");
     }
-    Ok(())
+    uses.map(|_| ())
 }
 
 #[cfg(test)]

@@ -409,7 +409,7 @@ fn player_set_velocity_replaces_a_guests_motion() {
         }
         let a = game.player(12).unwrap();
         let b = game.player(13).unwrap();
-        let velocity =|game: &super::Game<'_>, conn| {
+        let velocity = |game: &super::Game<'_>, conn| {
             let guest = game.lan.as_ref().unwrap().hub.guest(conn).unwrap();
             guest.motion.as_ref().unwrap().velocity
         };
@@ -438,11 +438,9 @@ fn player_set_velocity_replaces_a_guests_motion() {
 #[test]
 #[ignore = "daily"]
 fn another_guests_services_work_during_a_turn() {
-    use super::{
-        commands::Target,
-        native_inventories::NativeInventoryKind::{Ender, Player},
-    };
+    use super::{api_values::TryIntoApi, commands::Target};
     use horizon_client::{advancements as adv, command::args::Selector, items::ItemStack};
+    use mod_api::PlayerInventoryKind::{Ender, Player};
     use mod_api::{CriterionContext, CriterionTest, CriterionTestError, TriggerCriterionError};
 
     struct Accept;
@@ -495,16 +493,24 @@ fn another_guests_services_work_during_a_turn() {
                 }),
                 [Target::Player]
             );
-            assert!(game.native_inventory(12, Player).is_err());
+            assert!(game.server_player_inventory(12, Player).is_err());
+            let stone = stone.clone().try_into_api().unwrap();
             assert_eq!(
-                game.native_inventory(13, Player).unwrap().slots[0],
+                game.server_player_inventory(13, Player).unwrap().slots[0],
                 Some(stone.clone())
             );
-            game.native_move_stack((13, Player, 0), &stone, (13, Ender))
-                .unwrap();
-            assert_eq!(game.native_inventory(13, Player).unwrap().slots[0], None);
+            game.server_move_inventory_stack(&mod_api::PlayerInventoryMove::new(
+                (13, Player, 0),
+                stone.clone(),
+                (13, Ender),
+            ))
+            .unwrap();
             assert_eq!(
-                game.native_inventory(13, Ender).unwrap().slots[0],
+                game.server_player_inventory(13, Player).unwrap().slots[0],
+                None
+            );
+            assert_eq!(
+                game.server_player_inventory(13, Ender).unwrap().slots[0],
                 Some(stone.clone())
             );
             assert_eq!(
@@ -530,8 +536,8 @@ fn another_guests_services_work_during_a_turn() {
                 Some(ItemStack::new("minecraft:apple", 1))
             );
             game.as_guest(13, |game| {
-                assert!(game.native_inventory(12, Player).is_err());
-                assert!(game.native_inventory(13, Player).is_err());
+                assert!(game.server_player_inventory(12, Player).is_err());
+                assert!(game.server_player_inventory(13, Player).is_err());
                 assert_eq!(
                     a.trigger_criterion(game, &trigger, Arc::new(Accept)),
                     Err(TriggerCriterionError::PlayerUnavailable)
@@ -1301,7 +1307,7 @@ fn guest_damage_unwind_restores_and_next_same_connection_hit_lands() {
             assert!(game.lan_guest_swaps.is_empty());
             assert_eq!(game.lan_acting, outer);
             assert_eq!(game.player.as_ref().map(|p| p.position), position);
-            assert!(hit(game));
+            assert!(hit(game).is_some());
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
             assert!(
                 game.lan
@@ -1529,17 +1535,18 @@ fn run_command_checks_the_line_at_the_level_given() {
 #[test]
 #[ignore = "daily"]
 fn run_command_runs_as_the_entity_from_where_it_is() {
-    use super::native_inventories::NativeInventoryKind::Player;
+    use super::api_values::TryIntoApi;
     use horizon_client::items::ItemStack;
     use mod_api::PermissionLevel::Gamemasters;
+    use mod_api::PlayerInventoryKind::Player;
 
     with_guests(|game| {
         game.build_registries();
         let a = game.player(12).unwrap().entity();
         let b = game.player(13).unwrap().entity();
-        let holds = |game: &super::Game<'_>, uuid: u128, item: &str| {
-            let stack = ItemStack::new(item, 1);
-            let slots = game.native_inventory(uuid, Player).unwrap().slots;
+        let holds = |game: &mut super::Game<'_>, uuid: u128, item: &str| {
+            let stack = ItemStack::new(item, 1).try_into_api().unwrap();
+            let slots = game.server_player_inventory(uuid, Player).unwrap().slots;
             slots.iter().flatten().any(|s| *s == stack)
         };
         let stand = summon_stand(game);
@@ -1629,9 +1636,10 @@ fn run_command_answers_false_for_a_bad_line_or_a_stale_handle() {
 #[test]
 #[ignore = "daily"]
 fn run_command_refuses_a_player_whose_level_is_parked() {
-    use super::native_inventories::NativeInventoryKind::Player;
+    use super::api_values::TryIntoApi;
     use horizon_client::{gamerules::vanilla::SEND_COMMAND_FEEDBACK, items::ItemStack};
     use mod_api::PermissionLevel::Owners;
+    use mod_api::PlayerInventoryKind::Player;
 
     with_guests(|game| {
         game.build_registries();
@@ -1644,9 +1652,9 @@ fn run_command_refuses_a_player_whose_level_is_parked() {
                 .update_guest(13, |guest| guest.dimension = dimension.to_owned())
                 .unwrap();
         };
-        let has_stick = |game: &super::Game<'_>| {
-            let stick = ItemStack::new("minecraft:stick", 1);
-            let slots = game.native_inventory(13, Player).unwrap().slots;
+        let has_stick = |game: &mut super::Game<'_>| {
+            let stick = ItemStack::new("minecraft:stick", 1).try_into_api().unwrap();
+            let slots = game.server_player_inventory(13, Player).unwrap().slots;
             slots.iter().flatten().any(|s| *s == stick)
         };
         assert!(game.ui.rules.bool_at(SEND_COMMAND_FEEDBACK));
@@ -1706,12 +1714,156 @@ fn run_command_runs_from_the_players_own_place_inside_an_outer_command() {
     });
 }
 
-/// A panic that leaves a guest's turn writes the half-done turn back into their record and
-/// restores the outer player, so `lan_acting` no longer names them. Crash teardown still keeps
-/// that player's last saved file (#18117), and only theirs.
+/// Issue #17416: Multiple players cannot ride the same single-seat mount (horse).
+/// A guest interacting with a mount that the host is riding is refused,
+/// while a camel with 1 rider still allows a second player to board.
 #[test]
 #[ignore = "daily"]
-fn crash_teardown_keeps_the_last_file_of_a_guest_whose_turn_panicked() {
+fn multiple_players_cannot_ride_same_mount() {
+    with_guests(|game| {
+        let horse = game.res.mob_types().get("minecraft:horse").unwrap().clone();
+        let mut m = Mob::new(42, horse, Vec3::new(3.0, 64.0, 5.0), 0.0);
+        m.extra.tame = true;
+        game.mobs.push(m);
+        let horse_index = game.mobs.iter().position(|m| m.id == 42).unwrap();
+
+        // Host is riding the horse.
+        game.riding = Some(42);
+
+        // Guest 13 attempts to interact with the horse while host is riding:
+        // boarding and feeding are both refused (AbstractHorse isVehicle).
+        game.as_guest(13, |game| {
+            assert!(
+                !game.interact_mount(horse_index, "minecraft:air"),
+                "guest cannot board horse host is riding"
+            );
+            assert!(
+                !game.interact_mount(horse_index, "minecraft:golden_apple"),
+                "guest cannot feed horse host is riding"
+            );
+        })
+        .unwrap();
+
+        // Guest boarded check also enforces capacity and reverts if over capacity.
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(13, |guest| guest.vehicle = Some(42))
+            .unwrap();
+        game.guest_boarded(13, None);
+        assert_eq!(
+            game.lan.as_ref().unwrap().hub.guest(13).unwrap().vehicle,
+            None,
+            "guest vehicle reverted because horse is full"
+        );
+
+        // A camel seats two: host + guest can both ride.
+        let camel = game.res.mob_types().get("minecraft:camel").unwrap().clone();
+        let mut c = Mob::new(43, camel, Vec3::new(5.0, 64.0, 5.0), 0.0);
+        c.extra.tame = true;
+        game.mobs.push(c);
+        let camel_index = game.mobs.iter().position(|m| m.id == 43).unwrap();
+
+        // Host rides the camel.
+        game.riding = Some(43);
+
+        // Guest 13 can board the camel as second rider.
+        game.as_guest(13, |game| {
+            assert!(
+                game.interact_mount(camel_index, "minecraft:air"),
+                "guest can board camel as second rider"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            game.lan.as_ref().unwrap().hub.guest(13).unwrap().vehicle,
+            Some(43),
+            "camel accommodates second rider"
+        );
+        game.guest_boarded(13, None);
+        assert_eq!(
+            game.lan.as_ref().unwrap().hub.guest(13).unwrap().vehicle,
+            Some(43),
+            "guest_boarded confirms second rider"
+        );
+
+        // Third rider (guest 12) is refused because camel is full (2 riders).
+        game.as_guest(12, |game| {
+            assert!(
+                !game.interact_mount(camel_index, "minecraft:air"),
+                "third rider cannot board camel"
+            );
+        })
+        .unwrap();
+
+        // Nautilus seats 1: host riding refuses guest boarding.
+        let nautilus = game
+            .res
+            .mob_types()
+            .get("minecraft:nautilus")
+            .unwrap()
+            .clone();
+        let mut n = Mob::new(44, nautilus, Vec3::new(3.0, 64.0, 5.0), 0.0);
+        n.extra.tame = true;
+        game.mobs.push(n);
+        let nautilus_index = game.mobs.iter().position(|m| m.id == 44).unwrap();
+        game.riding = Some(44);
+        game.as_guest(13, |game| {
+            assert!(
+                !game.interact_nautilus(nautilus_index, "minecraft:air"),
+                "guest cannot board nautilus host is riding"
+            );
+        })
+        .unwrap();
+
+        // Llama seats 1: host riding refuses guest boarding and feeding.
+        let llama = game.res.mob_types().get("minecraft:llama").unwrap().clone();
+        let mut l = Mob::new(45, llama, Vec3::new(3.0, 64.0, 5.0), 0.0);
+        l.extra.tame = true;
+        game.mobs.push(l);
+        let llama_index = game.mobs.iter().position(|m| m.id == 45).unwrap();
+        game.riding = Some(45);
+        game.as_guest(13, |game| {
+            assert!(
+                !game.interact_mount(llama_index, "minecraft:air"),
+                "guest cannot board llama host is riding"
+            );
+            assert!(
+                !game.interact_mount(llama_index, "minecraft:wheat"),
+                "guest cannot feed llama host is riding"
+            );
+            assert!(
+                !game.interact_llama(llama_index, "minecraft:air"),
+                "guest direct interact_llama cannot board llama host is riding"
+            );
+            assert!(
+                !game.interact_llama(llama_index, "minecraft:wheat"),
+                "guest direct interact_llama cannot feed llama host is riding"
+            );
+        })
+        .unwrap();
+
+        // Boat capacities: normal boat = 2, chest boat = 1.
+        game.boats.push(crate::game::boats::Boat::new(
+            50,
+            "oak".into(),
+            Vec3::ZERO,
+            0.0,
+        ));
+        game.boats
+            .push(crate::game::boats::Boat::new(51, "oak".into(), Vec3::ZERO, 0.0).with_chest());
+        assert_eq!(game.vehicle_capacity(50), 2, "normal boat capacity is 2");
+        assert_eq!(game.vehicle_capacity(51), 1, "chest boat capacity is 1");
+    });
+}
+
+/// A panic that leaves a guest's turn writes the half-done turn back into their record and
+/// restores the outer player. Crash teardown saves that player as the panic left them, with the
+/// world: what they moved between the two is in exactly one save.
+#[test]
+#[ignore = "daily"]
+fn crash_teardown_saves_a_guest_whose_turn_panicked_with_the_world() {
     with_guests(|game| {
         let outer = game.lan_acting;
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1720,11 +1872,11 @@ fn crash_teardown_keeps_the_last_file_of_a_guest_whose_turn_panicked() {
         .unwrap_err();
         assert_eq!(panic.downcast_ref::<u32>(), Some(&18117));
         assert_eq!(game.lan_acting, outer);
-        assert!(game.keep_interrupted_players().is_some());
+        assert!(game.keep_interrupted_players().is_none());
         let placed = |game: &super::Game<'_>, conn| {
             game.lan.as_ref().unwrap().hub.guest(conn).unwrap().placed
         };
-        assert!(!placed(game, 13), "the interrupted guest would be saved");
+        assert!(placed(game, 13), "the interrupted guest is saved");
         assert!(
             placed(game, 12),
             "a guest the panic did not interrupt is saved"
@@ -1732,9 +1884,10 @@ fn crash_teardown_keeps_the_last_file_of_a_guest_whose_turn_panicked() {
     });
 }
 
-/// A panic inside nested turns that never reach `leave_guest` (a guest's command giving another
-/// guest an effect opens both swaps directly) leaves only the inner one in `lan_acting`. Crash
-/// teardown keeps both players' last saved files: the outer one's record holds another state.
+/// The limit of crash teardown (`keep_interrupted_players`): a panic inside a swap itself can
+/// leave nested turns that never reach `leave_guest`, with only the inner one in `lan_acting`.
+/// Crash teardown keeps both players' last saved files: the outer one's record holds another
+/// state.
 #[test]
 #[ignore = "daily"]
 fn crash_teardown_keeps_every_player_a_swap_still_displaces() {
@@ -1749,5 +1902,144 @@ fn crash_teardown_keeps_every_player_a_swap_still_displaces() {
         assert!(!placed(game, 13), "the outer turn's player would be saved");
         game.leave_guest(inner);
         game.leave_guest(outer);
+    });
+}
+
+/// The food changes a turn's end tells, the inventory each teleport is told with, and the
+/// players projectile launches are told for.
+struct TurnEndProbe {
+    food: Arc<AtomicUsize>,
+    teleported: Arc<std::sync::Mutex<Vec<String>>>,
+    launched: Arc<std::sync::Mutex<Vec<u128>>>,
+}
+
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for TurnEndProbe {
+    fn food_level_changed(
+        &self,
+        _: &mut dyn mod_api::ServerHost,
+        _: &mut mod_api::FoodLevelChangedEvent<'_>,
+    ) -> mod_api::Flow {
+        self.food.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        mod_api::Flow::Continue
+    }
+
+    fn player_teleported(
+        &self,
+        host: &mut dyn mod_api::ServerHost,
+        event: &mut mod_api::PlayerTeleportedEvent<'_>,
+    ) {
+        let slots = host.player(event.player).map(|p| p.inventory_slots(host));
+        let seen = format!("guest {} holding {slots:?}", event.player);
+        self.teleported.lock().unwrap().push(seen);
+    }
+
+    fn player_launch_projectile(
+        &self,
+        _: &mut dyn mod_api::ServerHost,
+        event: &mut mod_api::PlayerLaunchProjectileEvent<'_>,
+    ) {
+        self.launched.lock().unwrap().push(event.player);
+    }
+}
+
+/// A panic inside a nested turn's swap that the outer turn contains (as an isolated listener
+/// does) leaves the server running with guest 12's record holding guest 13's state and 13's
+/// holding 12's. From the outer turn's end on, neither reaches a mod or a turn under the other's
+/// name: that end tells no food change (what is in place is 13's), the teleport guest 13's turn
+/// made is not told in a turn on 12's state, the snowball 13 threw stays 13's and is not told as
+/// 12's launch, neither player is found, and neither gets a turn.
+#[test]
+#[ignore = "daily"]
+fn an_interrupted_swap_takes_both_records_out_of_play_at_the_outer_turns_end() {
+    let heard = Arc::new(AtomicUsize::new(0));
+    let teleported = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let launched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = TurnEndProbe {
+        food: heard.clone(),
+        teleported: teleported.clone(),
+        launched: launched.clone(),
+    };
+    let mods: mod_api::Mods =
+        vec![mod_api::ModEntry::new("turn_end_probe", Box::new(probe))].into();
+    mod_platform::testing::with_mods(mods, || {
+        with_guests(|game| {
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            for (conn, item, food) in [(12, "minecraft:diamond", 20), (13, "minecraft:emerald", 5)]
+            {
+                hub.update_guest(conn, |guest| {
+                    guest.loaded = true;
+                    guest.load_timeout = 0;
+                    guest.food = food;
+                    guest.inventory[0] = Some(horizon_client::items::ItemStack::new(item, 1));
+                })
+                .unwrap();
+            }
+            game.as_guest(12, |game| {
+                super::dedicated::TEST_CRASH_FIXTURE
+                    .with(|fixture| fixture.set(Some(("leave", 1))));
+                let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    game.as_guest(13, |game| {
+                        let dimension = game.dim.id().to_owned();
+                        game.teleport_notes
+                            .push(super::server_travel::TeleportNote {
+                                conn: 13,
+                                uuid: 13,
+                                name: "guest13".into(),
+                                from: [3.0, 64.0, 5.0],
+                                to: [4.0, 64.0, 5.0],
+                                dimension,
+                            });
+                        let snowball = horizon_client::projectiles::Projectile::new(
+                            horizon_client::projectiles::ProjectileKind::Snowball,
+                            Vec3::new(3.0, 65.0, 5.0),
+                            Some(horizon_client::mobs::Who::Player),
+                        );
+                        game.creatures.projectiles.push(snowball);
+                    })
+                }));
+                assert!(
+                    inner.is_err(),
+                    "guest 13's turn ends in a panic inside its swap"
+                );
+            })
+            .unwrap();
+            assert_eq!(
+                heard.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "guest 12's turn end told guest 13's food as theirs"
+            );
+            for seen in teleported.lock().unwrap().iter() {
+                assert!(seen.contains("minecraft:emerald"), "told {seen}");
+            }
+            assert_eq!(
+                *launched.lock().unwrap(),
+                [] as [u128; 0],
+                "a launch told as 12's"
+            );
+            let thrown = &game.creatures.projectiles[game.creatures.projectiles.len() - 1];
+            assert_eq!(
+                (thrown.owner, thrown.guest),
+                (Some(horizon_client::mobs::Who::Player), Some(13)),
+                "guest 13's snowball"
+            );
+            for (conn, own) in [(12, "minecraft:diamond"), (13, "minecraft:emerald")] {
+                if let Some(player) = game.player(u128::from(conn)) {
+                    let slots = player.inventory_slots(game);
+                    assert!(
+                        format!("{slots:?}").contains(own),
+                        "guest {conn} is found holding {slots:?}"
+                    );
+                }
+                let own_state = game.as_guest(conn, |g| {
+                    g.inventory.iter().flatten().any(|s| &*s.item == own)
+                });
+                assert_ne!(
+                    own_state,
+                    Some(false),
+                    "guest {conn}'s turn ran on another's state"
+                );
+            }
+        });
     });
 }

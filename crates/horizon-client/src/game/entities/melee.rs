@@ -89,7 +89,7 @@ impl Game<'_> {
         let spread = [at[0] - origin[0], 0.0, at[2] - origin[2]];
         self.lan_send_particles(lan_particles::QueuedParticle {
             dimension: self.dim.id(),
-            options: arc,
+            options: arc.into(),
             state: None,
             at,
             spread,
@@ -101,7 +101,7 @@ impl Game<'_> {
 
     /// `Player.attack` after a target that is not a mob took the hit:
     /// the sprint knockback sound, a living target's critical hit (`living`:
-    /// its entity id; `crit`: whether `melee_damage` decided the hit critical,
+    /// its entity id; `crit`: whether `melee_damage_with_admission` decided the hit critical,
     /// mods' `critical_hit` included), the `sweep` decided before the hit
     /// (`sweep_before_hit`) around the target's box `area` and the strong or weak sound.
     pub(super) fn attack_effects(
@@ -180,6 +180,17 @@ impl Game<'_> {
         if self.spectator() {
             return false;
         }
+        if !self.tnts.is_empty()
+            && let Some((distance, Some(id))) = self.pick_entity_hit_at()
+            && self.tnts.iter().any(|tnt| tnt.id as i32 == id)
+        {
+            if !self.held_range_allows(distance) {
+                return false;
+            }
+            self.attack_primed_tnt(id as u32);
+            self.swing_arm();
+            return true;
+        }
         // A painting nearer than the targeted block and mob breaks instead.
         if let Some((i, d)) = self.painting_hit()
             && self.mob_hit().is_none_or(|m| d < m.1)
@@ -253,8 +264,6 @@ impl Game<'_> {
             self.audio
                 .play("minecraft:entity.player.attack.knockback", from, 1.0, 1.0);
         }
-        // LivingEntity.setLastHurtMob (tamed wolves join in).
-        self.combat.last_hurt_mob = Some((self.mobs[index].id, self.world.game_time));
         let old_health = self.mobs[index].health;
         let source = match from {
             Some(f) => self.attack_source(f),
@@ -265,6 +274,9 @@ impl Game<'_> {
             self.native_kill_event(index);
         }
         if landed {
+            // Player.attack: setLastHurtMob only inside `if (wasHurt)` — a
+            // refused hit must not summon a tamed wolf onto the target.
+            self.combat.last_hurt_mob = Some((self.mobs[index].id, self.world.game_time));
             let victim = self.mob_entity(&self.mobs[index]);
             self.player_hit(
                 &victim,
@@ -360,7 +372,7 @@ impl Game<'_> {
                 // The players a server serves are sent them too.
                 self.lan_send_particles(lan_particles::QueuedParticle {
                     dimension: self.dim.id(),
-                    options: indicator,
+                    options: indicator.into(),
                     state: None,
                     at: [feet[0], feet[1] + height * 0.5, feet[2]],
                     spread: [0.1, 0.0, 0.1],
@@ -399,6 +411,15 @@ impl Game<'_> {
                         self.audio
                             .play(&format!("minecraft:{s}"), Some(at), volume, pitch);
                     }
+                    horizon_client::mobs::MobEvent::SourcedSound(s, source, at, volume, pitch) => {
+                        self.audio.play_on(
+                            source.index(),
+                            &format!("minecraft:{s}"),
+                            Some(at),
+                            volume,
+                            pitch,
+                        );
+                    }
                     horizon_client::mobs::MobEvent::Infested { at, velocities } => {
                         infested.push((at, velocities))
                     }
@@ -427,17 +448,9 @@ impl Game<'_> {
     /// `Player.attack`'s damage against `target_kind` (with the attack
     /// strength and whether it is a critical hit): the weapon and effects
     /// scaled by the attack strength, a mace's smash, the critical hit, then
-    /// enchantments.
-    pub(super) fn melee_damage(
-        &mut self,
-        target_kind: &str,
-        living: bool,
-        victim: Option<u32>,
-    ) -> (f32, f32, bool, bool) {
-        self.melee_damage_with_admission(target_kind, living, victim)
-            .0
-    }
-    /// Player.attack admits its hurt/tail before the item's damage bonus. Keep
+    /// enchantments. With it, whether the hit is admitted: Player.attack runs
+    /// its hurt and tail only for `baseDamage > 0.0F || magicBoost > 0.0F`,
+    /// decided before the item's damage bonus, whatever the target is. Keep
     /// that predicate with the one damage evaluation, including its RNG draws.
     pub(super) fn melee_damage_with_admission(
         &mut self,

@@ -8,6 +8,7 @@ use horizon_core::nbt::Tag;
 use horizon_protocol::buf::{Codec, Reader};
 use horizon_protocol::item::{Component, Profile, Stack, Template, component};
 use horizon_protocol::registry::{Builtin, Dynamic};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) mod attribute_modifiers;
@@ -18,10 +19,18 @@ pub type ItemConsumable = Consumable<String, ConsumeEffect>;
 
 /// A stack from the wire: its item by the built-in registry's id, its
 /// components by the synced registries' (enchantments, trims).
+/// Unknown ids, air, and non-positive counts normalise to the empty stack.
 pub fn from_network(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> ItemStack {
+    let Some(name) = resolve_item_name(builtin, s.item).filter(|&name| name != "minecraft:air")
+    else {
+        return ItemStack::new("minecraft:air", 0);
+    };
+    if s.count <= 0 {
+        return ItemStack::new("minecraft:air", 0);
+    }
     let mut out = ItemStack {
-        item: item_name(builtin, s.item),
-        count: s.count.max(0) as u32,
+        item: Arc::from(name),
+        count: s.count as u32,
         damage: 0,
         extra: None,
     };
@@ -29,7 +38,7 @@ pub fn from_network(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> ItemStack
     let (damage, data) = crate::item_data::decode_components(components.as_ref());
     out.damage = damage;
     if let Some(data) = data {
-        *out.data_mut() = *data;
+        *out.data_mut() = std::sync::Arc::unwrap_or_clone(data);
     }
     out.tidy();
     // What it decoded to, to send the server's own patch back if that holds.
@@ -259,6 +268,49 @@ pub fn equippable(stack: &ItemStack, items: &crate::items::Items) -> Option<Equi
     out
 }
 
+/// `Equippable.canBeEquippedBy(entity)` of `stack.get(DataComponents.EQUIPPABLE)`, read in
+/// [`equippable`]'s order: the item's default or the stack's saved component, then the server's
+/// patch. A `#tag` is looked up in `tags` (the entity type tags); a patch's entity type ids are
+/// named by `builtin`'s `minecraft:entity_type`, and allow while there is none to name them. A
+/// stack without the component allows any entity: its missing slot is the caller's answer.
+pub fn equippable_allows(
+    stack: &ItemStack,
+    items: &crate::items::Items,
+    entity: &str,
+    tags: &HashMap<String, HashSet<String>>,
+    builtin: Option<&Builtin>,
+) -> bool {
+    let mut allows =
+        crate::mobs::equip::equippable(items, stack).is_none_or(|e| e.allows(entity, tags));
+    let Some((added, _)) = stack
+        .data()
+        .and_then(|data| data.wire.patch())
+        .and_then(|p| horizon_protocol::item::WirePatch::decode(p).ok())
+    else {
+        return allows;
+    };
+    for (kind, c) in &added {
+        if let (component::EQUIPPABLE, Component::Raw(bytes)) = (*kind, c) {
+            allows = match decode_equippable(bytes).and_then(|(_, allowed)| allowed) {
+                None => true,
+                Some(AllowedEntities::Tag(tag)) => tags
+                    .get(&tag)
+                    .is_some_and(|members| members.contains(entity)),
+                // An empty set allows nobody, with or without a registry to name ids.
+                Some(AllowedEntities::Ids(ids)) => {
+                    !ids.is_empty()
+                        && builtin
+                            .and_then(|b| b.get("minecraft:entity_type"))
+                            .is_none_or(|types| {
+                                ids.iter().any(|&id| types.name(id) == Some(entity))
+                            })
+                }
+            };
+        }
+    }
+    allows
+}
+
 /// `Equippable.equipSound` from the stack's component, else the item's.
 /// A present component without the field is the generic armour sound (None),
 /// not the prototype's.
@@ -481,7 +533,6 @@ fn decode_equippable(bytes: &[u8]) -> Option<(Equippable, Option<AllowedEntities
 /// `Equippable`'s `allowedEntities`: `HolderSet.STREAM_CODEC`, a tag's id
 /// behind a 0, or a count of one plus entity type ids.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 enum AllowedEntities {
     Tag(String),
     Ids(Vec<i32>),
@@ -538,13 +589,8 @@ fn dye_name(id: i32) -> &'static str {
         .map_or("white", |d| d.0)
 }
 
-fn item_name(builtin: &Builtin, id: i32) -> Arc<str> {
-    Arc::from(
-        builtin
-            .get("minecraft:item")
-            .and_then(|i| i.name(id))
-            .unwrap_or("minecraft:air"),
-    )
+fn resolve_item_name(builtin: &Builtin, id: i32) -> Option<&str> {
+    builtin.get("minecraft:item").and_then(|i| i.name(id))
 }
 
 /// The item's patched components as vanilla's `components` compound.
@@ -845,7 +891,7 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
             Component::Stacks(stacks) => Tag::List(
                 stacks
                     .iter()
-                    .map(|t| template_tag(t, builtin, synced))
+                    .filter_map(|t| template_tag(t, builtin, synced))
                     .collect(),
             ),
             Component::CustomModelData {
@@ -933,18 +979,19 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
 }
 
 /// An `ItemStackTemplate` as its NBT codec writes it: id, count and components.
-fn template_tag(t: &Stack, builtin: &Builtin, synced: &Dynamic) -> Tag {
+fn template_tag(t: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag> {
+    let name = resolve_item_name(builtin, t.item).filter(|&name| name != "minecraft:air")?;
+    if t.count <= 0 {
+        return None;
+    }
     let mut entries = vec![
-        (
-            "id",
-            Tag::String(item_name(builtin, t.item).as_ref().into()),
-        ),
+        ("id", Tag::String(name.into())),
         ("count", Tag::Int(t.count)),
     ];
     if let Some(c) = components_tag(t, builtin, synced) {
         entries.push(("components", c));
     }
-    Tag::compound(entries)
+    Some(Tag::compound(entries))
 }
 
 /// `TypedEntityData.streamCodec` of a block entity: its type's registry id,
@@ -1439,10 +1486,12 @@ fn container_tag(bytes: &[u8], builtin: &Builtin, synced: &Dynamic) -> Option<Ta
     for slot in 0..r.count(256).ok()? {
         if r.bool().ok()? {
             let stack = Template::read(&mut r).ok()?;
-            slots.push(Tag::compound([
-                ("slot", Tag::Int(slot as i32)),
-                ("item", template_tag(&stack, builtin, synced)),
-            ]));
+            if let Some(item) = template_tag(&stack, builtin, synced) {
+                slots.push(Tag::compound([
+                    ("slot", Tag::Int(slot as i32)),
+                    ("item", item),
+                ]));
+            }
         }
     }
     Some(Tag::List(slots))
@@ -2132,6 +2181,56 @@ mod tests {
         assert!(emerald.test(&ItemStack::new("minecraft:emerald", 2)));
     }
 
+    /// A stack's tooltip style crosses the wire (`DataComponents.TOOLTIP_STYLE`), so a
+    /// server's client draws the styled sprites.
+    #[test]
+    fn tooltip_style_crosses_the_wire() {
+        use horizon_protocol::buf::{Reader, Writer};
+        use horizon_protocol::item::Slot;
+        let mut components = vec![String::new(); component::TOOLTIP_STYLE as usize + 1];
+        components[component::TOOLTIP_STYLE as usize] = "minecraft:tooltip_style".into();
+        let items = ["minecraft:air", "minecraft:stone"];
+        let builtin = Builtin {
+            registries: [
+                (
+                    "minecraft:item".to_owned(),
+                    Ids::from_names(items.iter().map(|s| s.to_string()).collect()),
+                ),
+                (
+                    "minecraft:data_component_type".to_owned(),
+                    Ids::from_names(components),
+                ),
+            ]
+            .into(),
+        };
+        let round_trip = |stack: ItemStack| {
+            let wire = crate::lan::guest::stack_to_network(
+                |name| items.iter().position(|i| *i == name).unwrap_or(0) as i32,
+                |registry, name| builtin.get(registry)?.id(name),
+                &Some(stack),
+            );
+            let mut w = Writer::new();
+            Slot::write(&wire, &mut w);
+            let wire = Slot::read(&mut Reader::new(&w.data)).unwrap().unwrap();
+            from_network(&wire, &builtin, &Dynamic::default())
+        };
+        let mut styled = ItemStack::new("minecraft:stone", 1);
+        styled.data_mut().set_other(
+            "minecraft:tooltip_style",
+            Some(Tag::String("sunfall:rare".into())),
+        );
+        assert_eq!(
+            round_trip(styled).tooltip_style().as_deref(),
+            Some("sunfall:rare")
+        );
+        let mut removed = ItemStack::new("minecraft:stone", 1);
+        removed.data_mut().set_other(
+            "!minecraft:tooltip_style",
+            Some(Tag::Compound(Default::default())),
+        );
+        assert_eq!(round_trip(removed).tooltip_style(), None);
+    }
+
     /// A potion with no type, a colour, a name and a custom effect keeps all
     /// of them across the wire (`PotionContents.STREAM_CODEC`), so the client
     /// colours the bottle from the effect and lists it.
@@ -2157,6 +2256,7 @@ mod tests {
             ]
             .into(),
         };
+
         let dynamic = Dynamic::default();
         let effect = Tag::compound([
             ("id", Tag::String("minecraft:slowness".into())),
@@ -3510,6 +3610,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn from_network_normalises_unknown_air_and_empty_stacks_to_empty() {
+        let builtin = Builtin {
+            registries: [(
+                "minecraft:item".into(),
+                horizon_protocol::registry::Ids::from_names(vec![
+                    "minecraft:air".into(),
+                    "minecraft:stone".into(),
+                ]),
+            )]
+            .into(),
+        };
+        let dynamic = Dynamic::default();
+        let mut unknown = Stack::new(999, 7);
+        unknown.wire = horizon_protocol::item::WirePatch(Some(Arc::from([0u8, 0])));
+        for wire in [
+            unknown,
+            Stack::new(0, 5),
+            Stack::new(1, 0),
+            Stack::new(1, -2),
+        ] {
+            let decoded = from_network(&wire, &builtin, &dynamic);
+            assert_eq!(decoded, ItemStack::new("minecraft:air", 0));
+            assert!(decoded.extra.is_none());
+        }
+
+        let stone = from_network(&Stack::new(1, 3), &builtin, &dynamic);
+        assert_eq!(stone, ItemStack::new("minecraft:stone", 3));
+    }
+
     /// `Equippable.swappable` comes from the stack's component, saved or the
     /// server's patch, and its slot does too.
     #[test]
@@ -3606,5 +3736,51 @@ mod tests {
         assert_eq!(decoded.slot, "head");
         assert!(!decoded.swappable);
         assert_eq!(allowed, Some(AllowedEntities::Ids(vec![47, 100])));
+    }
+
+    /// `Equippable.canBeEquippedBy` of a server's patch: its `#tag` holds the
+    /// entity when the entity type tags do, its ids when the entity type
+    /// registry names the entity by one of them (#20737).
+    #[test]
+    fn an_equippable_patch_allows_only_its_entities() {
+        let items = crate::items::Items::for_tests(Default::default());
+        let on_stick = |value: Vec<u8>| {
+            let mut patch = vec![1, 0, component::EQUIPPABLE as u8, value.len() as u8];
+            patch.extend_from_slice(&value);
+            let mut stick = ItemStack::new("minecraft:stick", 1);
+            stick.data_mut().wire = crate::item_data::Wire::new(stick.clone(), Arc::from(patch));
+            stick
+        };
+        let tagged = on_stick(equippable_value(|w| {
+            w.varint(0);
+            w.string("minecraft:wearers");
+        }));
+        let tags = HashMap::from([(
+            "minecraft:wearers".to_owned(),
+            HashSet::from(["minecraft:zombie".to_owned()]),
+        )]);
+        let allows = |stack: &ItemStack, entity: &str, builtin: Option<&Builtin>| {
+            equippable_allows(stack, &items, entity, &tags, builtin)
+        };
+        assert!(allows(&tagged, "minecraft:zombie", None));
+        assert!(!allows(&tagged, "minecraft:player", None));
+        // An empty id list (a count of one) allows nobody, even with no registry to name ids.
+        let nobody = on_stick(equippable_value(|w| {
+            w.varint(1);
+        }));
+        assert!(!allows(&nobody, "minecraft:player", None));
+
+        let mut builtin = Builtin::default();
+        builtin.registries.insert(
+            "minecraft:entity_type".into(),
+            Ids::from_names(vec!["minecraft:player".into(), "minecraft:zombie".into()]),
+        );
+        // One id: the count is one more than the ids it holds.
+        let zombies = on_stick(equippable_value(|w| {
+            w.varint(2);
+            w.varint(1);
+        }));
+        assert!(allows(&zombies, "minecraft:zombie", Some(&builtin)));
+        assert!(!allows(&zombies, "minecraft:player", Some(&builtin)));
     }
 }

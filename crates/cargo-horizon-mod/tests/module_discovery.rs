@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod kept_sdk;
+
 use horizon_mod_package::{Manifest, internals::ListedInternal};
 use std::{
     fs,
@@ -36,15 +38,14 @@ impl Fixture {
             text.push_str("[[native.module]]\nid='ported'\nfile='game.rs'\nname='ported_level'\nsource='src/ported.rs'\n");
         }
         fs::write(root.join("horizon-mod.toml"), text).unwrap();
-        let catalog = root.join(if modules {
-            "module-catalog".to_owned()
+        let catalog = if modules {
+            root.join("module-catalog")
         } else {
-            format!(".horizon/cache/{}/build-data", "a".repeat(40))
-        });
+            let entry = root.join(format!(".horizon/cache/{}", "a".repeat(40)));
+            fs::create_dir_all(&entry).unwrap();
+            kept_sdk::keep_index(&entry, &"a".repeat(40))
+        };
         fs::create_dir_all(&catalog).unwrap();
-        if !modules {
-            fs::write(catalog.parent().unwrap().join("build"), "a".repeat(40)).unwrap();
-        }
         let build = serde_json::json!({"commit": "a".repeat(40)});
         fs::write(catalog.join("internals.json"), serde_json::json!({"schema": 1, "build": build, "internals": [{
             "path": METHOD, "kind": "method", "signature": "impl PortedGame { fn tick(&mut self) -> u32 }", "hash": HASH,
@@ -66,6 +67,8 @@ impl Fixture {
             .current_dir(&self.root)
             .env("HORIZON_LAUNCHER", &self.launcher)
             .env("HORIZON_SDK_BASE", self.root.join("no-sdk"))
+            .env(kept_sdk::trusted_key().0, kept_sdk::trusted_key().1)
+            .env("HORIZON_HOME", self.root.join("home"))
             .output()
             .unwrap();
         assert!(
@@ -106,41 +109,21 @@ fn internals_add_uses_launcher_module_catalog_hash() {
 
 #[test]
 #[ignore = "daily"]
-fn inject_add_head_uses_launcher_module_catalog_hash() {
-    let fixture = Fixture::new(true);
-    fixture.run(&[
-        "inject", "add", METHOD, "--kind", "head", "--with", "listen",
-    ]);
-    let declared = fixture.manifest();
-    assert_eq!(declared.inject.len(), 1);
-    assert_eq!(declared.inject[0].at, METHOD);
-    assert_eq!(declared.inject[0].hash, Some(fixture.catalog_hash()));
-    assert!(fixture.root.join("launcher-called").is_file());
-}
-
-#[test]
-#[ignore = "daily"]
 fn module_free_add_commands_keep_prebuilt_output_and_never_run_launcher() {
-    for args in [
-        vec!["internals", "add", METHOD, "--kind", "method"],
-        vec![
-            "inject", "add", METHOD, "--kind", "head", "--with", "listen",
-        ],
-    ] {
-        let modules = Fixture::new(true);
-        let prebuilt = Fixture::new(false);
-        let expected = modules.run(&args);
-        let actual = prebuilt.run(&args);
-        assert_eq!(actual.stdout, expected.stdout);
-        assert_eq!(actual.stderr, expected.stderr);
-        assert!(!prebuilt.root.join("launcher-called").exists());
-        let mut declared: toml::Value =
-            toml::from_str(&fs::read_to_string(modules.root.join("horizon-mod.toml")).unwrap())
-                .unwrap();
-        declared["native"].as_table_mut().unwrap().remove("module");
-        let prebuilt_text: toml::Value =
-            toml::from_str(&fs::read_to_string(prebuilt.root.join("horizon-mod.toml")).unwrap())
-                .unwrap();
-        assert_eq!(declared, prebuilt_text);
-    }
+    let args = ["internals", "add", METHOD, "--kind", "method"];
+    let modules = Fixture::new(true);
+    let prebuilt = Fixture::new(false);
+    let expected = modules.run(&args);
+    let actual = prebuilt.run(&args);
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+    assert!(!prebuilt.root.join("launcher-called").exists());
+    let mut declared: toml::Value =
+        toml::from_str(&fs::read_to_string(modules.root.join("horizon-mod.toml")).unwrap())
+            .unwrap();
+    declared["native"].as_table_mut().unwrap().remove("module");
+    let prebuilt_text: toml::Value =
+        toml::from_str(&fs::read_to_string(prebuilt.root.join("horizon-mod.toml")).unwrap())
+            .unwrap();
+    assert_eq!(declared, prebuilt_text);
 }

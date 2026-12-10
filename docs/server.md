@@ -470,11 +470,10 @@ comes out of the headless-engine work.
 **One-command install** (`packaging/server/`):
 
 - Linux and macOS:
-  `curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.sh | sh`
+  `curl -fsSL https://dl.playhorizon.dev/install/install.sh | sh`
   The script picks the release archive for the OS and architecture (on Linux x86_64 the server archive,
-  on macOS arm64 the game's), downloads it from GitHub Releases, and checks it against the release's signed
-  `SHA256SUMS` when OpenSSL 3 is installed, else against the SHA-256 GitHub publishes for each asset
-  (docs/security.md). It never asks for sudo. Options: `--version vX.Y.Z`, `--dir` (default
+  on macOS arm64 the game's) from Horizon's signed releases list on `dl.playhorizon.dev`, checks the list's
+  signature with OpenSSL 3, and checks the download against the SHA-256 the list pins (docs/security.md). It never asks for sudo. Options: `--version vX.Y.Z`, `--dir` (default
   `~/.local/share/horizon`), `--bin` (default `~/.local/bin`), and `--archive FILE` to install an archive
   already on the machine (a build of your own; no download and no checksum).
   A Linux release from before the server archive installs the full game, which links ALSA's and udev's
@@ -483,7 +482,7 @@ comes out of the headless-engine work.
   any that are missing, `init` warns, and `run` stops at once with what to install, rather than restarting
   a game that can't load.
 - Windows:
-  `irm https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.ps1 | iex`
+  `irm https://dl.playhorizon.dev/install/install.ps1 | iex`
   The script does the same into `%LOCALAPPDATA%\Horizon` (`-Version`, `-Dir`), with junctions instead of
   links (no admin rights), and adds `bin` to the user's PATH. It finds OpenSSL 3 on the PATH or in Git for
   Windows to check the signature.
@@ -498,7 +497,8 @@ ends on `debian:bookworm-slim` as user `horizon`, with the server build as `hori
 no ALSA or udev. It uses volume `/data` for the server folder, takes the owner's prepared game files as a read-only
 mount on `/opt/horizon/.local/horizon-client/26.3`, exposes port `25565/tcp`, and keeps the control API and
 the panel on 127.0.0.1 inside the container: `docker exec <name> horizon-server status|cmd|backup`.
-On the first start, `HORIZON_EULA=true` and `HORIZON_WORLD`, `HORIZON_SEED`, `HORIZON_PORT`,
+On the first start, `HORIZON_EULA=true` and `HORIZON_WORLD`, `HORIZON_SEED`, `HORIZON_LEVEL_TYPE`,
+`HORIZON_GENERATOR_SETTINGS`, `HORIZON_PORT`,
 `HORIZON_WHITELIST`, `HORIZON_PLAYERS` and `HORIZON_OP` answer `init`'s questions; without the EULA answer
 the container exits and says why. `docker stop` sends SIGTERM, which saves and stops cleanly (give it
 `--stop-timeout 180`). The image is published only with Ludovic's OK (it's hosted infrastructure).
@@ -528,6 +528,9 @@ the container exits and says why. `docker stop` sends SIGTERM, which saves and s
 
 Every question has a flag (`--eula`, `--world`, `--seed`, `--port`, `--whitelist`/`--no-whitelist`,
 `--player NAME`, `--op NAME`, `--yes`) and an environment variable for Docker (`HORIZON_EULA`, …; flags win).
+A new world's preset is a flag only, never a question: `--level-type minecraft:flat` and
+`--generator-settings JSON` (or `@FILE` for the JSON in a file), `HORIZON_LEVEL_TYPE` and
+`HORIZON_GENERATOR_SETTINGS` in the environment.
 
 ## 4. One config file: `server.toml`
 
@@ -567,6 +570,9 @@ seed = ""                    # empty: a random seed on the first start
 game_mode = "survival"       # survival, creative, adventure or spectator
 difficulty = "easy"          # peaceful, easy, normal or hard
 hardcore = false
+level_type = "minecraft:normal" # a new world's preset: minecraft:flat, large_biomes, amplified, single_biome_surface
+generator_settings = "{}"    # a JSON object; minecraft:flat reads its layers and biome from it
+generate_structures = true   # villages, temples, strongholds and the like in a new world
 
 # Any other server.properties key, spelled as vanilla spells it, for example:
 # spawn-protection = 16
@@ -588,7 +594,8 @@ keep = 1                     # other releases kept by updates, besides the one i
 This is the file `init` writes today, and it also writes `[panel]` (`bind = "127.0.0.1:8130"` and
 `allow_public = false`, section 6), `[api]`, `[transfer]` (off; a proxy's hand-overs, section 2) and `[discord]`. `[entities]` (mob AI far from players, off) is written only when set ([hosting](hosting.md)). The defaults are vanilla 26.3's (a test checks
 each one). Unknown keys are errors, as are a typed key set again under `[properties]` and values vanilla would
-refuse. There is no `backups.before_update` setting: an update always backs up the world first (section 7).
+refuse. `level-type`, `generator-settings` and `generate-structures` were `[properties]` keys before they were
+typed: a file that sets one there and not under `[world]` still starts, the value read as the typed key's. There is no `backups.before_update` setting: an update always backs up the world first (section 7).
 
 - **`[entities]`: villagers that cannot move.** Not vanilla, so off. `villager_lobotomize = true` makes the
   engine skip the brain of a villager that is *stuck*, and `villager_lobotomize_check_interval = 100` (ticks)
@@ -698,9 +705,11 @@ runtime or new dependency. Server-sent events can replace the polling later if a
   0.0.0.0 or a public IP, is refused unless `panel.allow_public = true` is set, and even then the panel logs
   a warning at every start.
 - **Who may act.** The API token in `.horizon/api.json` (file mode 0600) is what the CLI and MCP use. Browsers
-  get a one-time login link from `horizon-server panel`: a code good for 10 minutes, swapped for an
-  `HttpOnly; SameSite=Strict` session cookie. Anyone who can read the server folder can manage the server,
-  and no one else can. Sessions end when the supervisor stops.
+  get a one-time login link from `horizon-server panel`: a code good for 10 minutes, swapped for a session
+  that the page keeps for its tab and sends in the `X-Horizon-Session` header (no cookie: a new tab needs a
+  new link). Anyone who can read the server folder can manage the server, and no one else can. A session
+  ends on sign-out, after 12 hours unused (an open page polls every second, so this ends closed tabs and
+  machines left asleep), 7 days after sign-in however much it is used, or when the supervisor stops.
 - **Protection.** The `Host` header must name the panel itself: its address, `localhost` on loopback, or a
   tailnet name (a MagicDNS short name or `*.ts.net`); bound to every interface (`0.0.0.0` or `::`), any IP
   address with the panel's port. That stops DNS rebinding. Changes (POST, PATCH, DELETE) need
@@ -738,20 +747,21 @@ runtime or new dependency. Server-sent events can replace the polling later if a
 - **Updates** (`crates/horizon-server/src/update.rs`), for a `horizon-server` installed by `install.sh` or
   `install.ps1`. Releases ship often (release-flow.md), so updates stay opt-in: a running server looks for a
   newer release a minute after it starts and then every 6 hours, and only says so, in its log, in `status`
-  and in the panel (`HORIZON_NO_UPDATE_CHECK=1` turns the check off). `update --check` asks GitHub once.
+  and in the panel (`HORIZON_NO_UPDATE_CHECK=1` turns the check off). `update --check` refreshes Horizon's signed lists once (docs/security.md, "Signed lists").
   `update`:
-  1. downloads the current Nightly's archive for this computer (the only build Horizon ships since 2026-10-28;
-     GitHub's latest release while there is none; on Linux the server build; `--version` picks another: a
-     `vX.Y.Z` release, or a `nightly-<date>` of the last 7 days) and checks it against its SHA256SUMS, whose Ed25519
-     signature must check with a key built into `horizon-server` (docs/release-flow.md, "Signed checksums"),
-     signed for the Nightly channel: an unsigned or tampered build is refused. A Nightly installs as
-     `nightly-<date>-<commit>`, newer than every `vX.Y.Z`; another build of the same day is an update too;
+  1. downloads the newest build Horizon's signed releases list offers for this computer (on Linux the server
+     build) from the hosts the list names, and checks it against the SHA-256 the list pins. `--version` picks
+     another: a listed tag, or one the list doesn't offer, whose `SHA256SUMS` must then be signed for exactly that
+     tag by the current release keys. A Nightly installs as `nightly-<date>-<commit>`, newer than every `vX.Y.Z`;
+     another build of the same day is an update too. The list and the roles it is checked under are kept in
+     `<dir>/.horizon/dist/`;
   2. unpacks it into `<dir>/releases/<tag>`, beside the others, with its game files linked to
      `<dir>/game-files` as the installers do;
   3. stops the game, backs up the world (`backups/<time>-before-<tag>.zip`), records the release in use in
      `<dir>/previous` and points `<dir>/current` at the new one;
   4. checks that the new game loads on this system (`--help`), then starts it;
-  5. waits until it has logged `Done` and answered a status request, for 300 s (`--timeout`).
+  5. waits for `Done` and a non-error status reply, for 300 s (`--timeout`). A legacy game without a control
+     endpoint (including No AI) is considered ready at `Done`.
 
   If the new game doesn't load, stops, or isn't up in time, the supervisor goes back by itself: `current`
   points at the release before, `previous` is left as it was, the world is put back from the backup (the
@@ -857,7 +867,10 @@ runtime or new dependency. Server-sent events can replace the polling later if a
     seconds and lost otherwise, as the monitor clears its flag whatever it did; and `server/status`, the
     heartbeat: every `status-heartbeat-interval` seconds (none at 0, the first after as many) the status
     `server/status` answers, up or not, to whoever is connected;
-  - planned: world-upgrade notifications, after the server-side `WorldUpgrader` exists.
+  - world-upgrade notifications, while a dedicated server upgrades an older world as it opens it:
+    `world/upgrade_started`, `world/upgrade_progress` (`progress` from 0 to 1, at most once a second),
+    `world/upgrade_finished` and `world/upgrade_failed` (a `reason` that names no server path). The
+    supervisor polls the starting server's events, so they arrive before the server is up.
 
 ## 9. Benchmark plan (bots against vanilla and Paper)
 
@@ -882,11 +895,15 @@ reproducible by anyone, and show the same gameplay on both sides.
   offline login and configuration, accepts teleports, answers keep-alives and pings, acknowledges chunk
   batches as vanilla's client does, and sends movement at 20 Hz. The bots play in creative and fly 24 blocks
   above their spawn point: they never touch terrain, so they need no copy of the world, and no server can
-  refuse a move for walking into a block. Each behaviour is deterministic per bot from a seed:
+  refuse a move for walking into a block. (`build` bots change blocks, but only ones they place in the air.) Each behaviour is deterministic per bot from a seed:
   - `idle`: hovers above spawn;
   - `walk`: flies to random points within 48 blocks of spawn at sprint speed (5.6 blocks/s);
   - `explore`: flies straight outwards at creative flying speed (22 blocks/s), which forces chunk generation;
   - `mixed`: 60 % walk, 20 % explore, 20 % idle.
+  - `build`: a block log's and chat moderation's load. Each bot flies to its own spot over the spawn and there places
+    and breaks 2 blocks a second, moves a stack into or out of a chest every 20 s, chats every 10 s and sends `/msg`
+    to another bot every 30 s (`--build-rate`, `--chest-every`, `--chat-every`, `--msg-every`). The report counts the
+    block changes the server told the bots of (`block_changes`), and `server_bench.py` prints them a second.
   - `fight`: survival bots (`gamemode=survival`, `force-gamemode=true`, `allow-flight=true`) that track the entities the server
     sends, walk to the nearest living one and attack it every 5 ticks, vanilla's bare-hand cooldown; with `--pvp true` (the
     default) they attack each other too, which needs `pvp=true` on the server. The report counts `attacks`.
@@ -914,9 +931,8 @@ reproducible by anyone, and show the same gameplay on both sides.
   machine, commit, Java version, settings and every run) and prints a comparison table. Results are
   published like the client benchmark, with the machine, the versions and the exact commands. TPS is derived
   from `/tick query`'s average (20 while it fits in 50 ms), since the command reports times, not the rate.
-- **Published four-way results.** The comparison against vanilla, Paper and Fabric + Lithium is
-  [performance/server-vs-vanilla.md](performance/server-vs-vanilla.md); the newer Horizon-versus-Pumpkin run is in
-  [performance/server-vs-pumpkin.md](performance/server-vs-pumpkin.md). `tools/server_bench.py` reruns both.
+- **Published results.** The comparison against vanilla, Paper, Fabric + Lithium and Pumpkin is
+  [performance/server-benchmarks.md](performance/server-benchmarks.md). `tools/server_bench.py` reruns it.
 - **First run (PR 5,** on a busy shared Mac mini, so the numbers are noisy). With 1 bot Horizon ticks in
   3.5 ms against vanilla's 11.2 ms and uses 1.6 GB against 3.6 GB. At 10 and 25 `mixed` bots Horizon falls
   to about 10 TPS where vanilla keeps 20, and at 50 both land at about 15 TPS. The work isn't equal yet:

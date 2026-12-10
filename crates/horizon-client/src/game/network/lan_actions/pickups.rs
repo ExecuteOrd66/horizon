@@ -7,12 +7,13 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
-        let (conn, mode, position, id, uuid) = {
+        let (conn, mode, position, dims, id, uuid) = {
             let g = &host.hub.guests[gi];
             (
                 g.conn,
                 g.game_mode,
                 g.position,
+                g.dimensions(),
                 g.entity_id,
                 horizon_client::lan::playerdata::uuid_ints(g.uuid),
             )
@@ -20,8 +21,9 @@ impl Game<'_> {
         if mode == SPECTATOR || self.dropped.is_empty() {
             return;
         }
-        // The test below takes items whose position is less than 1.5 from
-        // the player's on x and z: their boxes reach these columns.
+        // The test below takes items whose box meets the guest's box grown by
+        // (1.0, 0.5, 1.0), which reaches 0.3 + 1.0 past their centre on x and
+        // z: their positions stay within these columns.
         if let Some(columns) = self.pickup_columns.as_mut()
             && !columns.may_reach_area(
                 &self.dropped,
@@ -37,16 +39,25 @@ impl Game<'_> {
         {
             return;
         }
+        // `Player.aiStep`'s pickup area: the player's box grown by (1.0, 0.5, 1.0), which an
+        // item's box touches when it overlaps it (`AABB.intersects`, strict).
+        let w = f64::from(dims.width) / 2.0;
+        let reach = Aabb::new(
+            Vec3::new(position[0] - w, position[1], position[2] - w),
+            Vec3::new(
+                position[0] + w,
+                position[1] + f64::from(dims.height),
+                position[2] + w,
+            ),
+        )
+        .inflate(Vec3::new(1.0, 0.5, 1.0));
         let listens = mod_api::__private::listened(mod_api::HookId::ItemPickedUp);
         let near: Vec<_> = self
             .dropped
             .iter()
             .filter(|d| {
                 (listens || (d.pickup_delay == 0 && d.target.is_none_or(|t| t == uuid)))
-                    && (d.position.x - position[0]).abs() < 1.5
-                    && (d.position.z - position[2]).abs() < 1.5
-                    && d.position.y > position[1] - 0.6
-                    && d.position.y < position[1] + 2.4
+                    && d.bounds().intersects(reach)
             })
             .map(|d| d.id)
             .collect();
@@ -141,13 +152,15 @@ impl Game<'_> {
                 }
             };
             self.as_guest(conn, |g| {
-                g.award_stat("picked_up", &kind, count as i32);
+                // `ItemEntity.playerTouch` awards and tells `orgCount`, the stack
+                // before `Inventory.add`, not the amount that fit.
+                g.award_stat("picked_up", &kind, before as i32);
                 if let Some(thrower) = thrower {
                     g.trigger_thrown_picked_up_by_player(&picked, thrower);
                 }
             });
             if after.is_some() {
-                taken.push((item_id, count));
+                taken.push((item_id, before));
             }
         }
         // Entity.take: the clients play the pickup sound themselves
@@ -190,6 +203,14 @@ impl Game<'_> {
             Vec3::new(at[0] + w, at[1] + f64::from(dims.height), at[2] + w),
         )
         .inflate(Vec3::new(1.0, 0.5, 1.0));
+        // Most players stand where no arrow lies: the columns the arrows' boxes reach answer that without
+        // lifting and walking every projectile for each player.
+        if !self
+            .arrow_columns
+            .may_reach(&self.creatures.projectiles, reach)
+        {
+            return;
+        }
         let mut projectiles = self.creatures.projectiles.lift();
         #[cfg(test)]
         crate::game::entity::taken_pass_tests::after_take(self);
@@ -261,50 +282,38 @@ impl Game<'_> {
         if let Some(cooldown) = cooldown {
             self.native_player_exp_cooldown_change(player, &name, cooldown);
         }
-        if unable || delayed {
+        if unable {
             return;
         }
         let area = match vehicle.and_then(|v| self.guest_target_box(gi, v as i32)) {
             Some(vehicle) => own.union_bounds(vehicle).inflate(Vec3::new(1.0, 0.0, 1.0)),
             None => own.inflate(Vec3::new(1.0, 0.5, 1.0)),
         };
-        let (min, max) = (
-            [
-                area.min_position().x,
-                area.min_position().y,
-                area.min_position().z,
-            ],
-            [
-                area.max_position().x,
-                area.max_position().y,
-                area.max_position().z,
-            ],
-        );
-        let touching: Vec<usize> = self
-            .orbs
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| {
-                o.position.x + 0.25 > min[0]
-                    && o.position.x - 0.25 < max[0]
-                    && o.position.y + 0.5 > min[1]
-                    && o.position.y < max[1]
-                    && o.position.z + 0.25 > min[2]
-                    && o.position.z - 0.25 < max[2]
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let touching = crate::game::item_entities::touching_orbs(&self.orbs, area);
         if touching.is_empty() {
             return;
         }
-        // Util.getRandom(orbs, random).
+        // Player.aiStep draws before ExperienceOrb.playerTouch checks the cooldown.
+        let pick =
+            |player: &mut PlayerMotion| player.random.next_int_bound(touching.len() as i32).ok();
         let pick = self
-            .world
-            .random
-            .next_int_bound(touching.len() as i32)
-            .unwrap_or(0) as usize;
+            .lan
+            .as_mut()
+            .and_then(|host| {
+                host.hub
+                    .update_guest(conn, |g| g.motion.as_deref_mut().and_then(pick))
+                    .flatten()
+            })
+            .or_else(|| {
+                // A guest whose body has yet to be initialized gets it on their first turn.
+                self.as_guest(conn, |game| game.player.as_mut().and_then(pick))
+                    .flatten()
+            });
+        let Some(pick) = pick.filter(|_| !delayed) else {
+            return;
+        };
         // A merged orb gives its value once per count and goes at zero.
-        let index = touching[pick];
+        let index = touching[pick as usize];
         let mut orb = self.orbs[index].clone();
         let mut canceled = false;
         // Swapping the guest in costs: only when a mod hears the pickup.
@@ -368,5 +377,71 @@ impl Game<'_> {
 mod pickup_post_tests;
 
 #[cfg(test)]
+#[path = "tests/pickup_reach_tests.rs"]
+mod pickup_reach_tests;
+
+#[cfg(test)]
 #[path = "tests/orb_merge_contract_tests.rs"]
 mod orb_merge_contract_tests;
+
+#[cfg(test)]
+#[path = "tests/arrow_column_tests.rs"]
+mod arrow_column_tests;
+
+/// The block columns (x, z) the box of any arrow on the projectile list reaches, kept with the list's
+/// [`ListStamp`](horizon_client::join_seq::ListStamp) and built again after any write to it. A box that meets an
+/// area shares a column with it (a point of their overlap lies in both), so "no column" is "no arrow there".
+#[derive(Default)]
+pub(in crate::game) struct ArrowColumns {
+    stamp: Option<horizon_client::join_seq::ListStamp>,
+    cells: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
+}
+impl ArrowColumns {
+    /// Whether an arrow's box (`guest_arrows`: 0.5 wide, 0.5 high at its position) may meet `area`.
+    pub(in crate::game) fn may_reach(
+        &mut self,
+        shots: &horizon_client::join_seq::JoinList<horizon_client::projectiles::Projectile, false>,
+        area: Aabb,
+    ) -> bool {
+        if self.stamp != Some(shots.stamp()) {
+            self.stamp = Some(shots.stamp());
+            self.fill(
+                shots
+                    .iter()
+                    .filter(|s| s.arrow.is_some())
+                    .map(|s| s.position),
+            );
+        }
+        self.reaches(area)
+    }
+
+    /// The columns of the arrows at `positions`.
+    fn fill(&mut self, positions: impl Iterator<Item = Vec3>) {
+        self.cells.clear();
+        for p in positions {
+            for cx in (p.x - 0.25).floor() as i32..=(p.x + 0.25).floor() as i32 {
+                for cz in (p.z - 0.25).floor() as i32..=(p.z + 0.25).floor() as i32 {
+                    self.cells.insert((cx, cz));
+                }
+            }
+        }
+    }
+
+    /// Whether any kept column lies under `area`.
+    fn reaches(&self, area: Aabb) -> bool {
+        if self.cells.is_empty() {
+            return false;
+        }
+        let (lo, hi) = (area.min_position(), area.max_position());
+        let (x0, x1) = (lo.x.floor() as i32, hi.x.floor() as i32);
+        let (z0, z1) = (lo.z.floor() as i32, hi.z.floor() as i32);
+        // A box that is not a number reaches nowhere a column can say: let the walk answer.
+        if !(lo.x.is_finite() && lo.z.is_finite() && hi.x.is_finite() && hi.z.is_finite())
+            || x1 - x0 > 64
+            || z1 - z0 > 64
+        {
+            return true;
+        }
+        (x0..=x1).any(|x| (z0..=z1).any(|z| self.cells.contains(&(x, z))))
+    }
+}

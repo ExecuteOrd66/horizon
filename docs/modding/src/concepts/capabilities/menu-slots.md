@@ -43,6 +43,42 @@ disconnecting discards it. Reads allocate nothing and do not rescan recipes or r
 Parts that read `context.setting(..)` or `side()` have no counterpart on the Host.
 Named injections for `menu_slot_rules` request `hook_version = 4`.
 
+### Refusing a take
+
+`menu_slot_pickup` is the same part's answer to vanilla's `Slot.mayPickup`: whether a slot gives up the
+stack it holds. It is asked for the same menu types with the same `slot`, `container` and `context`, and
+`event.stack` is the stack in the slot. `event.may_pickup` arrives `true`; set it `false` and a pickup, a
+shift-click, a number-key or offhand swap and a throw leave the stack where it is, and a double-click
+collect skips that slot and takes from the others. A slot that already refuses on its own (a crafting
+result that is no longer current, an anvil's unpaid cost, a trade not met, bound armour) is not asked, so
+a part can refuse a take but not allow one. `menu.slot_gives(host, slot)` follows the answer too.
+
+```rust,ignore
+fn menu_slot_pickup(&self, host: &dyn mod_api::Host, event: &mut mod_api::MenuSlotPickupEvent<'_>) {
+    // Keep a locked item in every slot of the container itself, result slots included.
+    if event.container != mod_api::MenuContainer::Player && locked(host, event.context.player, event.stack) {
+        event.may_pickup = false;
+    }
+}
+```
+
+Inside a container's menu the player's inventory slots are asked with `MenuContainer::Player`. The
+server's answer stands: answer the same on both sides, or the client's prediction is corrected by the
+resync.
+
+The player's own inventory menu has no registered type. A part registered on the reserved id
+`horizon:player_inventory` is asked `menu_slot_pickup` for it, with `context.pos` `None` and these slots.
+`menu_slot_rules` is not asked for this id, and the creative item picker is asked neither.
+
+| Slots | `container` | `slot` |
+|---|---|---|
+| Crafting result | `Result` | 0 |
+| 2x2 crafting grid | `Grid` | 0-3 |
+| Armour, head to feet | `Player` | 39, 38, 37, 36 |
+| Main inventory | `Player` | 9-35 |
+| Hotbar | `Player` | 0-8 |
+| Offhand | `Player` | 40 |
+
 ### Who and where: the slot's context
 
 A rule that depends on more than the stack reads `event.context`, a `MenuSlotContext` the game
@@ -126,6 +162,19 @@ read on either side; `slot` and `carried` return an outer `None` when the handle
 unavailable and `Some(None)` for an empty slot. Each read checks the world epoch and menu generation,
 so a handle cannot read a replacement, reopened or respawned menu. These methods do not click or
 change slots.
+
+A client mod reads the trades of an open villager or wandering trader screen with
+`menu.merchant_offers(host)`: a copy of the offers the server last sent for that menu
+(`ClientboundMerchantOffersPacket`, which vanilla's `MerchantMenu.setOffers` keeps), in the order
+the merchant screen lists them. Each `MerchantOffer` has the first payment, the optional second
+one, the result with its components, and the stock and price data; an offer the server sent out
+of stock has its uses at its maximum, so `offer.out_of_stock()` is true, and
+`offer.cost_a_count(host)` is the first payment's count after demand and discounts. `Ok(None)`
+means the handle is no longer current, isn't the local player's, or isn't a merchant menu; an
+open merchant menu reads `Ok(Some(vec![]))` until its offers arrive; `Err(LevelReadError::Unavailable)`
+means the copy couldn't be read. Reading selects nothing, buys nothing and sends nothing; the
+server still decides every trade. The villager's own profession and level are on its
+`MerchantRef` ([Villager professions](../../how-to/entities/villager-professions.md#reading-a-villager-on-the-client)).
 
 Mutable client hooks can submit a vanilla click with
 `menu.click(host, &[mod_api::MenuClick::QuickMove { slot }])`. The slot is the same menu-order
@@ -227,7 +276,7 @@ one's place and the mouse stays where it is. Opening from the player's inventory
 `player.open_mod_menu` takes the same `replace` for a content mod's menu type
 ([machine menu data](../../how-to/world/machine-menu-data.md)).
 
-## Slots backed by a held item or an entity's handler
+## Slots backed by a held item, a mod place or an entity's handler
 
 A menu opened with no block (`player.open_mod_menu`, or `open_menu`'s chest menu) can show storage that is not a block
 entity, as NeoForge's `StackCopySlot` and `ResourceHandlerSlot` do. Right after the open, back its first container
@@ -236,6 +285,10 @@ slots with `player.back_mod_menu_slots(host, window, places)`, one `MenuSlotPlac
 - `MenuSlotPlace::HeldItem { hand, slot }`: slot `slot` of the container inside the stack in the player's `hand`, through
   its `ITEM_ITEMS` handler (a backpack's contents). While the menu is open, the hotbar slot holding a main-hand stack takes
   no click, so the backpack can't go into itself.
+- `MenuSlotPlace::ModItem { provider, key, slot }`: slot `slot` of the container inside the stack at the mod place
+  `ItemPlace::Mod { provider, key }` (a `PlaceProvider`'s, such as an accessory slot), through its `ITEM_ITEMS` handler: a
+  backpack worn on the back. A click that would take that stack out of its place (when the provider keeps it in one of
+  the menu's slots, such as an inventory slot) is undone whole, so the backpack can't go into itself.
 - `MenuSlotPlace::EntityItems { entity, slot }`: slot `slot` of `entity`'s `ENTITY_ITEMS` handler, as a mod's provider
   answers it.
 
@@ -247,8 +300,9 @@ a container held there, the menu's slots), and only the slots that changed are w
 notice, deduplicated per menu; there is no next-tick scan. A handler changed independently of an `ItemPlace` write
 is checked and mirrored at the next click, not automatically on the next tick. Before each click and at each
 change notice the menu checks its places: it closes once one stops resolving (the backpack left the hand, the entity is
-gone), or once a `HeldItem` hand no longer holds the stack bound when the slots were backed (another stack put in its
-place, another hotbar slot selected). Stacks are values, so the bound stack is told apart by its item and components
+gone), or once a `HeldItem` hand or a `ModItem` place no longer holds the stack bound when the slots were backed
+(another stack put in its place, another hotbar slot selected). A provider that changes its place by its own means,
+not through an `ItemPlace` write, is seen at the next click; back the slots again to show it at once. Stacks are values, so the bound stack is told apart by its item and components
 other than its contents. Slots past `places` stay the mod's own (`menu_clicked`). A drag, a number-key swap, a
 double-click collect or a throw on a backed menu is still the mod's to answer.
 
@@ -272,7 +326,53 @@ if let Some(window) = window {
 }
 ```
 
+For a blockless content menu, register a `MenuPart` with `Registrar::menu_part` using the menu's id
+and return a `Screen` from `MenuPart::menu_screen`. Provide a finite coordinate pair for every
+container slot declared by the menu type, in slot order. Choose positions that make the slots
+usable on the screen. Use the screen render and input hooks for custom controls, matching
+`ScreenView::menu` to the same menu id. A block's own menu still uses its block screen, including
+any registered recipe-book layout.
+
 A vanilla menu and a menu no mod backed never take this path: their slots keep the backing they had.
+
+## A workstation with no block
+
+An item that carries a crafting table or an anvil ("workbench on a stick") opens the vanilla workstation menu with
+no block, as a Java item does with a `ContainerLevelAccess` at the player:
+`player.open_station(host, menu, inputs, keep)`. `menu` is the key of `minecraft:crafting`, `minecraft:loom`,
+`minecraft:grindstone`, `minecraft:cartography_table`, `minecraft:stonecutter`, `minecraft:smithing` or
+`minecraft:anvil`. The station works where the player stands at each use: its sounds, the grindstone's experience
+and the smithing table's level event happen there. Its input slots start with `inputs` (the crafting grid's nine row
+by row, a station's in its menu's order), so a mod can put back what the item kept. It stays open while the player's
+inventory (main slots, armour, off hand) holds one of the items in `keep`, which stands in for the Java menu's
+`stillValid`, and closes as walking away from a block does once it holds none. A stock client shows it: the client
+opens station screens from the menu type alone.
+
+The menu replaces the one the player had open. The call returns the window id, `Ok(None)` when a mod cancelled the
+open (`container_opened`), or an `OpenStationError`: `NotStation` for any other menu type,
+`PlayerUnavailable`, `TooManyInputs`, or `Stack(StackWriteError)` for an input the game refuses.
+
+Before its inputs go back to the inventory on closing (the player closed it, it was no longer valid, another menu
+replaced it), `station_closing` hands a mod the input slots. Empty a slot to keep its stack, for instance in the
+item's `minecraft:container` component through an `ItemPlace` write in the same hook; only emptied slots count, so a
+listener can't make or grow a stack there. When the player leaves, the inputs go back to the inventory before it is
+saved and the hook doesn't fire. An anvil opened this way wears no block and plays no anvil event: its mod wears its
+own item after `anvil_craft_post` and plays level event 1029 or 1030 with `level.level_event`.
+
+```rust,ignore
+// An ItemPart on the stick; `self.stick` is its ItemKey, from `r.item_key` in `register`.
+fn use_item(&self, host: HostSide<'_>, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
+    let HostSide::Server(host) = host else { return Some(InteractionResult::Consume) };
+    let player = host.player(event.player)?;
+    let table = host
+        .menu_keys()
+        .into_iter()
+        .find(|key| host.menu_key_id(*key) == "minecraft:crafting")?;
+    let grid = stored_grid(event.stack); // what this item kept from its last use
+    player.open_station(host, table, grid, vec![self.stick]).ok()?;
+    Some(InteractionResult::SuccessServer)
+}
+```
 
 ## Recipe transfer into a mod menu
 

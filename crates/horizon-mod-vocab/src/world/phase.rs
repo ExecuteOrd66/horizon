@@ -249,17 +249,163 @@ pub(crate) fn unprovided(method: &'static str, operation: &'static str, access: 
     unimplemented!("{}", method)
 }
 
+// no wire: process-local refusal returned when a native mod calls a host operation out of phase.
+/// Returned when a native mod calls a host operation that is unavailable during the current load
+/// phase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PhaseRefusal {
+    /// The offending native mod's `[mod] id`, or `"unknown"` outside a native mod call scope.
+    pub r#mod: String,
+    /// The host operation that was refused.
+    pub operation: String,
+    /// The load phase active when the call was attempted.
+    pub phase: ModPhase,
+}
+
+impl std::fmt::Display for PhaseRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "mod '{}' called '{}' during {:?} phase",
+            self.r#mod, self.operation, self.phase
+        )
+    }
+}
+
+impl std::error::Error for PhaseRefusal {}
+
+#[derive(Default)]
+struct PhaseRefusalState {
+    depth: usize,
+    latched: Option<PhaseRefusal>,
+}
+
+/// Private unwind payload used by [`refuse_access`] so [`contain_phase_refusals`] can distinguish
+/// a phase-refusal unwind from an unrelated mod panic (even if a refusal was already latched).
+struct PhaseRefusalUnwind;
+
+thread_local! {
+    static PHASE_REFUSAL: std::cell::RefCell<PhaseRefusalState> =
+        const { std::cell::RefCell::new(PhaseRefusalState { depth: 0, latched: None }) };
+}
+
+struct PhaseContainmentGuard {
+    outer_latched: Option<PhaseRefusal>,
+}
+
+impl PhaseContainmentGuard {
+    fn enter() -> Self {
+        let outer_latched = PHASE_REFUSAL
+            .try_with(|state| {
+                let mut state = state.borrow_mut();
+                state.depth += 1;
+                state.latched.take()
+            })
+            .unwrap_or(None);
+        Self { outer_latched }
+    }
+
+    fn take_latched(&self) -> Option<PhaseRefusal> {
+        PHASE_REFUSAL
+            .try_with(|state| state.borrow_mut().latched.take())
+            .ok()
+            .flatten()
+    }
+}
+
+impl Drop for PhaseContainmentGuard {
+    fn drop(&mut self) {
+        let outer = self.outer_latched.take();
+        let _ = PHASE_REFUSAL.try_with(|state| {
+            let mut state = state.borrow_mut();
+            state.depth = state.depth.saturating_sub(1);
+            state.latched = outer;
+        });
+    }
+}
+
+/// Runs `f` inside a phase-refusal containment scope.
+///
+/// Any out-of-phase host call made through [`check_access`] inside `f` latches a [`PhaseRefusal`]
+/// (first refusal wins) and unwinds without invoking the panic hook, returning `Err(refusal)` even
+/// if the mod caught the unwind internally. Non-phase panics continue to propagate.
+pub fn contain_phase_refusals<R>(f: impl FnOnce() -> R) -> Result<R, PhaseRefusal> {
+    let guard = PhaseContainmentGuard::enter();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let latched = guard.take_latched();
+    drop(guard);
+    match outcome {
+        Ok(value) => match latched {
+            Some(refusal) => Err(refusal),
+            None => Ok(value),
+        },
+        Err(payload) => {
+            if payload.is::<PhaseRefusalUnwind>()
+                && let Some(refusal) = latched
+            {
+                Err(refusal)
+            } else {
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+}
+
+/// Runs one generated dispatch listener inside a phase-refusal containment scope when outside
+/// [`ModPhase::World`]. A refused out-of-phase call is logged and skips only that listener so
+/// remaining listeners still run; unrelated panics continue to propagate.
+#[inline]
+pub(crate) fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {
+    if current_phase() == ModPhase::World {
+        return f();
+    }
+    match contain_phase_refusals(f) {
+        Ok(stop) => stop,
+        Err(refusal) => {
+            log::warn!("Horizon: refused out-of-phase mod call: {refusal}");
+            false
+        }
+    }
+}
+
 /// One cell read at the generated API boundary, not a tick scan or registry lookup.
-/// Native callers currently panic on refusal. The wasm host dispatcher checks
-/// `access_allowed` before entering these methods and returns a named phase refusal
-/// instead; the guest must never consult its own independent phase state.
+/// Inside [`contain_phase_refusals`], an out-of-phase call latches a [`PhaseRefusal`] and unwinds
+/// to the containment boundary without panicking the game. Outside a containment scope, it panics
+/// naming the operation and phase. The wasm host dispatcher checks `access_allowed` before entering
+/// these methods and returns a named phase refusal instead; the guest must never consult its own
+/// independent phase state.
 #[inline]
 pub fn check_access(operation: &str, access: LoadAccess) {
-    assert!(
-        access_allowed(operation, access),
-        "mod API {operation} is unavailable during {:?}",
-        current_phase()
-    );
+    if !access_allowed(operation, access) {
+        refuse_access(operation);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn refuse_access(operation: &str) -> ! {
+    let phase = current_phase();
+    let contained = PHASE_REFUSAL
+        .try_with(|state| state.borrow().depth > 0)
+        .unwrap_or(false);
+    if contained {
+        let refusal = PhaseRefusal {
+            r#mod: crate::content::crash::current_native_mod()
+                .unwrap_or("unknown")
+                .to_owned(),
+            operation: operation.to_owned(),
+            phase,
+        };
+        let _ = PHASE_REFUSAL.try_with(|state| {
+            let mut state = state.borrow_mut();
+            if state.latched.is_none() {
+                state.latched = Some(refusal);
+            }
+        });
+        std::panic::resume_unwind(Box::new(PhaseRefusalUnwind));
+    }
+    panic!("mod API {operation} is unavailable during {phase:?}");
 }
 
 /// Whether an operation is available in this thread's current load phase.
@@ -922,6 +1068,15 @@ pub trait WorldgenHost {
         key: &str,
         value: &str,
     ) -> Option<crate::BlockState>;
+
+    /// `BlockState.is(TagKey)` for `block`: whether it is in the server's merged block tag
+    /// `tag` as of its last resource load (start or `/reload`), the tags the live game's
+    /// `LevelHost::block_in_tag` answers from. An unknown tag answers false; None before the
+    /// server published its tags.
+    fn block_in_tag(&self, block: crate::BlockKey, tag: &str) -> Option<bool> {
+        let _ = (block, tag);
+        None
+    }
 }
 
 // no wire: borrowed phase-scoped host readers; authority stays with their owning thread.
@@ -933,12 +1088,16 @@ pub struct OwningWorldgen<'a> {
     registry: &'a dyn Fn(&str) -> Option<Arc<[String]>>,
     setting: &'a dyn Fn(&str, &str) -> Option<String>,
     state_with_property: &'a StateWithProperty<'a>,
+    block_in_tag: Option<&'a BlockInTag<'a>>,
     mods: LoadedMods,
 }
 
 /// `BlockState.setValue` as the game answers it for [`OwningWorldgen`].
 type StateWithProperty<'a> =
     dyn Fn(crate::BlockState, &str, &str) -> Option<crate::BlockState> + 'a;
+
+/// `BlockState.is(TagKey)` as the game answers it for [`OwningWorldgen`].
+type BlockInTag<'a> = dyn Fn(crate::BlockKey, &str) -> Option<bool> + 'a;
 
 impl<'a> OwningWorldgen<'a> {
     /// The server's registries, mod settings and block states, read through the game's
@@ -952,8 +1111,15 @@ impl<'a> OwningWorldgen<'a> {
             registry,
             setting,
             state_with_property,
+            block_in_tag: None,
             mods: LoadedMods::new(),
         }
+    }
+
+    /// The same context, answering `block_in_tag` through `block_in_tag`.
+    pub fn with_block_in_tag(mut self, block_in_tag: &'a BlockInTag<'a>) -> Self {
+        self.block_in_tag = Some(block_in_tag);
+        self
     }
 }
 
@@ -974,6 +1140,9 @@ impl WorldgenHost for OwningWorldgen<'_> {
         value: &str,
     ) -> Option<crate::BlockState> {
         (self.state_with_property)(state, key, value)
+    }
+    fn block_in_tag(&self, block: crate::BlockKey, tag: &str) -> Option<bool> {
+        (self.block_in_tag?)(block, tag)
     }
 }
 

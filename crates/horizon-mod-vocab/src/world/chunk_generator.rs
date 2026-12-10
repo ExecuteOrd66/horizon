@@ -41,6 +41,15 @@ pub trait ChunkAccess {
     /// outside the chunk or the range [`min_y`](Self::min_y) and [`height`](Self::height) give is
     /// skipped.
     fn set_block(&mut self, pos: [i32; 3], state: BlockState) -> bool;
+    /// The name of the biome at block `pos` (`minecraft:plains`), as the chunk's biome cells hold
+    /// it: they are filled before `build_terrain` runs, so a generator can pick a surface by
+    /// biome. Biomes are stored per 4x4x4 cell. None for a position outside the chunk or the
+    /// range [`min_y`](Self::min_y) and [`height`](Self::height) give, and for a level whose
+    /// biomes the engine does not name (one with no vanilla stage and a fixed biome source).
+    fn biome_at(&self, pos: [i32; 3]) -> Option<String> {
+        let _ = pos;
+        None
+    }
 }
 
 /// The vanilla stages a level runs around a mod's terrain, in vanilla's chunk
@@ -82,6 +91,53 @@ pub trait ChunkGenerator: Send + Sync + 'static {
     fn vanilla_stages(&self) -> VanillaStages {
         VanillaStages::default()
     }
+    /// Whether this generator leaves some chunks to vanilla, asked once, at registration. True
+    /// makes the level run vanilla's whole pipeline (noise terrain, surface, carvers, structures
+    /// and features) over every chunk [`owns_chunk`](Self::owns_chunk) declines, while the chunks
+    /// it owns get [`build_terrain`](Self::build_terrain) and the
+    /// [`vanilla_stages`](Self::vanilla_stages) it asked for. False by default: the generator owns
+    /// every chunk of its level.
+    fn declines_chunks(&self) -> bool {
+        false
+    }
+    /// The vanilla stages of the chunk it owns at `pos`, so a zone can keep vanilla caves,
+    /// structures or decoration under its own terrain; defaults to
+    /// [`vanilla_stages`](Self::vanilla_stages). Only asked when
+    /// [`declines_chunks`](Self::declines_chunks) is true, with the same purity rules as
+    /// [`owns_chunk`](Self::owns_chunk).
+    fn stages_at(&self, level: &str, seed: i64, pos: ChunkPos) -> VanillaStages {
+        let _ = (level, seed, pos);
+        self.vanilla_stages()
+    }
+    /// Whether the generator builds the chunk at `pos` of the level `level` itself. Only asked
+    /// when [`declines_chunks`](Self::declines_chunks) is true. It runs on the worldgen workers,
+    /// more than once per chunk: keep it pure, cheap and deterministic for the same level, seed
+    /// and chunk. Chunks already generated keep what they were built with.
+    fn owns_chunk(&self, level: &str, seed: i64, pos: ChunkPos) -> bool {
+        let _ = (level, seed, pos);
+        true
+    }
+    /// Whether the chunk this generator builds at `pos` gets vanilla's creature packs for a new
+    /// chunk (`NoiseBasedChunkGenerator.spawnOriginalMobs`), as the level's noise settings allow
+    /// them. False by default: a mod's terrain has none. A chunk it declines under
+    /// [`declines_chunks`](Self::declines_chunks) gets them as vanilla's own does. Same purity rules
+    /// as [`owns_chunk`](Self::owns_chunk); asked on the game thread when a chunk is first built.
+    /// A separate method, not a [`VanillaStages`] field: that type is published and exhaustive.
+    fn vanilla_mobs_at(&self, level: &str, seed: i64, pos: ChunkPos) -> bool {
+        let _ = (level, seed, pos);
+        false
+    }
+}
+
+/// The vanilla levels whose generator a mod replaced (`replace_level_generator`), `(level,
+/// generator id)`, for the executable to hand to the engine before any world opens.
+// hidden: the game's startup adapter reads them; mods declare them through the registrar.
+#[doc(hidden)]
+pub fn level_generator_replacements() -> Vec<(String, String)> {
+    crate::parts::installed_level_generator_list()
+        .iter()
+        .map(|(level, generator)| (level.to_string(), generator.to_string()))
+        .collect()
 }
 
 /// A registered API generator, before the game builds its worker adapter.

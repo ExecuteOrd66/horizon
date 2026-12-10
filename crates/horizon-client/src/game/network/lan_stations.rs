@@ -13,6 +13,7 @@ use horizon_client::{
     containers::BlockEntity,
     items::ItemStack,
     menu::{AnvilCraft, Kind, Menu},
+    sound_engine::BLOCKS,
 };
 use horizon_core::random::RandomSource;
 use horizon_protocol::packets::play::{self, Clientbound as C};
@@ -30,6 +31,27 @@ pub(super) struct GuestStation {
     sent_data: Vec<Option<i32>>,
     /// The game time of the menu's last sound (`lastSoundTime`).
     last_sound: u64,
+}
+
+impl GuestStation {
+    /// Whether a stonecutter's input, as it is now, is one a client on `older` (`None`: 26.3) is
+    /// shown as a stand-in. Such a client lists the recipes of the item it is shown, the game
+    /// those of the item that is there, so its button would pick another recipe than the one it
+    /// shows. `item_id` gives an item's pinned id.
+    fn stonecutter_input_is_stand_in(
+        &self,
+        older: Option<horizon_protocol::adapter::ServerVersion>,
+        item_id: impl FnOnce(&std::sync::Arc<str>) -> i32,
+    ) -> bool {
+        let Some(version) = older else {
+            return false;
+        };
+        self.kind == StationKind::Stonecutter
+            && self
+                .menu
+                .slot(0)
+                .is_some_and(|s| !version.shows_item(item_id(&s.item)))
+    }
 }
 
 /// A guest's open lectern: `LecternMenu` over the block entity, made on the
@@ -62,22 +84,35 @@ impl Game<'_> {
     /// A workstation a guest's use opened (`ServerPlayer.openMenu`); false
     /// when guests can't use that one yet.
     pub(super) fn lan_open_station(&mut self, conn: u32, station: &Station) -> bool {
-        let Some((menu_type, kind, _)) = menu_of(station.kind) else {
-            return false;
-        };
+        self.lan_open_station_at(conn, station.kind, station.pos, Vec::new())
+            .is_some()
+    }
+
+    /// `lan_open_station` of a station `kind` at `pos`, its input slots starting with `inputs`
+    /// (a mod's station with no block, game/modding/native_stations.rs): None when guests can't
+    /// use that kind, Some(None) when a mod stopped it or no window opened, else its window.
+    pub(super) fn lan_open_station_at(
+        &mut self,
+        conn: u32,
+        kind: StationKind,
+        pos: [i32; 3],
+        inputs: Vec<Option<ItemStack>>,
+    ) -> Option<Option<i32>> {
+        let station_kind = kind;
+        let (menu_type, kind, input_slots) = menu_of(station_kind)?;
         // The mods may stop the menu; the click is spent.
-        if !self.guest_may_open(conn, menu_type, Some(station.pos)) {
-            return true;
+        if !self.guest_may_open(conn, menu_type, Some(pos)) {
+            return Some(None);
         }
         // ServerPlayer.openMenu closes the menu that was open.
         self.guest_close_all(conn);
-        let title = horizon_protocol::text::translatable(station.kind.title_key(), &[]);
+        let title = horizon_protocol::text::translatable(station_kind.title_key(), &[]);
         let Some(window) = self
             .lan
             .as_mut()
             .and_then(|host| host.hub.open_window(conn, menu_type, title))
         else {
-            return true;
+            return Some(None);
         };
         let mut menu = Box::new(Menu::new(kind));
         menu.set_registry_id(Some(menu_type));
@@ -105,14 +140,27 @@ impl Game<'_> {
             }
         }
         if kind == Kind::Beacon {
-            menu.data = self.beacon_data(station.pos).to_vec();
+            menu.data = self.beacon_data(pos).to_vec();
+        }
+        if !inputs.is_empty()
+            && let Some(gi) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+        {
+            self.guest_menu_op(gi, &mut menu, |menu, env| {
+                for (slot, stack) in input_slots.zip(inputs) {
+                    menu.set_slot(env, slot, stack);
+                }
+            });
+            self.lan_station_created(gi, station_kind, pos, &mut menu, true, false);
         }
         if let Some(host) = self.lan.as_mut() {
             *host.menus.entry(conn).or_default().station = Some(GuestStation {
                 window,
                 state: 0,
-                kind: station.kind,
-                pos: station.pos,
+                kind: station_kind,
+                pos,
                 menu,
                 sent_data: Vec::new(),
                 last_sound: 0,
@@ -120,13 +168,80 @@ impl Game<'_> {
         }
         self.lan_send_station(conn);
         self.player_menu_opening(conn);
-        true
+        Some(Some(window))
+    }
+
+    /// The mods' say on a station's result once createResult ran on guest `gi`'s `menu`:
+    /// `AnvilUpdateEvent`, `GrindstoneEvent.OnPlaceItem` and `PrepareSmithing`. After a
+    /// click that changed the inputs (`recomputed`) and not after a cancelled take, and on a
+    /// station a mod opened with inputs.
+    fn lan_station_created(
+        &mut self,
+        gi: usize,
+        kind: StationKind,
+        pos: [i32; 3],
+        menu: &mut Menu,
+        recomputed: bool,
+        cancelled: bool,
+    ) {
+        // AnvilUpdateEvent after createResult; a cancelled take's undo
+        // is no createResult.
+        let anvil_created = kind == StationKind::Anvil && menu.anvil_created() && !cancelled;
+        if anvil_created
+            && mod_api::__private::listened(mod_api::HookId::AnvilUpdate)
+            && let Some(mut update) = menu.anvil_update()
+        {
+            let (uuid, entity_id) = self
+                .lan
+                .as_ref()
+                .map(|host| (host.hub.guests[gi].uuid, host.hub.guests[gi].entity_id))
+                .unwrap_or((0, 0));
+            let mut cancel = false;
+            self.api_anvil_update(uuid, entity_id, pos, &mut update, &mut cancel);
+            menu.anvil_updated(update, cancel);
+        }
+        if recomputed && kind == StationKind::Grindstone && menu.grind_hook {
+            let (uuid, entity_id) = self
+                .lan
+                .as_ref()
+                .map(|host| (host.hub.guests[gi].uuid, host.hub.guests[gi].entity_id))
+                .unwrap_or((0, 0));
+            let mut place = menu.grindstone_place();
+            let mut cancel = false;
+            self.api_grindstone_place(uuid, entity_id, pos, &mut place, &mut cancel);
+            menu.grindstone_placed(place, cancel);
+        }
+        if recomputed && kind == StationKind::Smithing {
+            let (uuid, name) = self
+                .lan
+                .as_ref()
+                .map(|host| {
+                    let guest = &host.hub.guests[gi];
+                    (guest.uuid, guest.name.clone())
+                })
+                .unwrap_or((0, String::new()));
+            let mut result = menu.slot(3).cloned();
+            self.native_prepare_smithing(uuid, &name, pos, &mut result);
+            let env = self.menu_env();
+            menu.set_slot(&env, 3, result);
+        }
     }
 
     /// Runs `op` on the guest's open station (window `window`, any when
     /// None) with their inventory in it, then sends what changed. False when
-    /// no such window is open.
+    /// no such window is open. The station is out of the guest's menus while the mods are asked
+    /// (`anvil_update`, `anvil_craft_pre`...), so it is busy: a hook can't open another in its
+    /// place.
     fn lan_station_op(
+        &mut self,
+        conn: u32,
+        window: Option<i32>,
+        op: impl FnOnce(&mut Menu, &horizon_client::menu::Env),
+    ) -> bool {
+        self.with_station_busy(conn, |game| game.lan_station_op_busy(conn, window, op))
+    }
+
+    fn lan_station_op_busy(
         &mut self,
         conn: u32,
         window: Option<i32>,
@@ -140,6 +255,10 @@ impl Game<'_> {
         else {
             return false;
         };
+        // A mod's station with no block works where the player stands now.
+        if let Some(pos) = self.portable_station_pos(conn, gs.window) {
+            gs.pos = pos;
+        }
         let guest = self
             .lan
             .as_ref()
@@ -226,48 +345,7 @@ impl Game<'_> {
                             .enumerate()
                             .any(|(s, b)| gs.menu.slot(s) != b.as_ref())
                 });
-            // AnvilUpdateEvent after createResult; a cancelled take's undo
-            // is no createResult.
-            let anvil_created =
-                gs.kind == StationKind::Anvil && gs.menu.anvil_created() && !cancelled;
-            if anvil_created
-                && mod_api::__private::listened(mod_api::HookId::AnvilUpdate)
-                && let Some(mut update) = gs.menu.anvil_update()
-            {
-                let (uuid, entity_id) = self
-                    .lan
-                    .as_ref()
-                    .map(|host| (host.hub.guests[gi].uuid, host.hub.guests[gi].entity_id))
-                    .unwrap_or((0, 0));
-                let mut cancel = false;
-                self.api_anvil_update(uuid, entity_id, gs.pos, &mut update, &mut cancel);
-                gs.menu.anvil_updated(update, cancel);
-            }
-            if recomputed && gs.kind == StationKind::Grindstone && gs.menu.grind_hook {
-                let (uuid, entity_id) = self
-                    .lan
-                    .as_ref()
-                    .map(|host| (host.hub.guests[gi].uuid, host.hub.guests[gi].entity_id))
-                    .unwrap_or((0, 0));
-                let mut place = gs.menu.grindstone_place();
-                let mut cancel = false;
-                self.api_grindstone_place(uuid, entity_id, gs.pos, &mut place, &mut cancel);
-                gs.menu.grindstone_placed(place, cancel);
-            }
-            if recomputed && gs.kind == StationKind::Smithing {
-                let (uuid, name) = self
-                    .lan
-                    .as_ref()
-                    .map(|host| {
-                        let guest = &host.hub.guests[gi];
-                        (guest.uuid, guest.name.clone())
-                    })
-                    .unwrap_or((0, String::new()));
-                let mut result = gs.menu.slot(3).cloned();
-                self.native_prepare_smithing(uuid, &name, gs.pos, &mut result);
-                let env = self.menu_env();
-                gs.menu.set_slot(&env, 3, result);
-            }
+            self.lan_station_created(gi, gs.kind, gs.pos, &mut gs.menu, recomputed, cancelled);
             self.lan_station_sounds(&mut gs);
             if let Some(amount) = gs.menu.ground.take() {
                 self.grindstone_taken(gs.pos, amount);
@@ -473,8 +551,11 @@ impl Game<'_> {
             self.level_event_at(1044, gs.pos, 0);
         } else {
             let creative = gs.menu.creative;
-            // A broken anvil closes the menu on the next stillValid check.
-            self.anvil_used(gs.pos, creative);
+            // A broken anvil closes the menu on the next stillValid check. An anvil a mod
+            // opened with no block wears none: its mod wears its item after the post hook.
+            if !self.is_portable_station(conn, gs.window) {
+                self.anvil_used(gs.pos, creative);
+            }
             if let Some(craft) = craft
                 && let Some((uuid, name)) = self
                     .lan
@@ -684,7 +765,10 @@ impl Game<'_> {
     }
 
     /// The sounds the menu played, at the station (heard by everyone around,
-    /// as `level.playSound(null, pos, ...)`), once per tick.
+    /// as `level.playSound(null, pos, ...)`), once per tick. The result
+    /// slots' `onTake` (`LoomMenu`, `StonecutterMenu`,
+    /// `CartographyTableMenu`) play their `ui.*.take_result` on
+    /// `SoundSource.BLOCKS`, not on the UI source their names suggest.
     fn lan_station_sounds(&mut self, gs: &mut GuestStation) {
         let sounds = std::mem::take(&mut gs.menu.sounds);
         if sounds.is_empty() || gs.last_sound == self.ticks {
@@ -694,7 +778,7 @@ impl Game<'_> {
         let at = gs.pos.map(|v| f64::from(v) + 0.5);
         // The menu's `lastSoundTime` lets one sound through per tick, however
         // many results a shift-click took.
-        self.audio.play(sounds[0], Some(at), 1.0, 1.0);
+        self.audio.play_on(BLOCKS, sounds[0], Some(at), 1.0, 1.0);
     }
 
     /// A click on the guest's station window; false for other windows.
@@ -770,6 +854,22 @@ impl Game<'_> {
             .and_then(|p| p.station.as_ref())
             .filter(|s| s.window == window)
             .map(|s| s.kind);
+        // An older client's choice for a stand-in input is refused (until the index is translated),
+        // judged by the input in the slot now: a swap it sent before this click is already in it,
+        // whatever contents it was last sent.
+        if let Some(host) = self.lan.as_mut() {
+            let older = host.hub.guest(conn).and_then(|g| g.sender.older_client);
+            let hub = &mut host.hub;
+            let stand_in = host
+                .menus
+                .get(&conn)
+                .and_then(|p| p.station.as_ref())
+                .filter(|s| s.window == window)
+                .is_some_and(|s| s.stonecutter_input_is_stand_in(older, |item| hub.item_id(item)));
+            if stand_in {
+                return;
+            }
+        }
         self.lan_station_op(conn, Some(window), |menu, env| {
             selected = menu.button(env, id);
         });
@@ -899,8 +999,22 @@ impl Game<'_> {
             .as_ref()
             .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
         else {
+            self.portable_station_closed(conn, gs.window);
             return true;
         };
+        // A mod's station with no block: the mods may keep its inputs first.
+        let mut gs = gs;
+        if let Some((menu_type, _, range)) = menu_of(gs.kind) {
+            let mut inputs: Vec<Option<ItemStack>> =
+                range.clone().map(|s| gs.menu.slot(s).cloned()).collect();
+            if self.portable_station_closing(conn, gs.window, menu_type, &mut inputs) {
+                for (slot, stack) in range.zip(inputs) {
+                    if stack.is_none() {
+                        gs.menu.load_slot(slot, None);
+                    }
+                }
+            }
+        }
         // AbstractContainerMenu.removed: the carried stack first, then the inputs.
         let mut back: Vec<ItemStack> = self
             .lan
@@ -1073,7 +1187,9 @@ impl Game<'_> {
                 continue;
             };
             let (window, beacon, pos) = (gs.window, gs.kind == StationKind::Beacon, gs.pos);
-            let invalid = !self.lan_station_valid(g, gs);
+            let invalid = !self
+                .portable_station_valid(g, window)
+                .unwrap_or_else(|| self.lan_station_valid(g, gs));
             if invalid {
                 self.lan_station_closed(conn, Some(window));
                 if let Some(host) = self.lan.as_mut() {
@@ -1171,3 +1287,13 @@ pub(super) fn station_inputs(gs: &GuestStation) -> Vec<ItemStack> {
         .map(|(_, _, inputs)| inputs.filter_map(|s| gs.menu.slot(s).cloned()).collect())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "lan_stations/portable_anvil_tests.rs"]
+mod portable_anvil_tests;
+#[cfg(test)]
+#[path = "lan_stations/stonecutter_stand_in_tests.rs"]
+mod stonecutter_stand_in_tests;
+#[cfg(test)]
+#[path = "lan_stations/take_sound_tests.rs"]
+mod take_sound_tests;

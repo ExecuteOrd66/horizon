@@ -17,9 +17,12 @@
 //! of its own.
 #[path = "pad_menu/keys.rs"]
 mod keys;
+#[cfg(test)]
+#[path = "pad_menu/mod_screen_tests.rs"]
+mod mod_screen_tests;
 
 use super::event_loop::EventLoopCtl;
-use super::{Game, Screen, key_focus};
+use super::{Game, Screen, books::BookScreen, editor_overlay::EditorOverlay, key_focus};
 use horizon_client::actions::Action;
 use horizon_client::{
     Result,
@@ -68,6 +71,8 @@ struct Pending {
     before: Vec<Rect>,
     /// How far the list was scrolled, when it has a scrollbar.
     amount: Option<f32>,
+    /// The keyboard's focus took the step: its later scrolls are its sends too.
+    keyboard: bool,
 }
 
 /// What the focused widget is called (`widgets::slug`), found again by that when it moves: a list
@@ -166,6 +171,9 @@ pub(super) struct MenuCursor {
     pub(super) trigger: Option<HeldTrigger>,
     /// The keyboard was closed on this screen (it doesn't open by itself again).
     osk_dismissed: bool,
+    /// Steam's keyboard asked for over this screen: the `xdg-open` still dispatching the link.
+    /// If it fails, Horizon's keyboard opens instead (`pad_steam_keyboard_answer`).
+    steam_keyboard: Option<(std::process::Child, Screen)>,
     /// The keyboard drives the focus (`key_focus`: Tab, the arrows, Enter):
     /// focus mode whatever the screen, the OS pointer shown.
     pub(super) keyboard: bool,
@@ -180,6 +188,14 @@ pub(super) struct MenuCursor {
     shortcut_focus: Option<Rect>,
     /// A pointer event the pad or the keyboard sends is being handled.
     pub(super) synthetic: bool,
+    /// The pad's pointer event being handled reaches the mods' mouse hooks (`pad_synthetic_event`).
+    hooks_hear: bool,
+    /// The keyboard's focus sends the pointer event being handled (`Game::key_focus_sends`).
+    key_sends: bool,
+    /// The pad's left and right presses that reached the mouse hooks: their releases are owed.
+    hooked: [bool; 2],
+    /// `widgets::generation() + 1` when a mod's screen last drew a text field with the focus.
+    mod_field_drawn: std::cell::Cell<u64>,
     /// Where the real mouse last moved the pointer (window pixels).
     real_pointer: Option<PhysicalPosition<f64>>,
     /// The screen the keyboard's focus is on (`Game::key_screen`), and the
@@ -370,6 +386,9 @@ impl Game<'_> {
 
     /// The open screen is one the crosshair drives, whatever is over it.
     fn pad_pointer_screen(&self) -> bool {
+        if let Some(editor) = self.active_editor_overlay() {
+            return editor == EditorOverlay::Book;
+        }
         matches!(
             self.screen,
             Screen::HudEditor
@@ -377,8 +396,7 @@ impl Game<'_> {
                 | Screen::Creative
                 | Screen::Stats
                 | Screen::Advancements
-        ) || self.book.is_some()
-            || (self.screen == Screen::Options && self.ui.options.page() == Page::Packs)
+        ) || (self.screen == Screen::Options && self.ui.options.page() == Page::Packs)
     }
 
     pub(super) fn pad_focus_mode(&self) -> bool {
@@ -621,24 +639,66 @@ impl Game<'_> {
 
     /// A click (press and release) at a point, the pointer staying there.
     /// A pointer event of the pad's or the keyboard's, as the window would
-    /// send it (marked, so it isn't taken for the real mouse).
+    /// send it (marked, so it isn't taken for the real mouse). Over a mod's
+    /// own screen the pad's reach the mouse hooks, and so does the release of
+    /// a press that reached them, wherever the screen has gone since.
     fn pad_synthetic_event(
         &mut self,
         event_loop: &dyn EventLoopCtl,
         id: WindowId,
         event: WindowEvent,
     ) {
+        let button = match &event {
+            WindowEvent::MouseInput {
+                state,
+                button: b @ (MouseButton::Left | MouseButton::Right),
+                ..
+            } => Some((
+                usize::from(*b == MouseButton::Right),
+                *state == ElementState::Pressed,
+            )),
+            _ => None,
+        };
+        let owed = button.is_some_and(|(i, pressed)| !pressed && self.pad.menu.hooked[i]);
+        let hear = owed
+            || (!self.pad.menu.key_sends && !self.prompt_open() && self.mod_screen().is_some());
         let was = std::mem::replace(&mut self.pad.menu.synthetic, true);
+        let heard = std::mem::replace(&mut self.pad.menu.hooks_hear, hear);
         self.handle_window_event(event_loop, id, event, super::input_trace::InputOrigin::Game);
         self.pad.menu.synthetic = was;
+        self.pad.menu.hooks_hear = heard;
+        if let Some((i, pressed)) = button {
+            self.pad.menu.hooked[i] = pressed && hear;
+        }
     }
 
     /// The event being handled is one the pad or the keyboard's focus made
-    /// up (`pad_synthetic_event`), not the window's. A controller's click or
+    /// up (`pad_synthetic_event`), or a registered input source made
+    /// (`input_made_pointer_event`), not the window's. A controller's click or
     /// a focused widget's is not the mouse, so the native mods' mouse hooks
-    /// skip it.
+    /// skip it, but for the pad's over a mod's own screen (`pad_mod_screen_input`).
     pub(super) fn pad_synthetic_input(&self) -> bool {
-        self.pad.menu.synthetic
+        self.input_made_pointer_event()
+    }
+
+    /// The pad's pointer event being handled reaches the mods' mouse hooks as the mouse's does:
+    /// a mod's own screen takes its input only through them.
+    pub(in crate::game) fn pad_mod_screen_input(&self) -> bool {
+        self.pad.menu.hooks_hear
+    }
+
+    /// A mod's own screen drew one of its text fields with the focus, in the frame being drawn.
+    pub(super) fn pad_mod_field_drawn(&self) {
+        if self.mod_screen().is_some() {
+            self.pad.menu.mod_field_drawn.set(widgets::generation() + 1);
+        }
+    }
+
+    /// A text field of the open mod's screen had the focus in the last drawn frame (or the one
+    /// being drawn): the on-screen keyboard types into it.
+    fn pad_mod_field_focused(&self) -> bool {
+        let at = self.pad.menu.mod_field_drawn.get();
+        self.mod_screen().is_some() && at != 0 && at >= widgets::generation()
     }
 
     fn pad_click_at(&mut self, event_loop: &dyn EventLoopCtl, at: (f32, f32), right: bool) {
@@ -945,7 +1005,9 @@ impl Game<'_> {
                 }
             }
             // A sign has no field to press, so A opens its keyboard from anywhere on it.
-            Button::South if !prompt && self.sign_edit.is_some() => self.pad_open_keyboard(),
+            Button::South if self.active_editor_overlay() == Some(EditorOverlay::Sign) => {
+                self.pad_open_keyboard()
+            }
             Button::South | Button::West => {
                 self.pad_take_pointer(event_loop);
                 self.pad_pointer_button(event_loop, button == Button::West, true);
@@ -1248,6 +1310,7 @@ impl Game<'_> {
                     tries: 1,
                     before: rects,
                     amount: list_amount(&areas, &focus.rect),
+                    keyboard: self.pad.menu.key_sends,
                 });
             }
             None => {}
@@ -1626,6 +1689,7 @@ impl Game<'_> {
                 self.pad_step(event_loop, button);
             }
         }
+        self.pad_steam_keyboard_answer();
         self.pad_auto_keyboard();
         // Vanilla's keyboard focus leaves the mouse pointer alone.
         self.pad_show_os_pointer(self.pad.menu.pos.is_none() || self.pad.menu.keyboard);
@@ -1848,7 +1912,11 @@ impl Game<'_> {
             match step {
                 Some(i) => self.pad_focus_on(event_loop, targets[i]),
                 None if shift.is_some() && p.tries < SCROLL_TRIES => {
-                    self.pad_step_wheel(event_loop, p.button);
+                    if p.keyboard {
+                        self.key_focus_sends(|game| game.pad_step_wheel(event_loop, p.button));
+                    } else {
+                        self.pad_step_wheel(event_loop, p.button);
+                    }
                     self.pad.menu.pending = Some(Pending {
                         from,
                         generation: widgets::generation(),
@@ -2040,9 +2108,11 @@ impl Game<'_> {
     /// fields, the LAN port, a dialog's input, the command box and the edit
     /// screens of the jigsaw, structure and test blocks.
     fn pad_typing(&self) -> bool {
+        if let Some(editor) = self.active_editor_overlay() {
+            return editor == EditorOverlay::Sign
+                || matches!(self.book, Some(BookScreen::Edit { .. }));
+        }
         (self.screen == Screen::Chat && self.title.is_none())
-            || self.sign_edit.is_some()
-            || matches!(self.book, Some(super::books::BookScreen::Edit { .. }))
             || (self.screen == Screen::Creative && self.creative_screen.tab().search)
             || self.recipe_search_focused()
             || self.station_typing()
@@ -2059,16 +2129,18 @@ impl Game<'_> {
         self.pad_typing()
             || self.title.is_some()
             || matches!(self.screen, Screen::Options | Screen::WorldOptions)
+            || self.pad_mod_field_focused()
     }
 
     /// Enter on these goes on to a new line: a dialog's, a sign's or a book's page.
     fn pad_enter_keeps_typing(&self) -> bool {
-        self.dialog_typing_lines()
-            || self.sign_edit.is_some()
-            || matches!(
-                self.book,
-                Some(super::books::BookScreen::Edit { signing: false, .. })
-            )
+        match self.active_editor_overlay() {
+            Some(EditorOverlay::Sign) => true,
+            Some(EditorOverlay::Book) => {
+                matches!(self.book, Some(BookScreen::Edit { signing: false, .. }))
+            }
+            None => self.dialog_typing_lines(),
+        }
     }
 
     /// Open the on-screen keyboard over the focused field: Horizon's, or
@@ -2077,16 +2149,43 @@ impl Game<'_> {
     fn pad_open_keyboard(&mut self) {
         // Without xdg-open (macOS, Windows), Horizon's keyboard instead.
         if gamepad::steam_keyboard(self.settings.controller.keyboard)
-            && std::process::Command::new("xdg-open")
+            && let Ok(child) = std::process::Command::new("xdg-open")
                 .arg("steam://open/keyboard")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .is_ok()
         {
+            self.pad.menu.steam_keyboard = Some((child, self.screen));
             return;
         }
+        self.pad_open_horizon_keyboard();
+    }
+
+    /// Each poll: the link to Steam's keyboard came back. When nothing took it (`xdg-open`
+    /// failed), Horizon's keyboard opens over the same screen. A link that went through can't
+    /// tell whether Steam showed its keyboard.
+    fn pad_steam_keyboard_answer(&mut self) {
+        let Some((child, screen)) = &mut self.pad.menu.steam_keyboard else {
+            return;
+        };
+        let screen = *screen;
+        let failed = match child.try_wait() {
+            Ok(None) => return,
+            Ok(Some(status)) => !status.success(),
+            Err(_) => true,
+        };
+        self.pad.menu.steam_keyboard = None;
+        if failed {
+            log::warn!("Controllers: Steam's keyboard didn't open; Horizon's opens instead");
+            if self.screen == screen && self.pad.menu.osk.is_none() {
+                self.pad_open_horizon_keyboard();
+            }
+        }
+    }
+
+    /// Horizon's own keyboard over the focused field.
+    fn pad_open_horizon_keyboard(&mut self) {
         let suggests = self.screen == Screen::Chat && self.title.is_none() && !self.dialog_open();
         self.pad.menu.osk = Some(Keyboard::new(self.pad_enter_keeps_typing(), suggests));
     }
@@ -2103,8 +2202,10 @@ impl Game<'_> {
             self.pad.in_use,
             menu.open_polls,
             !self.prompt_open()
-                && ((self.screen == Screen::Chat && !self.ui.in_bed_chat)
-                    || self.sign_edit.is_some()),
+                && match self.active_editor_overlay() {
+                    Some(editor) => editor == EditorOverlay::Sign,
+                    None => self.screen == Screen::Chat && !self.ui.in_bed_chat,
+                },
         ) {
             self.pad.menu.osk_dismissed = true;
             self.pad_open_keyboard();
@@ -2126,7 +2227,10 @@ impl Game<'_> {
             Output::Done => (Some(KeyCode::Enter), None),
             // Chat's suggestions (CommandSuggestions.keyPressed): Tab, Up and Down.
             Output::Complete | Output::Previous | Output::Next => {
-                if self.screen == Screen::Chat && !self.dialog_open() {
+                if self.screen == Screen::Chat
+                    && !self.prompt_open()
+                    && self.active_editor_overlay().is_none()
+                {
                     let key = match out {
                         Output::Complete => KeyCode::Tab,
                         Output::Previous => KeyCode::ArrowUp,
@@ -2158,15 +2262,30 @@ impl Game<'_> {
             if let Err(e) = result {
                 log::warn!("Horizon: on-screen keyboard: {e}");
             }
+        } else if self.prompt_open() {
+            // The keyboard can still be up for one poll after a prompt covers its field.
+            return;
+        } else if let Some(editor) = self.active_editor_overlay() {
+            if key.is_some_and(|key| self.screen_key_pressed(key, false)) {
+                return;
+            }
+            let text = text.and_then(|text| self.editor_text_pre(text));
+            if key.is_some() || text.is_some() {
+                self.editor_input(editor, key, text.as_deref());
+            }
+        } else if self.pad_mod_field_focused() {
+            // A mod's own screen hears its typing through the hooks, as the keyboard's.
+            match text {
+                Some(t) => self.screen_chars_typed(Some(t)),
+                None => {
+                    self.screen_key_pressed(key.expect("a key"), false);
+                }
+            }
         } else if self.screen == Screen::Chat && self.title.is_none() {
             match text {
                 Some(t) => self.chat_type(t),
                 None => self.chat_key_code(key.expect("a key"), None),
             }
-        } else if self.sign_edit.is_some() {
-            self.sign_input(key, text);
-        } else if self.book.is_some() {
-            self.book_input(key, text);
         } else if self.screen == Screen::Creative && self.creative_screen.tab().search {
             if backspace {
                 self.creative_search_backspace(false);
@@ -2247,17 +2366,23 @@ impl Game<'_> {
     /// quill saves and closes, a sign closes and sends its text); a dialog's input has none, so
     /// the keyboard closes. Never a new line: that's the New Line key.
     fn pad_osk_done_lines(&mut self) {
+        let editor = self.active_editor_overlay();
+        if editor.is_some() && self.screen_key_pressed(KeyCode::Enter, false) {
+            return;
+        }
         self.pad.menu.osk = None;
         self.pad.menu.osk_dismissed = true;
         if self.dialog_typing_lines() {
             return;
         }
-        if self.sign_edit.is_some() {
-            self.close_sign_editor();
-        } else if self.book.is_some()
-            && let Err(e) = self.book_control(Some("done"))
-        {
-            log::warn!("Horizon: on-screen keyboard: {e}");
+        match editor {
+            Some(EditorOverlay::Sign) => self.close_sign_editor(),
+            Some(EditorOverlay::Book) => {
+                if let Err(e) = self.book_control(Some("done")) {
+                    log::warn!("Horizon: on-screen keyboard: {e}");
+                }
+            }
+            None => {}
         }
     }
 
@@ -2385,6 +2510,7 @@ mod tests {
     fn labelled(label: &str, rect: Rect) -> widgets::Widget {
         let [x, y, w, h] = rect;
         widgets::Widget {
+            id: None,
             label: label.to_owned(),
             x,
             y,

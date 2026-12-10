@@ -239,8 +239,8 @@ impl SlotRef<'_> {
     /// Whether `sent` (the copy the menu keeps of what the client was last
     /// told, none for a slot it never got) already holds this stack. Both
     /// sides are compared by value: storages hand out a fresh `ItemStack`
-    /// every read, its `Box<StackData>` included, so the nested contents of
-    /// a shulker or a book are compared too.
+    /// every read, so the nested contents of a shulker or a book are
+    /// compared too.
     pub(super) fn matches_sent(&self, sent: Option<&Option<ItemStack>>) -> bool {
         match self {
             SlotRef::Borrowed(now) => sent.is_some_and(|sent| sent.as_ref() == *now),
@@ -691,7 +691,28 @@ impl View<'_> {
         {
             return false;
         }
-        stack.is_none_or(|s| rules.may_pickup(i, s))
+        stack.is_none_or(|s| rules.may_pickup(i, s) && self.parts_may_pickup(i, s, rules))
+    }
+    /// The parts' `menu_slot_pickup` for `stack` in menu slot `i` of the guest's open container.
+    /// The guest's own inventory menu (window 0) is not asked here: its clicks run through
+    /// `Menu`, which asks as `PLAYER_INVENTORY_MENU`.
+    fn parts_may_pickup(&self, i: usize, stack: &ItemStack, rules: &dyn Rules) -> bool {
+        let Some(menu) = self
+            .guest
+            .menu
+            .as_ref()
+            .filter(|_| self.container.is_some())
+        else {
+            return true;
+        };
+        let (index, context) = self.slot_context(i);
+        crate::menu::apply_menu_slot_pickup(
+            rules.slot_rules(),
+            &menu.registry_id,
+            index,
+            stack,
+            context,
+        )
     }
     /// The ranges quick move uses: (container start..end, main, hotbar).
     fn player_ranges(&self) -> (std::ops::Range<usize>, std::ops::Range<usize>) {

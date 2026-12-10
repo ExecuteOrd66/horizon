@@ -544,7 +544,7 @@ fn cauldron_register_to_all_and_admission_errors() {
             "{error}"
         );
         let mut items = game.items().clone();
-        items.items.remove("test:syrup_bottle");
+        Arc::make_mut(&mut items.items).remove("test:syrup_bottle");
         let mut registrar = Registrar {
             table: Table::default(),
             items: &items,
@@ -802,3 +802,6 @@ fn cauldron_tag_registration_normalizes_admits_and_expands_over_the_complete_set
         );
     });
 }
+
+#[path = "water_cauldron.rs"]
+mod water_cauldron;

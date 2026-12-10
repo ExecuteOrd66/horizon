@@ -76,6 +76,11 @@ pub(in crate::game) enum TeleportMotion {
     /// `Entity.teleportTo(ServerLevel, ..)`, as `/tp` calls it: no delta and no
     /// `Relative.DELTA`, so the entity arrives still.
     Stop,
+    /// The same transition from a relative destination: `TeleportCommand.getRelatives`
+    /// drops only `Relative.position` across levels and keeps `Relative.direction`,
+    /// so the axes it names keep the entity's motion
+    /// (`PositionMoveRotation.calculateAbsolute`) and the others go to zero.
+    KeepAxes([bool; 3]),
     /// A portal's `Relative.DELTA` with no delta of its own: the entity keeps
     /// the motion it had (`PositionMoveRotation.of(this)`), unturned.
     Keep,
@@ -421,6 +426,11 @@ impl Game<'_> {
             });
             let kept = match motion {
                 TeleportMotion::Keep => horizon_client::entity_nbt::motion(&tag),
+                TeleportMotion::KeepAxes(relative) => super::commands::teleport_velocity(
+                    horizon_client::entity_nbt::motion(&tag),
+                    relative,
+                    false,
+                ),
                 TeleportMotion::Stop => Vec3::ZERO,
             };
             let to = Vec3::new(at[0], at[1], at[2]);
@@ -443,6 +453,15 @@ impl Game<'_> {
             game.enter_level(destination)?;
             game.spawn_teleported_entity(Self::chunk_of(to), tag.into(), Some(state));
             game.enter_level(source)?;
+            game.teleport_spectators_of(
+                &[id],
+                &super::server_travel::Along {
+                    to: destination,
+                    at: Some(at),
+                    rotation: Some([yaw, pitch]),
+                    portal: None,
+                },
+            );
             Ok(Some(true))
         })
         .unwrap_or(Ok(Some(false)))
@@ -485,6 +504,9 @@ impl Game<'_> {
             game.prepare_vehicle_transition(root);
             let kept = match motion {
                 TeleportMotion::Keep => game.transition_motion(target),
+                TeleportMotion::KeepAxes(relative) => game
+                    .transition_motion(target)
+                    .map(|motion| super::commands::teleport_velocity(motion, relative, false)),
                 TeleportMotion::Stop => None,
             };
             let from = game.place_teleport_in_level(target, at, rotation, [false; 3], turn_riders);
@@ -577,6 +599,15 @@ impl Game<'_> {
             }
             game.native_joins_flush(false, 0);
             game.enter_level(source)?;
+            game.teleport_spectators_of(
+                &tree,
+                &super::server_travel::Along {
+                    to: destination,
+                    at: Some(at),
+                    rotation,
+                    portal: None,
+                },
+            );
             Ok(true)
         })
         .unwrap_or(Ok(false))
@@ -668,7 +699,13 @@ impl Game<'_> {
                         self.move_riders(id, old, new, rotation);
                     } else {
                         // This existing writer also carries this rider's descendants.
-                        self.teleport_to_in_level(target, [at.x, at.y, at.z], turn, [false; 3], true);
+                        self.teleport_to_in_level(
+                            target,
+                            [at.x, at.y, at.z],
+                            turn,
+                            [false; 3],
+                            true,
+                        );
                     }
                 }
                 continue;

@@ -27,6 +27,24 @@ fn default_cloud_particle() -> ParticleOptions {
     ParticleOptions::colored(ParticleType::EntityEffect, [1.0; 4])
 }
 
+/// `AreaEffectCloud.setRadius`: the server keeps a cloud's radius between 0
+/// and 32 (`MAX_RADIUS`). A client keeps a server's value in that range too,
+/// NaN as 0: the radius counts the particles of every tick.
+pub(super) fn cloud_radius(radius: f32) -> f32 {
+    if radius.is_nan() {
+        0.0
+    } else {
+        radius.clamp(0.0, 32.0)
+    }
+}
+
+/// `AreaEffectCloud.clientTick`'s particles of a tick once it stopped
+/// waiting: about one per square block of the disc, `ceil(PI * r * r)`.
+fn cloud_particle_count(radius: f32) -> i32 {
+    let radius = cloud_radius(radius);
+    (std::f32::consts::PI * radius * radius).ceil() as i32
+}
+
 /// `AreaEffectCloud.clientTick`: while waiting, now and then two particles
 /// near the middle; then about one per square block of the disc, drifting
 /// (an entity effect stays still).
@@ -43,10 +61,7 @@ pub(super) fn cloud_client_tick(
     let (count, spread) = if waiting {
         (2, 0.2)
     } else {
-        (
-            (std::f32::consts::PI * radius * radius).ceil() as i32,
-            radius,
-        )
+        (cloud_particle_count(radius), cloud_radius(radius))
     };
     for _ in 0..count {
         let r = particles.random();
@@ -125,11 +140,39 @@ fn remote_bullet_tick(p: &mut Projectile, w: &impl ProjectileWorld) {
 
 /// A server's client ticks a projectile itself: it flies on between the
 /// tracker's updates (10 to 20 ticks apart) with its own gravity and drag,
-/// and a block stops it there; only the server decides what it hits.
-pub(super) fn remote_projectile_tick(p: &mut Projectile, w: &impl ProjectileWorld) {
-    if !matches!(p.tick_remote(w).1, Hit::None) {
-        p.velocity = Vec3::ZERO;
+/// and a block stops it there; only the server decides what it hits. Returns
+/// the PORTAL sparks of an ender pearl that landed: `ThrownEnderpearl.onHit`
+/// runs on the client too and draws them there, while the server's
+/// `addParticle` sends nothing.
+pub(super) fn remote_projectile_tick(
+    p: &mut Projectile,
+    w: &impl ProjectileWorld,
+) -> Vec<([f64; 3], [f64; 3])> {
+    if matches!(p.tick_remote(w).1, Hit::None) {
+        return Vec::new();
     }
+    p.velocity = Vec3::ZERO;
+    if p.kind != ProjectileKind::EnderPearl {
+        return Vec::new();
+    }
+    let at = p.position;
+    ender_pearl_sparks(at, p.entity_random())
+}
+
+/// `ThrownEnderpearl.onHit`: 32 PORTAL particles at the impact, at
+/// (x, y + nextDouble() * 2, z) with a speed of (nextGaussian, 0,
+/// nextGaussian), drawn from the pearl's own random.
+pub(in crate::game) fn ender_pearl_sparks(
+    at: Vec3,
+    random: &mut impl RandomSource,
+) -> Vec<([f64; 3], [f64; 3])> {
+    (0..32)
+        .map(|_| {
+            let position = [at.x, at.y + random.next_double() * 2.0, at.z];
+            let speed = [random.next_gaussian(), 0.0, random.next_gaussian()];
+            (position, speed)
+        })
+        .collect()
 }
 
 /// `Entity.getRandomX(0.5)` / `getRandomY` / `getRandomZ(0.5)` for a shulker
@@ -144,18 +187,33 @@ fn shulker_bullet_trail_at(at: Vec3, random: &mut impl RandomSource) -> [f64; 3]
 }
 
 /// `ClientPacketListener.handleSetEntityData`'s `Fireball.DATA_ITEM_STACK`:
-/// the item the guest draws the fireball as, through `Fireball.setItem`;
-/// a kind that is no `Fireball` has none.
+/// the item the guest draws the fireball as, through `Fireball.setItem`; and
+/// a snowball's or an egg's `ThrowableItemProjectile.DATA_ITEM_STACK`, the
+/// stack its crumbs and drawing read. Another kind keeps none.
 pub(super) fn remote_projectile_item(
     projectiles: &mut horizon_client::join_seq::JoinList<Projectile, false>,
     id: u32,
     stack: ItemStack,
 ) {
-    if let Some(i) = projectiles
-        .iter()
-        .position(|p| p.id == id && p.kind.is_item_fireball())
-    {
-        projectiles.update(i, |p| p.set_item(stack));
+    let Some(i) = projectiles.iter().position(|p| p.id == id) else {
+        return;
+    };
+    match projectiles[i].kind {
+        ProjectileKind::Snowball | ProjectileKind::Egg => {
+            // An empty stack puts the kind's own item back, not the one synced before.
+            let empty = stack.count == 0 || &*stack.item == "minecraft:air";
+            projectiles.update(i, |p| {
+                if empty {
+                    p.item = None;
+                } else {
+                    p.set_thrown_item(&stack);
+                }
+            });
+        }
+        _ if projectiles[i].kind.is_item_fireball() => {
+            projectiles.update(i, |p| p.set_item(stack));
+        }
+        _ => {}
     }
 }
 
@@ -498,7 +556,7 @@ impl Game<'_> {
                     return;
                 };
                 match (index, value) {
-                    (8, Value::Float(r)) => c.radius = *r,
+                    (8, Value::Float(r)) => c.radius = cloud_radius(*r),
                     (9, Value::Bool(w)) => c.waiting = *w,
                     (10, _) => c.particle = particle.unwrap_or_else(default_cloud_particle),
                     _ => {}
@@ -537,6 +595,26 @@ impl Game<'_> {
                 }
             }
         }
+        // EyeOfEnder.DATA_ITEM_STACK: the stack an eye is drawn as.
+        if let Some(stack) = values
+            .iter()
+            .find_map(|(index, _, value)| match (index, value) {
+                (8, Value::Item(stack)) => Some(stack),
+                _ => None,
+            })
+            && self.end.eye_positions().any(|(e, _)| e == id)
+        {
+            match self.to_stack(stack) {
+                Some(stack) => {
+                    self.end.remote_eye_item(id, stack);
+                }
+                // An empty stack replaces the old one; a stack refused for its
+                // unnegotiated components leaves it.
+                None if stack.is_none() => self.end.remote_eye_cleared(id),
+                None => {}
+            }
+            return;
+        }
         if self.potions.has_thrown(id) {
             // ThrowableItemProjectile.DATA_ITEM_STACK: the potion it is.
             for (index, _, value) in values {
@@ -555,8 +633,11 @@ impl Game<'_> {
                 (8, Value::Item(stack)) => Some(stack),
                 _ => None,
             })
-            && let Some(stack) = self.to_stack(stack)
         {
+            // An empty stack is an update too: it resets the item (`to_stack` drops it).
+            let stack = self
+                .to_stack(stack)
+                .unwrap_or_else(|| ItemStack::new("minecraft:air", 0));
             remote_projectile_item(&mut self.creatures.projectiles, id, stack);
         }
         for (index, _, value) in values {
@@ -724,7 +805,7 @@ impl Game<'_> {
             self.res.facts(),
             &self.res.motion().fluids,
             Some(self.border.geometry()),
-            Some(&self.res.motion().blocks),
+            Some(world_movement!(self)),
         );
         self.tnts.retain_mut(|t| {
             // A fluid lookup that fails leaves it where its move put it.
@@ -779,6 +860,7 @@ impl Game<'_> {
         #[cfg(test)]
         nested_spawn_tests::after_lift(self, nested_spawn_tests::Point::Trident);
         let mut arrow_events = Vec::new();
+        let mut pearl_sparks = Vec::new();
         let rain = self.arrow_rain();
         let arrow_scene = self.arrow_scene(&rain);
         {
@@ -800,7 +882,7 @@ impl Game<'_> {
                     }
                 }
                 ProjectileKind::ShulkerBullet { .. } => remote_bullet_tick(p, &world),
-                _ => remote_projectile_tick(p, &world),
+                _ => pearl_sparks.extend(remote_projectile_tick(p, &world)),
             });
             for t in &mut tridents {
                 t.remote_tick(&world, self.remote_eye(t.owner));
@@ -817,6 +899,10 @@ impl Game<'_> {
         );
         for (at, event) in arrow_events {
             self.arrow_event(at, event);
+        }
+        let portal = ParticleOptions::simple(ParticleType::Portal);
+        for (at, speed) in pearl_sparks {
+            self.particles.add(&portal, at, speed);
         }
         self.arrow_effect_particles();
         let trails: Vec<Vec3> = self
@@ -851,13 +937,7 @@ impl Game<'_> {
                     continue;
                 }
                 if let Some(m) = self.mobs.iter().find(|m| m.id == target) {
-                    // Another player's motion is not known here: its step.
-                    r.velocity = Vec3::new(
-                        m.position.x - r.previous.x,
-                        m.position.y - r.previous.y,
-                        m.position.z - r.previous.z,
-                    );
-                    r.position = m.position;
+                    Self::follow_holder(r, m);
                 }
             }
             self.rocket_spark(r);
@@ -972,6 +1052,21 @@ mod tests {
     use horizon_client::mobs::Who;
     use horizon_core::geometry::Aabb;
 
+    /// `AreaEffectCloud.setRadius` keeps a radius between 0 and 32, so a
+    /// tick draws at most ceil(1024 * PI) = 3217 particles, whatever radius
+    /// a server sends.
+    #[test]
+    fn a_cloud_counts_its_particles_from_a_radius_of_at_most_32() {
+        // ceil(9 * PI) = ceil(28.27) = 29.
+        assert_eq!(cloud_particle_count(3.0), 29);
+        assert_eq!(cloud_particle_count(1.0e6), 3217);
+        assert_eq!(cloud_particle_count(f32::INFINITY), 3217);
+        assert_eq!(cloud_particle_count(f32::NAN), 0);
+        assert_eq!(cloud_particle_count(-3.0), 0);
+        assert_eq!(cloud_radius(f32::NAN), 0.0);
+        assert_eq!(cloud_radius(1.0e6), 32.0);
+    }
+
     /// A world with nothing in it: the client tick of a projectile only
     /// needs the blocks around it.
     struct Empty;
@@ -1079,6 +1174,44 @@ mod tests {
         }
     }
 
+    /// A floor whose top is at y = 100, under the whole world.
+    struct Floor;
+    impl ProjectileWorld for Floor {
+        fn clip(&self, from: Vec3, to: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+            (from.y >= 100.0 && to.y < 100.0)
+                .then(|| (Vec3::new(to.x, 100.0, to.z), [0, 99, 0], [0, 1, 0]))
+        }
+        fn in_water(&self, _: Aabb) -> bool {
+            false
+        }
+        fn targets(&self) -> &[(Who, Aabb)] {
+            &[]
+        }
+    }
+
+    /// `ThrownEnderpearl.onHit` runs on a client too: a server's pearl that
+    /// lands there bursts into its 32 PORTAL sparks, which no packet carries.
+    /// A pearl in flight and another thrown item that lands draw none.
+    #[test]
+    fn a_remote_ender_pearl_bursts_where_it_lands() {
+        let mut pearl = thrown(ProjectileKind::EnderPearl);
+        pearl.velocity = Vec3::new(0.0, -1.0, 0.0);
+        pearl.position = Vec3::new(0.0, 100.5, 0.0);
+        assert!(remote_projectile_tick(&mut pearl.clone(), &Empty).is_empty());
+        let sparks = remote_projectile_tick(&mut pearl, &Floor);
+        assert_eq!(sparks.len(), 32);
+        assert!(
+            sparks
+                .iter()
+                .all(|(at, speed)| (100.0..102.0).contains(&at[1]) && speed[1] == 0.0),
+            "{sparks:?}"
+        );
+        let mut egg = thrown(ProjectileKind::Egg);
+        egg.velocity = Vec3::new(0.0, -1.0, 0.0);
+        egg.position = Vec3::new(0.0, 100.5, 0.0);
+        assert!(remote_projectile_tick(&mut egg, &Floor).is_empty());
+    }
+
     #[test]
     fn a_thrown_item_falls_and_drags_like_a_throwable_projectile() {
         // ThrowableProjectile.tick: gravity 0.03, then the air drag 0.99F
@@ -1107,7 +1240,9 @@ mod tests {
         remote_projectile_power(&mut list, 12, 0.5);
         assert_eq!(list[0].acceleration, 0.5);
         // AbstractHurtingProjectile.applyInertia: (1.5 + 0.5) * (double) 0.95f.
-        list.update(0, |p| remote_projectile_tick(p, &Empty));
+        list.update(0, |p| {
+            remote_projectile_tick(p, &Empty);
+        });
         assert_eq!(list[0].velocity.x, 1.899_999_976_158_142);
     }
 
@@ -1146,7 +1281,6 @@ mod tests {
         let mut list: horizon_client::join_seq::JoinList<Projectile, false> = [
             tracked(ProjectileKind::LargeFireball { power: 1 }, 12),
             tracked(ProjectileKind::SmallFireball, 13),
-            tracked(ProjectileKind::Snowball, 14),
         ]
         .into_iter()
         .collect();
@@ -1157,14 +1291,32 @@ mod tests {
             "one of it, as `setItem` keeps"
         );
         // The default fire charge goes back when the server sends an empty
-        // stack, and a snowball is no `Fireball`: it has no item to set.
+        // stack.
         remote_projectile_item(&mut list, 13, ItemStack::new("minecraft:air", 1));
         assert_eq!(
             list[1].item.as_ref().map(|i| (&*i.item, i.count)),
             Some(("minecraft:fire_charge", 1))
         );
-        remote_projectile_item(&mut list, 14, ItemStack::new("minecraft:diamond", 1));
-        assert_eq!(list[2].item, None);
+    }
+
+    #[test]
+    fn a_guests_egg_breaks_into_crumbs_of_the_item_the_server_sends() {
+        // ThrowableItemProjectile.DATA_ITEM_STACK: `ThrownEgg` and `Snowball`
+        // break into `ItemParticleOption(ITEM, getItem())`, the synced stack,
+        // their kind's own item until the server sends another.
+        let mut list: horizon_client::join_seq::JoinList<Projectile, false> = [
+            tracked(ProjectileKind::Egg, 12),
+            tracked(ProjectileKind::Snowball, 13),
+            tracked(ProjectileKind::Egg, 14),
+        ]
+        .into_iter()
+        .collect();
+        remote_projectile_item(&mut list, 12, ItemStack::new("minecraft:blue_egg", 3));
+        remote_projectile_item(&mut list, 13, ItemStack::new("minecraft:diamond", 1));
+        let crumbs = |p: &Projectile| p.thrown_stack().map(|s| (s.item.to_string(), s.count));
+        assert_eq!(crumbs(&list[0]), Some(("minecraft:blue_egg".into(), 1)));
+        assert_eq!(crumbs(&list[1]), Some(("minecraft:diamond".into(), 1)));
+        assert_eq!(crumbs(&list[2]), Some(("minecraft:egg".into(), 1)));
     }
 }
 

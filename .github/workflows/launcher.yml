@@ -8,13 +8,19 @@ name: launcher
 # feature. The version and the tag are given to the build (HORIZON_LAUNCHER_VERSION, HORIZON_LAUNCHER_TAG): no bump
 # commits.
 # Never marked latest. Pushes to launcher branches only build. RELEASES_PAUSED=1 stops releases.
+# Branch builds (any ref but main, a dispatch on a tag too) run on GitHub-hosted runners, unsigned, and save no cache;
+# signing stays on main (tests/test_launcher_workflow.py).
 # Linux ships two archives of one binary: the .tar.gz the launcher updates itself from, and an
 # AppImage (packaging/linux/appimage.sh) for players without a distribution package, which replaces
 # itself instead (launcher/src/backend.rs).
 # macOS: Apple Silicon, and Intel cross-built for x86_64-apple-darwin on the same runner, its tests and smoke test
 # under Rosetta 2 (#1161). With the repository variable MACOS_SIGN_IDENTITY set, Horizon.app and the .dmg are signed with
 # Developer ID, notarized and stapled, from the runner's signing keychain (packaging/macos/README.md);
-# unset (forks), they are signed ad hoc.
+# the app uses ad hoc signing off main, when the identity is unset, or when hosted_macos is enabled.
+# With hosted_macos, macos_on_intel builds both macOS launchers on hosted Intel Macs instead (macos-15-intel), for when
+# no hosted Apple Silicon runner is free: the Intel one natively, the Apple Silicon one cross-compiled for
+# aarch64-apple-darwin, whose tests compile but don't run, and whose version check and smoke test are skipped, since
+# an Intel Mac can't run it.
 # Windows ships each architecture's launcher in its ZIP (what a launcher updates itself from) and as
 # horizon-launcher-setup.exe or horizon-launcher-setup-arm64.exe, which opens the per-user installer instead of Home
 # (launcher/src/installer.rs).
@@ -43,8 +49,6 @@ on:
       - 'crates/horizon-mod-api-gen/**'
       - 'crates/horizon-mod-api-macros/**'
       - 'crates/horizon-mod-package/**'
-      - 'crates/horizon-mod-point-emit/**'
-      - 'crates/horizon-mod-point-shape/**'
       - 'crates/horizon-mod-runtime/**'
       - 'crates/horizon-mod-source/**'
       - 'crates/horizon-mod-surface/**'
@@ -79,6 +83,14 @@ on:
         description: Release even without launcher changes, before merges settle or while paused
         type: boolean
         default: false
+      hosted_macos:
+        description: Build both macOS launchers on GitHub-hosted runners with ad hoc app signing and no notarization
+        type: boolean
+        default: false
+      macos_on_intel:
+        description: With hosted_macos, build both macOS launchers on hosted Intel Macs (Apple Silicon cross-compiled, not run)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -101,13 +113,28 @@ jobs:
       head: ${{ steps.decide.outputs.head }}
       version: ${{ steps.decide.outputs.version }}
       dry_run: ${{ steps.mode.outputs.dry_run }}
+      main: ${{ steps.mode.outputs.main }}
+      hosted_macos: >-
+        ${{ steps.mode.outputs.main == 'true' && github.event_name == 'workflow_dispatch'
+            && inputs.hosted_macos && 'true' || 'false' }}
+      macos_on_intel: >-
+        ${{ steps.mode.outputs.main == 'true' && github.event_name == 'workflow_dispatch'
+            && inputs.hosted_macos && inputs.macos_on_intel && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - id: mode
-        # Off main every run is a dry run (a launcher branch's push only builds).
-        run: echo "dry_run=${{ github.ref != 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}" >> "$GITHUB_OUTPUT"
+        # Off main every run is a dry run (a launcher branch's push only builds), and main=false: the build signs and
+        # takes main's runner only on main. Compared in the shell, case-sensitively: an expression's == ignores case,
+        # and refs/heads/Main is another branch.
+        shell: bash
+        env:
+          DISPATCH_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          main=false; [[ "$GITHUB_REF" == refs/heads/main ]] && main=true
+          dry_run=true; [[ $main == true && "$DISPATCH_DRY_RUN" != true ]] && dry_run=false
+          { echo "main=$main"; echo "dry_run=$dry_run"; } >> "$GITHUB_OUTPUT"
       - id: decide
         shell: bash
         env:
@@ -175,13 +202,23 @@ jobs:
             setup_asset: horizon-launcher-setup-arm64.exe
             # The C runtime linked in, so the standalone ARM64 launcher needs no redistributable.
             rustflags: -C target-feature=+crt-static
-    runs-on: ${{ matrix.mac && (vars.MAC_RUNNER || 'ludovics-mac-mini') || matrix.os }}
-    # Notarizing the app and then the .dmg can take a few minutes each.
-    timeout-minutes: ${{ matrix.mac && 60 || 40 }}
+    runs-on: >-
+      ${{ matrix.mac && (needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
+          && (vars.MAC_RUNNER || 'ludovics-mac-mini')
+          || needs.decide.outputs.macos_on_intel == 'true' && 'macos-15-intel' || 'macos-15')
+          || matrix.os }}
+    # Notarizing the app and then the .dmg can take a few minutes each. The Mac mini's builds (main) may first wait
+    # up to 60 min for their turn at compiling (tools/compile_lock.py); the leg itself took 5-6 min on 2026-11-20.
+    timeout-minutes: ${{ matrix.mac && needs.decide.outputs.main == 'true' && 90 || matrix.mac && 60 || 40 }}
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
       # Where cargo puts the launcher: target/release, or target/<target>/release for another target.
-      BIN: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
+      BIN: >-
+        ${{ matrix.target && format('target/{0}/release', matrix.target)
+            || matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true' && 'target/aarch64-apple-darwin/release'
+            || 'target/release' }}
+      # Set for the Apple Silicon launcher cross-compiled on an Intel Mac (macos_on_intel): it can't run there.
+      ARM64_ON_INTEL: ${{ matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true' && 'yes' || '' }}
       # Horizon's Azure app for Microsoft sign-in (docs/microsoft-account.md): a repository
       # variable, not a secret. Unset, the launcher says sign-in is not configured.
       HORIZON_MSA_CLIENT_ID: ${{ vars.HORIZON_MSA_CLIENT_ID }}
@@ -207,17 +244,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
+          targets: >-
+            ${{ matrix.target || matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true'
+                && 'aarch64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.environment == 'github-hosted'
         with:
           workspaces: launcher
           shared-key: launcher-${{ matrix.name }}
-      - name: Linux libraries GPUI links to
+          save-if: ${{ needs.decide.outputs.main == 'true' && (!matrix.mac || needs.decide.outputs.hosted_macos != 'true') }}
+      - name: Linux libraries GPUI and gilrs (controllers) link to
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev patchelf
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev patchelf
       - name: Metal shaders compiled now, or at run time without the Metal toolchain
         # GPUI compiles its Metal shaders when it builds; the Mac mini has Xcode without the Metal toolchain
         # (xcodebuild -downloadComponent MetalToolchain), so there they are compiled when the launcher starts.
@@ -227,6 +267,16 @@ jobs:
             echo "::notice::No Metal toolchain on this runner: GPUI compiles its shaders at run time"
             echo "LAUNCHER_FEATURES=gpui_platform/runtime_shaders" >> "$GITHUB_ENV"
           fi
+      # On the Mac mini (main's builds), the tests and the launcher compile in one turn at compiling with the other
+      # jobs on that machine (tools/compile_lock.py), exec'd so a cancelled job's signals reach the turn's holder;
+      # the two steps below then only run the tests and find the launcher built. Hosted Mac jobs compile in those steps.
+      - name: The launcher and its tests, compiled in their turn
+        if: matrix.mac && needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
+        run: |
+          compile='cargo test --release --locked --no-run ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"} && cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}'
+          [ ! -f ../tools/ci/compile-lock.sh ] || exec bash ../tools/ci/compile-lock.sh build -- bash -c "$compile"
+          echo "  compile lock: this ref has no tools/ci/compile-lock.sh: compiling without a turn"
+          exec bash -c "$compile"
       # Binary and integration tests link the library without cfg(test), so its fallback
       # test_home does not isolate them. Use pr_ready's scratch-home convention for every target.
       - name: Test every launcher target in a scratch home
@@ -252,8 +302,9 @@ jobs:
           export HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard"
           export HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
           export HORIZON_LAUNCHER_NO_SELF_UPDATE=1 HORIZON_NO_AUDIO=1
-          cargo test --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}
-      - run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}
+          cargo test --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"} \
+            ${ARM64_ON_INTEL:+--target aarch64-apple-darwin --no-run}
+      - run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"} ${ARM64_ON_INTEL:+--target aarch64-apple-darwin}
       - name: Verify Windows executable architecture
         if: runner.os == 'Windows'
         run: python ../tools/check_pe_arch.py "${{ matrix.pe_arch }}" "$BIN/${{ matrix.binary }}"
@@ -261,6 +312,7 @@ jobs:
         if: runner.os == 'Windows'
         run: python ../tools/test_launcher_dll_search.py "$BIN/${{ matrix.binary }}"
       - name: The version is the release's
+        if: matrix.name != 'macos' || needs.decide.outputs.macos_on_intel != 'true'
         run: |
           out=$("$BIN/${{ matrix.binary }}" --version)
           echo "$out"
@@ -275,6 +327,7 @@ jobs:
                    [[ -z "$others" ]] || { echo "::error::links $others"; exit 1; } ;;
           esac
       - name: Smoke test
+        if: matrix.name != 'macos' || needs.decide.outputs.macos_on_intel != 'true'
         env:
           HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
           HORIZON_GITHUB_TOKEN: ${{ github.token }}
@@ -343,13 +396,17 @@ jobs:
           fi
           rm -rf "$HORIZON_LAUNCHER_HOME"
       - name: The signing keychain, unlocked
-        if: runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
+        if: >-
+          needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
+          && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
         env:
           MACOS_SIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
         run: ../packaging/macos/keychain.sh unlock
       - name: Package
         env:
-          MACOS_SIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
+          MACOS_SIGN_IDENTITY: >-
+            ${{ needs.decide.outputs.main == 'true' && (!matrix.mac || needs.decide.outputs.hosted_macos != 'true')
+                && vars.MACOS_SIGN_IDENTITY || '' }}
         run: |
           rm -rf dist out && mkdir -p out
           if [[ "$RUNNER_OS" == "macOS" ]]; then
@@ -388,7 +445,9 @@ jobs:
           path: launcher/out/*
           retention-days: 3
       - name: The signing keychain, locked again
-        if: always() && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
+        if: >-
+          always() && needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
+          && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
         run: ../packaging/macos/keychain.sh lock
 
   sign:
@@ -398,7 +457,8 @@ jobs:
     # The only job that holds the release signing key, a secret of the `release` environment, which only main's real
     # releases enter (dry runs sign with a throwaway key). It runs no code from the repository but
     # tools/ci/sign_release.sh, which calls only the runner's sha256sum and OpenSSL (docs/release-flow.md).
-    environment: ${{ needs.decide.outputs.dry_run != 'true' && 'release' || '' }}
+    # Every gate below asks for main == 'true' and dry_run == 'false': an empty or other answer is a dry run.
+    environment: ${{ needs.decide.outputs.main == 'true' && needs.decide.outputs.dry_run == 'false' && 'release' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -412,9 +472,9 @@ jobs:
           merge-multiple: true
       - name: Sign the checksums (SHA256SUMS, SHA256SUMS.sig)
         env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-          RELEASE_SIGNING_KEY_NEXT: ${{ secrets.RELEASE_SIGNING_KEY_NEXT }}
-          EPHEMERAL: ${{ needs.decide.outputs.dry_run == 'true' && 'yes' || '' }}
+          RELEASE_SIGNING_KEY: ${{ needs.decide.outputs.main == 'true' && needs.decide.outputs.dry_run == 'false' && secrets.RELEASE_SIGNING_KEY || '' }}
+          RELEASE_SIGNING_KEY_NEXT: ${{ needs.decide.outputs.main == 'true' && needs.decide.outputs.dry_run == 'false' && secrets.RELEASE_SIGNING_KEY_NEXT || '' }}
+          EPHEMERAL: ${{ (needs.decide.outputs.main != 'true' || needs.decide.outputs.dry_run != 'false') && 'yes' || '' }}
           TAG: ${{ needs.decide.outputs.tag }}
         run: bash tools/ci/sign_release.sh "$TAG" dist/horizon-launcher-*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -424,18 +484,20 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: needs.decide.outputs.dry_run == 'true'
+        if: needs.decide.outputs.main != 'true' || needs.decide.outputs.dry_run != 'false'
         with:
           name: ephemeral.pub
           path: dist/ephemeral.pub
           retention-days: 3
 
   release:
+    # Notes and the signature check, on every run: it runs the checked-out commit's code, so its token only reads.
+    # Publishing is the publish job's.
     needs: [decide, build, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -454,11 +516,10 @@ jobs:
       - name: The signature, checked as launchers check it
         env:
           TAG: ${{ needs.decide.outputs.tag }}
-          EPHEMERAL: ${{ needs.decide.outputs.dry_run == 'true' && 'yes' || '' }}
+          EPHEMERAL: ${{ (needs.decide.outputs.main != 'true' || needs.decide.outputs.dry_run != 'false') && 'yes' || '' }}
         run: |
           key=(); [[ -n "$EPHEMERAL" ]] && key=(--key "$(cat dist/ephemeral.pub)")
           cargo run --locked --quiet -p horizon-release-sign -- verify --repository "$GITHUB_REPOSITORY" --tag "$TAG" --publishing "${key[@]}" dist
-      # Never marked latest: Horizon's own releases stay the repository's latest.
       - name: The Windows ARM64 launcher, if it built
         # Its build may fail without holding the release (continue-on-error): the release then has no ARM64
         # files, and ARM64 launchers stay on their version until one has (backend::launcher_update_from).
@@ -466,17 +527,8 @@ jobs:
           for file in horizon-launcher-windows-arm64.zip horizon-launcher-setup-arm64.exe; do
             [[ -f "dist/$file" ]] || echo "::warning::$file is missing: this release goes out without it"
           done
-      - name: Publish ${{ needs.decide.outputs.tag }}
-        if: needs.decide.outputs.dry_run != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.decide.outputs.tag }}
-        run: |
-          signature=(); [[ -f dist/SHA256SUMS.sig ]] && signature=(dist/SHA256SUMS.sig)
-          gh release create "$TAG" --target "${{ needs.decide.outputs.head }}" --title "$(cat notes/title.txt)" \
-            --notes-file notes/body.md --latest=false dist/horizon-launcher-* dist/SHA256SUMS "${signature[@]}"
       - name: Dry run, the release that would be published
-        if: needs.decide.outputs.dry_run == 'true'
+        if: needs.decide.outputs.main != 'true' || needs.decide.outputs.dry_run != 'false'
         run: |
           echo "Would publish ${{ needs.decide.outputs.tag }} at ${{ needs.decide.outputs.head }}: $(cat notes/title.txt)"
           ls -l dist
@@ -485,3 +537,38 @@ jobs:
           name: launcher-release-notes
           path: notes/
           retention-days: 3
+
+  publish:
+    # Only main's real release, after the release job checked the signature: the one job whose token writes. It runs
+    # no code from the repository, only gh with the files this run built, signed and checked.
+    needs: [decide, release]
+    if: needs.decide.outputs.main == 'true' && needs.decide.outputs.dry_run == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: horizon-launcher-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signature
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: launcher-release-notes
+          path: notes
+      # Never marked latest: Horizon's own releases stay the repository's latest.
+      - name: Publish ${{ needs.decide.outputs.tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.decide.outputs.tag }}
+        run: |
+          signature=(); [[ -f dist/SHA256SUMS.sig ]] && signature=(dist/SHA256SUMS.sig)
+          gh release create "$TAG" --target "${{ needs.decide.outputs.head }}" --title "$(cat notes/title.txt)" \
+            --notes-file notes/body.md --latest=false dist/horizon-launcher-* dist/SHA256SUMS "${signature[@]}"

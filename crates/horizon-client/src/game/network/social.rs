@@ -1,10 +1,12 @@
 //! `SocialInteractionsScreen` and `PlayerSocialManager` on the game side: the players Horizon
-//! knows (the tab list's), the ones whose chat the player hid, the screen's page, search and
+//! knows (the tab list's), the ones whose chat the player hid or the account has blocked
+//! outside the game (`UserApiService`'s block list), the screen's page, search and
 //! scroll, and what hiding does to chat (`Minecraft.isBlocked`). The screen is
-//! `social_screen`. Blocking is Mojang's service (`UserApiService.isBlockedPlayer`), which
-//! Horizon does not offer: nobody is blocked, as in vanilla's offline mode.
+//! `social_screen`. Each row's report button is the disabled one vanilla shows when
+//! reporting is off; the reporting screens are a later part.
 use super::{Game, Screen};
 use horizon_client::{
+    social,
     social_screen::{self, Action, Entry, Page, SocialView},
     tab_list::TabPlayer,
     text::Text,
@@ -22,6 +24,9 @@ pub(super) struct Social {
     /// `discoveredNamesToUUID`, the other way: the names of the players seen, so a hidden player
     /// who left is still listed by name.
     names: HashMap<u128, String>,
+    /// `PlayerSocialManager.discoveredNamesToUUID`: every player name the tab list has carried,
+    /// kept after they leave, so `guessChatUUID` can match a `<Name>` system line.
+    discovered: HashMap<String, u128>,
     page: Page,
     pub(super) search: EditBox,
     /// `PlayerEntry.TOOLTIP_DELAY`: the row buttons' tooltips wait 500 ms.
@@ -38,6 +43,7 @@ impl Default for Social {
         Self {
             hidden: HashSet::new(),
             names: HashMap::new(),
+            discovered: HashMap::new(),
             page: Page::All,
             search,
             tooltip: Default::default(),
@@ -67,9 +73,42 @@ impl Game<'_> {
             }
         }
     }
-    /// `Minecraft.isBlocked`: whether a player's chat is hidden (never the player's own).
+    /// `PlayerSocialManager.addPlayer`: the name a new player-list entry carries joins
+    /// `discoveredNamesToUUID`, and stays after the entry is removed.
+    pub(super) fn social_add_player(&mut self, id: u128, name: &str) {
+        self.social.discovered.insert(name.to_owned(), id);
+    }
+    /// `ChatListener.guessChatUUID`: the plain text between the first `<` and the next `>`,
+    /// looked up in `discoveredNamesToUUID`; 0 is `Util.NIL_UUID`.
+    fn guess_chat_uuid(&self, message: &Text) -> u128 {
+        let plain = message.plain();
+        let Some(open) = plain.find('<') else {
+            return 0;
+        };
+        let after = &plain[open + '<'.len_utf8()..];
+        let Some(close) = after.find('>') else {
+            return 0;
+        };
+        self.social
+            .discovered
+            .get(&after[..close])
+            .copied()
+            .unwrap_or(0)
+    }
+    /// `ChatListener.handleSystemMessage`'s first check: with Hide Matched Names on (its
+    /// default), a system line whose `<Name>` is a hidden or blocked player is dropped.
+    pub(super) fn hides_matched_name(&mut self, message: &Text) -> bool {
+        if !self.settings.file.bool("hideMatchedNames") {
+            return false;
+        }
+        let id = self.guess_chat_uuid(message);
+        id != 0 && self.social_hides(id)
+    }
+    /// `Minecraft.isBlocked`: whether a player's chat is hidden by the player
+    /// or the account has blocked them (`PlayerSocialManager
+    /// .shouldHideMessageFrom`), never for the player's own.
     pub(super) fn social_hides(&mut self, id: u128) -> bool {
-        if !self.social.hidden.contains(&id) {
+        if !self.social.hidden.contains(&id) && !social::is_blocked_player(id) {
             return false;
         }
         let (_, me) = self.social_players();
@@ -108,8 +147,14 @@ impl Game<'_> {
         let ids: Vec<u128> = match page {
             Page::All => players.iter().map(|p| p.uuid).collect(),
             Page::Hidden => hidden.iter().copied().collect(),
-            // `UserApiService.isBlockedPlayer`: nobody, without the service.
-            Page::Blocked => Vec::new(),
+            // `SocialInteractionsScreen.showPage`'s BLOCKED tab: the online
+            // players the account has blocked outside the game
+            // (`UserApiService.isBlockedPlayer`).
+            Page::Blocked => players
+                .iter()
+                .filter(|p| social::is_blocked_player(p.uuid))
+                .map(|p| p.uuid)
+                .collect(),
         };
         for id in ids {
             let (name, skin, removed) = match online(id) {

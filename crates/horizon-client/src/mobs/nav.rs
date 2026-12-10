@@ -53,6 +53,9 @@ pub struct Navigation {
     pub can_open_doors: bool,
     pub can_pass_doors: bool,
     pub can_walk_over_fences: bool,
+    /// The path finder costs steps by their horizontal distance only
+    /// (`Warden.createNavigation`): see [`Finder::horizontal_step_cost`].
+    pub horizontal_step_cost: bool,
     pub avoid_sun: bool,
     pub below_surface: bool,
     /// WallClimberNavigation.pathToPosition
@@ -95,6 +98,7 @@ impl Default for Navigation {
             can_open_doors: false,
             can_pass_doors: true,
             can_walk_over_fences: false,
+            horizontal_step_cost: false,
             avoid_sun: false,
             below_surface: false,
             climb_to: None,
@@ -146,7 +150,15 @@ fn comfortable_fall_distance(f: f32) -> i32 {
     (f + 3.0).floor() as i32
 }
 impl Mob {
-    pub fn path_mob(&self) -> PathMob {
+    /// The body the pathfinder plans for, with `LivingEntity.maxUpStep` from
+    /// the mob's own attribute map (`catalog`'s, as [`Mob::max_up_step`]). `difficulty` is the
+    /// level's `Difficulty.getId` (0 peaceful to 3 hard), which sets how far a chasing mob
+    /// will drop.
+    pub fn path_mob(
+        &self,
+        catalog: &std::sync::Arc<horizon_world::attributes::entity::Catalog>,
+        difficulty: u8,
+    ) -> PathMob {
         if let Some(redirect) = &self.ai.navigation_redirect {
             return redirect.body.clone();
         }
@@ -156,20 +168,25 @@ impl Mob {
             height: self.height(),
             on_ground: self.on_ground,
             in_water: self.fluids.in_water,
-            max_up_step: self.kind.step_height as f32,
-            max_fall_distance: self.max_fall_distance(),
+            max_up_step: self.max_up_step(catalog),
+            max_fall_distance: self.max_fall_distance(difficulty),
             malus: self.ai.malus,
             can_float: self.ai.nav.can_float,
             can_open_doors: self.ai.nav.can_open_doors,
             can_pass_doors: self.ai.nav.can_pass_doors,
             can_walk_over_fences: self.ai.nav.can_walk_over_fences,
             stands_on_lava: self.kind.flags.lava_walker,
+            home: super::creaking::heart_bound(self)
+                .then_some(self.extra.home)
+                .flatten(),
         }
     }
-    /// `Mob.getMaxFallDistance` (normal difficulty), with `Creeper`'s
-    /// override: a creeper that has a target falls by its own health, so a
-    /// full-health one walks off a 22-block drop instead of 3.
-    pub fn max_fall_distance(&self) -> i32 {
+    /// `Mob.getMaxFallDistance`, with `Creeper`'s override: a creeper that
+    /// has a target falls by its own health, so a full-health one walks off a
+    /// 22-block drop instead of 3. Any other mob with a target gives up a
+    /// third of its maximum health and `(3 - difficulty) * 4` more: 12 blocks
+    /// less on Peaceful, 8 on Easy, 4 on Normal, none on Hard.
+    pub fn max_fall_distance(&self, difficulty: u8) -> i32 {
         if self.ai.target.is_none() {
             return comfortable_fall_distance(0.0);
         }
@@ -177,7 +194,7 @@ impl Mob {
             return comfortable_fall_distance(self.health - 1.0);
         }
         let mut sacrifice = (self.health - self.attrs.max_health * 0.33) as i32;
-        sacrifice -= 4;
+        sacrifice -= (3 - i32::from(difficulty)) * 4;
         comfortable_fall_distance(sacrifice.max(0) as f32)
     }
     pub fn malus(&self, t: PathType) -> f32 {
@@ -332,10 +349,13 @@ impl Mob {
         {
             return Some(path.clone());
         }
-        let pm = self.path_mob();
+        let pm = self.path_mob(w.attributes, w.difficulty.id);
         let max_visited =
             (self.ai.nav.max_visited_nodes as f32 * self.ai.nav.max_visited_multiplier) as i32;
-        let finder = Finder::new(w, &pm, self.ai.nav.evaluator());
+        let evaluator = self.ai.nav.evaluator();
+        let finder = Finder::new(w, &pm, evaluator)
+            .horizontal_step_cost(self.ai.nav.horizontal_step_cost)
+            .with_random(&mut self.random);
         let path = finder.find(targets, max_len, reach, max_visited);
         if let Some(p) = &path {
             self.ai.nav.target_pos = Some(p.target);
@@ -460,7 +480,7 @@ impl Mob {
         if path.nodes.is_empty() {
             return;
         }
-        let body = self.path_mob();
+        let body = self.path_mob(w.attributes, w.difficulty.id);
         let finder = Finder::new(w, &body, self.ai.nav.evaluator());
         for node in &mut path.nodes {
             node.kind = finder.path_type_at(node.x, node.y, node.z);
@@ -977,13 +997,44 @@ mod tests {
         crate::mobs::world::with_test_world(&[], |_, types| {
             let kind = std::sync::Arc::new(types.types["minecraft:creeper"].clone());
             let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-            assert_eq!(m.max_fall_distance(), 3, "no target");
+            assert_eq!(m.max_fall_distance(2), 3, "no target");
             m.ai.target = Some(crate::mobs::Who::Player);
             m.health = 20.0;
-            assert_eq!(m.max_fall_distance(), 22, "full health, has a target");
+            assert_eq!(m.max_fall_distance(2), 22, "full health, has a target");
             m.health = 4.0;
-            assert_eq!(m.max_fall_distance(), 6, "hurt, has a target");
+            assert_eq!(m.max_fall_distance(2), 6, "hurt, has a target");
         });
+    }
+
+    /// `Mob.getMaxFallDistance` takes `(3 - difficulty) * 4` off the drop a
+    /// chasing mob accepts: a full-health 20 HP zombie keeps
+    /// `(int)(20 - 6.6) = 13`, so it drops 4 blocks on Peaceful, 8 on Easy,
+    /// 12 on Normal and 16 on Hard (#20715). Without a target the drop is 3
+    /// on every difficulty.
+    #[test]
+    fn a_chasing_mob_drops_further_on_a_harder_difficulty() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let k = std::sync::Arc::make_mut(&mut kind);
+        k.species = crate::mobs::Species::Zombie;
+        k.max_health = 20.0;
+        let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        m.attrs.max_health = 20.0;
+        m.health = 20.0;
+        for difficulty in 0..=3 {
+            assert_eq!(m.max_fall_distance(difficulty), 3, "no target");
+        }
+        m.ai.target = Some(crate::mobs::Who::Player);
+        let drops: Vec<i32> = (0..=3).map(|d| m.max_fall_distance(d)).collect();
+        assert_eq!(drops, [4, 8, 12, 16]);
+        let catalog = std::sync::Arc::new(
+            horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+                "data_version": horizon_world::DATA_VERSION,
+                "attributes": [],
+                "entities": {}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(m.path_mob(&catalog, 3).max_fall_distance, 16);
     }
 
     /// `GroundPathNavigation.canUpdatePath`: `onGround() || isInLiquid() ||

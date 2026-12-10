@@ -524,15 +524,27 @@ pub fn client_tick(m: &mut Mob, thundering: bool) {
 // ---- drawing ---------------------------------------------------------------
 
 /// `PandaRenderer.getTextureLocation`.
-pub fn texture(m: &Mob) -> String {
+pub fn texture(m: &Mob) -> &'static str {
+    const ADULT: [&str; 7] = [
+        "entity/panda/panda",
+        "entity/panda/panda_lazy",
+        "entity/panda/panda_worried",
+        "entity/panda/panda_playful",
+        "entity/panda/panda_brown",
+        "entity/panda/panda_weak",
+        "entity/panda/panda_aggressive",
+    ];
+    const BABY: [&str; 7] = [
+        "entity/panda/panda_baby",
+        "entity/panda/lazy_panda_baby",
+        "entity/panda/worried_panda_baby",
+        "entity/panda/playful_panda_baby",
+        "entity/panda/brown_panda_baby",
+        "entity/panda/weak_panda_baby",
+        "entity/panda/aggressive_panda_baby",
+    ];
     let v = usize::from(variant(m)).min(GENES.len() - 1);
-    let gene = GENES[v];
-    match (m.is_baby(), gene) {
-        (false, "normal") => "entity/panda/panda".into(),
-        (false, g) => format!("entity/panda/panda_{g}"),
-        (true, "normal") => "entity/panda/panda_baby".into(),
-        (true, g) => format!("entity/panda/{g}_panda_baby"),
-    }
+    if m.is_baby() { BABY[v] } else { ADULT[v] }
 }
 /// What `PandaRenderState` gives `PandaModel.setupAnim`.
 pub fn pose(m: &Mob, partial: f32) -> Pose {
@@ -708,12 +720,11 @@ impl Goal for PandaPanic {
         self.0.stop(m, cx)
     }
 }
-/// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES` (`armadillo::environmental`), or burning.
+/// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES` (`armadillo::environmental`):
+/// burning picks the water, it does not start the panic.
 fn environmental(m: &Mob) -> bool {
-    m.fire_ticks > 0 && !m.kind.flags.fire_immune
-        || m.last_damage.is_some_and(|(d, t)| {
-            super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40
-        })
+    m.last_damage
+        .is_some_and(|(d, t)| super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40)
 }
 
 /// `PandaBreedGoal`: a panda in love finds no mate happy unless there is

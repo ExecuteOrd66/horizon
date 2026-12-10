@@ -270,7 +270,11 @@ pub fn register(m: &mut Mob) {
     g.add(0, Wrap::new(Float).on_start(clear_states));
     g.add(0, ClimbOnTopOfPowderSnow);
     g.add(1, Faceplant { countdown: 0 });
-    g.add(2, Panic::new(2.2));
+    // FoxPanicGoal.shouldPanic: !isDefending() && super.shouldPanic().
+    g.add(
+        2,
+        Wrap::new(Panic::new(2.2)).when(|m| !flag(m, DEFENDING), false),
+    );
     g.add(3, Wrap::new(Breed::new(1.0)).on_start(clear_states));
     // AVOID_PLAYERS: not a sneaking player.
     g.add(
@@ -513,7 +517,7 @@ pub fn ai_step_until_consumption(
             }
         } else if eaten > 560 && m.random.next_float() < 0.1 {
             let at = [m.position.x, m.position.y, m.position.z];
-            events.push(MobEvent::Sound("entity.fox.eat", at, 1.0, 1.0));
+            events.extend(m.play_sound("entity.fox.eat", 1.0, 1.0));
             // Fox.handleEntityEvent 45: the clients throw the crumbs of the food.
             events.push(MobEvent::EntityEvent {
                 mob: m.id,
@@ -665,7 +669,16 @@ pub fn consumed_before_effects(
     );
     let stack = stack.clone();
     // `emitParticlesAndSounds(random, user, stack, 16)`.
-    let _ = consumable.emit(&mut Eater { m, events }, (), stack, 16);
+    let _ = consumable.emit(
+        &mut Eater {
+            m,
+            events,
+            consume_sound: None,
+        },
+        (),
+        stack,
+        16,
+    );
     // `FoodProperties.onConsume`, the food component's `ConsumableListener`: the
     // consumable's sound again, at full volume. A fox is no player, so it eats
     // no food and does not burp; `Level.playSound` is no `Entity.playSound`, so
@@ -677,10 +690,13 @@ pub fn consumed_before_effects(
     }
 }
 
-/// The fox as `Consumable`'s user: its own random, and its own ears.
-struct Eater<'a> {
-    m: &'a mut Mob,
-    events: &'a mut Vec<MobEvent>,
+/// A mob as `Consumable`'s user: its own random, and its own ears.
+pub(super) struct Eater<'a> {
+    pub m: &'a mut Mob,
+    pub events: &'a mut Vec<MobEvent>,
+    /// `OverrideConsumeSound.getConsumeSound`, for a mob that implements it
+    /// (the wandering trader); `None` plays the consumable's own sound.
+    pub consume_sound: Option<fn(&crate::items::ItemStack) -> String>,
 }
 impl EmissionWorld for Eater<'_> {
     type Error = Infallible;
@@ -714,12 +730,15 @@ impl EmissionWorld for Eater<'_> {
         Ok(())
     }
     fn overrides_consume_sound(&self) -> bool {
-        false
+        self.consume_sound.is_some()
     }
-    fn consume_sound(&mut self, _: crate::items::ItemStack) -> Result<String, Infallible> {
-        unreachable!("the consumable plays its own sound")
+    fn consume_sound(&mut self, stack: crate::items::ItemStack) -> Result<String, Infallible> {
+        let sound = self
+            .consume_sound
+            .expect("only a mob that overrides its consume sound is asked for it");
+        Ok(sound(&stack))
     }
-    /// `Entity.playSound`: at the fox's feet, and nothing from a silent fox.
+    /// `Entity.playSound`: at the mob's feet, and nothing from a silent mob.
     fn play_sound(&mut self, sound: String, volume: f32, pitch: f32) -> Result<(), Infallible> {
         if !self.m.silent {
             let at = [self.m.position.x, self.m.position.y, self.m.position.z];
@@ -1575,6 +1594,10 @@ pub fn pose(m: &Mob, partial: f32) -> super::body_anim::Fox {
         leg_motion_pos: (m.age as f32 + partial) * 0.67 * 3.0,
     }
 }
+
+#[cfg(test)]
+#[path = "fox_bite_tests.rs"]
+mod fox_bite_tests;
 
 #[cfg(test)]
 mod trust_tests {

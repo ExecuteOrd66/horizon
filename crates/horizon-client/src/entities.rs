@@ -12,9 +12,10 @@ use crate::{
     motion::block_friction,
     world::World,
 };
+use horizon_core::jmath::Floor;
 use horizon_core::{
     geometry::{Aabb, Direction, Vec3, VoxelShape, border::BorderGeometry},
-    position::BlockPos,
+    position::{BlockPos, SectionPos},
     random::{EntityRandom, RandomSource},
 };
 use horizon_world::{
@@ -22,6 +23,7 @@ use horizon_world::{
     level::portal_travel::{BorderBounds, find_free_position},
     movement_properties::BoundMovementProperties,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Gravity applied each tick when the item is not in a fluid (`ItemEntity.tick`).
 const ITEM_GRAVITY: f64 = 0.04;
@@ -41,10 +43,24 @@ pub fn vertical_collision_velocity(
     below: bool,
     slime: bool,
 ) -> f64 {
-    if !(below && slime && -current_y > gravity) {
+    let block = if slime { 1.0 } else { 0.0 };
+    vertical_bounce_velocity(current_y, moved_y, gravity, below, block)
+}
+
+/// [`vertical_collision_velocity`] for any block: `block` is the restitution of the block
+/// landed on (`getBlockBounciness`: slime's 1.0, a bed's), which a non-living entity gets 0.8
+/// of. 0 (or a hit from below) zeroes Y.
+pub fn vertical_bounce_velocity(
+    current_y: f64,
+    moved_y: f64,
+    gravity: f64,
+    below: bool,
+    block: f32,
+) -> f64 {
+    if !(below && block > 0.0 && -current_y > gravity) {
         return 0.0;
     }
-    let restitution = f64::from(1.0_f32 * ITEM_SLIME_BOUNCE);
+    let restitution = f64::from(block * ITEM_SLIME_BOUNCE);
     let portion = moved_y / current_y;
     let drag = 1.0 + portion * (f64::from(0.98_f32) - 1.0);
     (portion * gravity - current_y) * drag * restitution
@@ -87,12 +103,15 @@ mod item_damage;
 pub use item_damage::ItemHits;
 mod item_environment;
 mod item_fall;
+mod item_fire;
 mod item_merge;
 mod item_move;
 mod item_no_physics;
 pub mod nameplate;
 mod obstacles;
-pub use fluids::{fall_reset_hit, fluid_flow, update_entity_fluids, water_clip};
+pub use fluids::{
+    fall_reset_hit, fluid_flow, update_entity_fluids, update_entity_water, water_clip,
+};
 pub use item_merge::{ItemCells, merge_with_neighbours};
 pub use obstacles::ObstacleGrid;
 
@@ -229,6 +248,10 @@ pub struct ItemEntity {
     pub rotation: [f32; 2],
     /// When it joined its list ([`crate::join_seq`]); set by the list, not by the spawn site.
     pub join: crate::join_seq::JoinSeq,
+    /// Order of entry into the current entity section, as for an orb: a hopper or a
+    /// hopper minecart takes the items it meets in sections' order, then this. Zero
+    /// before joining the level.
+    pub section_order: u64,
     pub health: i32,
     pub fire_ticks: i32,
     pub id: u32,
@@ -369,6 +392,9 @@ pub struct ItemEnvironmentTick {
     /// The `entity_damage` events its block hits post at its own position
     /// (`ItemEntity.hurtServer`).
     pub damage_events: u32,
+    /// `Entity.applyEffectsFromBlocks` put the burning item out: water or rain
+    /// cleared its fire after it had burned, so the hiss plays.
+    pub extinguished: bool,
     /// `ItemStack.onDestroyed` of the damage that emptied the health: the
     /// stacks the destroyed item left, which `ItemUtils.onContainerDestroyed`
     /// adds to the level where it lay.
@@ -417,6 +443,7 @@ impl crate::entity_rules::EntityRules for ArmorStand {
 pub struct ItemStep {
     old_velocity: Vec3,
     landed: Option<(BlockPos, f64)>,
+    /// The displacement requested by `Entity.move`, when the item tried to move.
     movement: Option<Vec3>,
     pub vertical_contact: Option<BlockPos>,
     /// `Entity.move` with physics: where it started, what it moved, and
@@ -429,6 +456,12 @@ impl ItemStep {
     /// The landing position and accumulated fall distance, before block contact.
     pub fn landed(&self) -> Option<(BlockPos, f64)> {
         self.landed
+    }
+
+    /// The attempted displacement before collision clipping, used to order the block sweep.
+    pub fn original_movement(&self) -> Option<Vec3> {
+        self.movement
+            .filter(|_| self.fall_move.is_some_and(|(_, _, applied)| applied))
     }
 }
 #[cfg(test)]
@@ -479,6 +512,28 @@ impl ItemEntity {
     }
 }
 impl ItemEntity {
+    /// `PersistentEntitySectionManager.Callback.onMove` appends the item to the section it
+    /// moves into, as joining appends it to its first.
+    pub fn enter_section(&mut self) {
+        self.section_order = NEXT_ITEM_SECTION_ORDER.fetch_add(1, Ordering::Relaxed);
+    }
+    /// The item's own tick moved it here from `from`: into another section, it is filed
+    /// there after the items already in it.
+    pub fn moved_from(&mut self, from: Vec3) {
+        if SectionPos::containing(from) != SectionPos::containing(self.position) {
+            self.enter_section();
+        }
+    }
+    /// A move by something other than the item's own tick (a piston, a teleport): into
+    /// another section, it is filed there after the items already in it.
+    pub fn set_position(&mut self, position: Vec3) {
+        if self.join.is_joined()
+            && SectionPos::containing(self.position) != SectionPos::containing(position)
+        {
+            self.enter_section();
+        }
+        self.position = position;
+    }
     pub const WIDTH: f64 = 0.25;
     /// `EntityType.ITEM` declares `eyeHeight(0.2125)`: an item is lit from the
     /// block its eye is in, most of a block above the one its base rests in.
@@ -549,7 +604,7 @@ impl ItemEntity {
     }
     /// `Entity.updateFluidInteraction`: water resets the fall, and entering
     /// it after the first tick runs `doWaterSplashEffect` at `velocity`, the
-    /// motion before the fluids' currents push it.
+    /// motion before the fluids' currents push it, from the item's own random.
     pub fn water_entry<F: FnMut(ItemSplash)>(
         &mut self,
         in_water: bool,
@@ -561,13 +616,11 @@ impl ItemEntity {
             self.fall_distance = 0.0;
         }
         if in_water && !self.was_touching_water && !first_tick {
-            let mut random = horizon_core::random::LegacyRandom::new(
-                (self.id as i64)
-                    .wrapping_mul(0x5DEECE66D)
-                    .wrapping_add(self.ticks as i64),
-            );
+            // The splash draws from the item's own random, which its escape speed
+            // (`moveTowardsClosestSpace`) also draws from: the fuzzer's rows show
+            // vanilla's escape value 62 steps further along that random per water entry.
             let width = Self::WIDTH as f32;
-            water_splash_effect(self.position, velocity, width, &mut random, splash);
+            water_splash_effect(self.position, velocity, width, &mut self.random, splash);
         }
         self.was_touching_water = in_water;
     }
@@ -678,9 +731,9 @@ impl ItemEntity {
         let b = self.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
         let (lo, hi) = (b.min_position(), b.max_position());
         let mut stuck = None;
-        for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
-            for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
-                for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
+        for x in lo.x.floor_i32()..=hi.x.floor_i32() {
+            for y in lo.y.floor_i32()..=hi.y.floor_i32() {
+                for z in lo.z.floor_i32()..=hi.z.floor_i32() {
                     match &*facts.get(world.block(x, y, z)).name {
                         "minecraft:cobweb" => {
                             stuck = Some(Vec3::new(0.25, f64::from(0.05_f32), 0.25));
@@ -731,9 +784,9 @@ impl ItemEntity {
     fn apply_honey_slide(&mut self, world: &World, facts: &BlockFacts) {
         let b = self.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
         let (lo, hi) = (b.min_position(), b.max_position());
-        for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
-            for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
-                for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
+        for x in lo.x.floor_i32()..=hi.x.floor_i32() {
+            for y in lo.y.floor_i32()..=hi.y.floor_i32() {
+                for z in lo.z.floor_i32()..=hi.z.floor_i32() {
                     if &*facts.get(world.block(x, y, z)).name == "minecraft:honey_block" {
                         self.honey_block_inside([x, y, z]);
                     }
@@ -769,6 +822,18 @@ impl ItemEntity {
             Vec3::new(v.x, new_delta_y(-0.05), v.z)
         };
     }
+    /// `ItemEntity.tick`'s pickup delay countdown: one tick off a positive
+    /// delay, never below zero, and an infinite delay stays where it is.
+    fn tick_pickup_delay(&mut self) {
+        if self.pickup_delay > 0 && !self.has_infinite_pickup_delay() {
+            self.pickup_delay -= 1;
+        }
+    }
+    /// `ItemEntity.tick`'s lifetime discard: `age >= 6000`, on the server only.
+    /// A client keeps the entity until the server's removal packet arrives.
+    pub fn expired(&self, server: bool) -> bool {
+        server && self.age >= 6000
+    }
     fn has_infinite_pickup_delay(&self) -> bool {
         self.pickup_delay == i64::from(i16::MAX) || self.pickup_delay == i64::from(u32::MAX)
     }
@@ -785,7 +850,7 @@ impl ItemEntity {
 /// `LavaCauldronBlock.getEntityInsideCollisionShape`: the cauldron's solid
 /// shape plus its contents (12 pixels wide, from 4 through 15 pixels high).
 /// In particular, the rim and feet count too, but air above the contents does not.
-fn lava_cauldron_contacts(
+pub(crate) fn lava_cauldron_contacts(
     world: &World,
     registry: &horizon_world::registry::BlockRegistry,
     bounds: Aabb,
@@ -795,13 +860,10 @@ fn lava_cauldron_contacts(
     let epsilon = f64::from(1e-5_f32);
     let mut contacts = 0;
     let candidates = bounds.deflate(Vec3::new(epsilon, epsilon, epsilon));
-    for x in candidates.min_position().x.floor() as i32..=candidates.max_position().x.floor() as i32
-    {
-        for y in
-            candidates.min_position().y.floor() as i32..=candidates.max_position().y.floor() as i32
-        {
-            for z in candidates.min_position().z.floor() as i32
-                ..=candidates.max_position().z.floor() as i32
+    for x in candidates.min_position().x.floor_i32()..=candidates.max_position().x.floor_i32() {
+        for y in candidates.min_position().y.floor_i32()..=candidates.max_position().y.floor_i32() {
+            for z in
+                candidates.min_position().z.floor_i32()..=candidates.max_position().z.floor_i32()
             {
                 if !registry
                     .state(world.block(x, y, z))
@@ -852,6 +914,9 @@ fn lava_cauldron_contacts(
 pub const ORB_QUAD: [[f32; 2]; 4] = [[-0.5, -0.25], [0.5, -0.25], [0.5, 0.75], [-0.5, 0.75]];
 /// `poseStack.scale(0.3F, 0.3F, 0.3F)`.
 pub const ORB_QUAD_SCALE: f32 = 0.3;
+static NEXT_ORB_SECTION_ORDER: AtomicU64 = AtomicU64::new(1);
+static NEXT_ITEM_SECTION_ORDER: AtomicU64 = AtomicU64::new(1);
+
 /// ExperienceOrb: gravity 0.03, homing towards the player within 8 blocks.
 #[derive(Clone, Debug)]
 pub struct ExperienceOrb {
@@ -861,6 +926,8 @@ pub struct ExperienceOrb {
     pub rotation: [f32; 2],
     /// When it joined its list ([`crate::join_seq`]); set by the list, not by the spawn site.
     pub join: crate::join_seq::JoinSeq,
+    /// Order of entry into the current section. Zero before joining the level.
+    pub section_order: u64,
     /// The entity id servers track it by.
     pub id: u32,
     pub position: Vec3,
@@ -899,6 +966,9 @@ pub struct OrbMove {
     pub moved: Vec3,
     /// `Entity.isInWater` from this tick's fluid step.
     pub in_water: bool,
+    /// A bubble column the orb is inside reset its fall after the move
+    /// (`Entity.onInsideBubbleColumn`).
+    pub reset_fall: bool,
 }
 impl ExperienceOrb {
     /// A fresh orb (`new ExperienceOrb(level, pos, motion, value)`): full
@@ -908,6 +978,7 @@ impl ExperienceOrb {
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             id,
             position,
             previous: position,
@@ -925,6 +996,20 @@ impl ExperienceOrb {
             fire_ticks: 0,
         }
     }
+    /// `PersistentEntitySectionManager.Callback.onMove` appends to the new section.
+    pub fn set_position(&mut self, position: Vec3) {
+        if self.join.is_joined()
+            && SectionPos::containing(self.position) != SectionPos::containing(position)
+        {
+            self.enter_section();
+        }
+        self.position = position;
+    }
+
+    fn enter_section(&mut self) {
+        self.section_order = NEXT_ORB_SECTION_ORDER.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// `ExperienceOrb.hurtServer`: the damage comes off the health as an
     /// `int`; an orb at 0 or below is discarded. True when it is gone.
     pub fn hurt(&mut self, damage: f32) -> bool {
@@ -956,7 +1041,7 @@ impl ExperienceOrb {
         let bounds = Self::box_at(at);
         let size = bounds.average_size();
         let lo = bounds.min_position();
-        let cells = |v: f64| (v - 1.0e-7).floor() as i32 - 1..=(v + 1.0e-7).floor() as i32 + 1;
+        let cells = |v: f64| (v - 1.0e-7).floor_i32() - 1..=(v + 1.0e-7).floor_i32() + 1;
         // noCollision(box): a block shape reaching into it leaves the orb stuck.
         let mut stuck = false;
         'cells: for x in cells(lo.x) {
@@ -1095,7 +1180,7 @@ impl ExperienceOrb {
             context,
             on_sound,
             entities,
-            &mut |_| false,
+            &mut |_, _| false,
         )
     }
 
@@ -1114,7 +1199,7 @@ impl ExperienceOrb {
         context: &horizon_world::native_load_context::LoopContext,
         on_sound: &mut dyn FnMut([f64; 3], f32),
         entities: &[Aabb],
-        invulnerable: &mut dyn FnMut(&mut World) -> bool,
+        invulnerable: &mut dyn FnMut(&mut World, &str) -> bool,
     ) -> (bool, OrbMove) {
         self.tick_among_inner(
             &mut world,
@@ -1128,7 +1213,7 @@ impl ExperienceOrb {
             context,
             on_sound,
             entities,
-            &mut |world| invulnerable(world),
+            &mut |world, damage| invulnerable(world, damage),
         )
     }
 
@@ -1146,7 +1231,7 @@ impl ExperienceOrb {
         context: &horizon_world::native_load_context::LoopContext,
         on_sound: &mut dyn FnMut([f64; 3], f32),
         entities: &[Aabb],
-        invulnerable: &mut dyn FnMut(&mut W) -> bool,
+        invulnerable: &mut dyn FnMut(&mut W, &str) -> bool,
     ) -> (bool, OrbMove) {
         self.ticks += 1;
         self.previous = self.position;
@@ -1155,7 +1240,9 @@ impl ExperienceOrb {
         let (eye_in_water, in_water, in_lava) = self.update_fluids(world, fluids, context);
         // `Entity.baseTick`'s fire step, right after the fluid step: an orb is
         // not fire immune, so each 20th tick of a burn hurts it for 1 (out of
-        // lava; `isInLava` is false on the first tick). The client only
+        // lava; `isInLava` is false on the first tick), unless it refuses
+        // `on_fire` (`ExperienceOrb.hurtServer`'s `isInvulnerableToBase`: an
+        // `Invulnerable` orb keeps its health). The client only
         // `clearFire`s (`min(0, ticks)`). A burn that empties its health discards it.
         let mut burnt_out = false;
         if !server {
@@ -1163,7 +1250,7 @@ impl ExperienceOrb {
         } else {
             if self.fire_ticks > 0 {
                 if self.fire_ticks % 20 == 0 && !(in_lava && self.ticks > 1) {
-                    burnt_out = self.hurt(1.0);
+                    burnt_out = !invulnerable(world, "minecraft:on_fire") && self.hurt(1.0);
                 }
                 self.fire_ticks -= 1;
             }
@@ -1172,9 +1259,9 @@ impl ExperienceOrb {
             self.fire_ticks = self.fire_ticks.max(0);
         }
         let block = world.block(
-            self.position.x.floor() as i32,
-            self.position.y.floor() as i32,
-            self.position.z.floor() as i32,
+            self.position.x.floor_i32(),
+            self.position.y.floor_i32(),
+            self.position.z.floor_i32(),
         );
         let bounds = self.bounds();
         let mut scene = SceneCollisions {
@@ -1256,11 +1343,11 @@ impl ExperienceOrb {
         )
         .unwrap_or(Vec3::ZERO);
         let from = self.position;
-        self.position = Vec3::new(
+        self.set_position(Vec3::new(
             self.position.x + moved.x,
             self.position.y + moved.y,
             self.position.z + moved.z,
-        );
+        ));
         self.on_ground = wanted.y < 0.0 && moved.y != wanted.y;
         // Entity.move's restituteMovementAfterCollisions, an orb's bounciness
         // 0: each collided axis's velocity is zeroed — x and z by Mth.equal's
@@ -1274,8 +1361,30 @@ impl ExperienceOrb {
         if moved.y != wanted.y {
             self.velocity.y = 0.0;
         }
-        // ExperienceOrb.tick applies block effects after moving, before drag.
+        // ExperienceOrb.tick applies block effects after moving, before drag: a bubble
+        // column lifts or drags the orb. `applyEffectsFromBlocks` walks the move's
+        // axis-ordered path, the lava contact's walk, so a column the orb leaves this tick
+        // still counts and one beside its path does not; one it is inside resets its fall
+        // after the move counted it (the caller's `OrbMove::reset_fall`).
+        let mut reset_fall = false;
+        let mut velocity = self.velocity;
+        orb_inside_blocks(self.previous, self.position, wanted, |p, _, _, precise| {
+            // A bubble column's inside shape is the whole block: reaching it is inside it
+            // (and counts it), but `BubbleColumnBlock.entityInside` pushes only on a precise
+            // visit.
+            let Some(column) =
+                crate::motion::bubble_column_at_fluids(world, fluids, facts, collision, p)
+            else {
+                return false;
+            };
+            if precise {
+                reset_fall |= column.push(&mut velocity);
+            }
+            true
+        });
+        self.velocity = velocity;
         let discarded = server
+            && !burnt_out
             && self.apply_lava_contact_damage_inner(
                 world,
                 fluids,
@@ -1312,6 +1421,7 @@ impl ExperienceOrb {
             from,
             moved,
             in_water,
+            reset_fall,
         };
         (!discarded && !burnt_out && self.age < 6000, step)
     }
@@ -1334,7 +1444,7 @@ impl ExperienceOrb {
             wanted,
             next_float,
             on_sound,
-            &mut |_| false,
+            &mut |_, _| false,
         )
     }
 
@@ -1345,11 +1455,8 @@ impl ExperienceOrb {
         wanted: Vec3,
         next_float: &mut dyn FnMut() -> f32,
         on_sound: &mut dyn FnMut([f64; 3], f32),
-        invulnerable: &mut dyn FnMut(&mut W) -> bool,
+        invulnerable: &mut dyn FnMut(&mut W, &str) -> bool,
     ) -> bool {
-        if self.health <= 0 {
-            return true;
-        }
         let contacts = orb_lava_contacts(self.previous, self.position, wanted, |p| {
             let fluid = fluids.fluid(world.block(p.x, p.y, p.z));
             if !fluid
@@ -1366,7 +1473,12 @@ impl ExperienceOrb {
             })
         });
         for _ in 0..contacts {
-            let dead = !invulnerable(world) && self.hurt(4.0);
+            // Entity.lavaHurt: the burn sound (and its pitch draw) only for a
+            // hurt `hurtServer` took; an Invulnerable orb's refusal makes none.
+            if invulnerable(world, "minecraft:lava") {
+                continue;
+            }
+            let dead = self.hurt(4.0);
             let pitch = 2.0 + next_float() * 0.4;
             on_sound([self.position.x, self.position.y, self.position.z], pitch);
             if dead {
@@ -1409,11 +1521,7 @@ fn towards_closest_space(
         (bounds.min_position().y + bounds.max_position().y) / 2.0,
         position.z,
     );
-    let pos = [
-        at.x.floor() as i32,
-        at.y.floor() as i32,
-        at.z.floor() as i32,
-    ];
+    let pos = [at.x.floor_i32(), at.y.floor_i32(), at.z.floor_i32()];
     let delta = [
         at.x - f64::from(pos[0]),
         at.y - f64::from(pos[1]),
@@ -1696,6 +1804,7 @@ pub struct ItemFrame {
     pub drop_chance: f32,
     pub fixed: bool,
     pub invisible: bool,
+    /// Ticks lived (`Entity.tickCount`); survival is rechecked every 100 ticks.
     pub check_interval: u32,
     /// `Entity.getCustomName` (`CustomName`), copied onto the dropped frame.
     pub custom_name: Option<horizon_core::nbt::Tag>,
@@ -1776,6 +1885,9 @@ pub struct ArmorStand {
     pub no_base_plate: bool,
     pub invisible: bool,
     pub marker: bool,
+    /// Its `minecraft:scale` attribute (`LivingEntity.getScale`), which sizes its box as any
+    /// living entity's: servers build balls, NPC parts and holograms from scaled stands.
+    pub scale: f32,
     /// `Entity.isNoGravity` (`NoGravity` in the save). `ArmorStand.hasPhysics`
     /// is false with it, as with `Marker`: `travel` does nothing, so the stand
     /// never moves, and the blocks it stands in do not touch it.
@@ -1806,6 +1918,9 @@ pub struct ArmorStand {
     /// `Entity.fallDistance`, also used by `LivingEntity.checkFallDamage`'s landing callback.
     /// Each downward movement is narrowed to float before adding to this double.
     pub enchantment_fall_distance: f64,
+    /// `Entity.stuckSpeedMultiplier`: set by a cobweb or powder snow the stand is in
+    /// ([`ArmorStand::stick_in_blocks`]), it scales the next move once and stops it.
+    pub stuck: Vec3,
     /// Last equipment seen by `collectEquipmentChanges`; not saved to NBT.
     pub enchantment_equipment: horizon_items::equipment::Equipment,
     /// The live attribute map (`AttributeMap`), built when an item with
@@ -1820,8 +1935,33 @@ pub struct ArmorStand {
     /// (`getAttribute`) on the stand's first server tick, and a save that lists
     /// it loads it back, so a stand summoned this tick has none yet.
     pub speed_instance: bool,
+    /// What a tick that changed nothing started from (see [`StandRestKey`]); None after a tick
+    /// that changed something, or one that could not be proven to change nothing next time.
+    pub rest: Option<StandRestKey>,
+    /// Set by every mutable access ([`crate::join_seq::Joined::touch`]), cleared when the state
+    /// sent to the network was built from the stand as it is.
+    pub sync_dirty: bool,
     /// `NAME_TAG_DISTANCE` and `BELOW_NAME_DISTANCE` from server attribute updates.
     pub nameplate: crate::entities::nameplate::NameplateDistances,
+}
+/// Everything the physics and environment phases of a stand's tick read: its own movement state,
+/// the identity and write count of the block containers around it, and the world border. A tick
+/// that starts from a key and ends at the same key is a fixed point of those phases: they are
+/// functions of the key alone (when no mod listens and nothing can stop it), so the next tick from
+/// that key does nothing either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandRestKey {
+    pub position: [u64; 3],
+    pub velocity: [u64; 3],
+    pub on_ground: bool,
+    pub fire_ticks: i32,
+    pub health: u32,
+    pub fall_distance: u64,
+    pub support: horizon_world::ground_support::GroundState,
+    /// marker, no_gravity, invisible, small, leather boots, no_physics set, no_physics value.
+    pub flags: [bool; 7],
+    pub blocks: crate::world::RegionStamp,
+    pub border: [u64; 4],
 }
 /// The fluid a stand travels in (`LivingEntity.travelInFluid`: water first,
 /// then lava), from the heights `Entity::push_by_fluid` measured.
@@ -1951,31 +2091,27 @@ impl ArmorStand {
         let (width, height, eye) = self.probe_dimensions();
         if !self.marker {
             let at = self.render_position(partial);
-            return [
-                at.x.floor() as i32,
-                (at.y + eye).floor() as i32,
-                at.z.floor() as i32,
-            ];
+            return [at.x.floor_i32(), (at.y + eye).floor_i32(), at.z.floor_i32()];
         }
         let half = width / 2.0;
         let (lo_x, hi_x) = (
-            (self.position.x - half).floor() as i32,
-            (self.position.x + half).floor() as i32,
+            (self.position.x - half).floor_i32(),
+            (self.position.x + half).floor_i32(),
         );
         let (lo_z, hi_z) = (
-            (self.position.z - half).floor() as i32,
-            (self.position.z + half).floor() as i32,
+            (self.position.z - half).floor_i32(),
+            (self.position.z + half).floor_i32(),
         );
         let (lo_y, hi_y) = (
-            self.position.y.floor() as i32,
-            (self.position.y + height).floor() as i32,
+            self.position.y.floor_i32(),
+            (self.position.y + height).floor_i32(),
         );
         // `BlockPos.betweenClosed` walks x fastest, then y, then z; the stand's
         // own cell is what it falls back to when the box is empty.
         let mut best = [
-            self.position.x.floor() as i32,
-            self.position.y.floor() as i32,
-            self.position.z.floor() as i32,
+            self.position.x.floor_i32(),
+            self.position.y.floor_i32(),
+            self.position.z.floor_i32(),
         ];
         let mut brightest = i32::MIN;
         for cell_z in lo_z..=hi_z {
@@ -2050,6 +2186,7 @@ impl ArmorStand {
             no_base_plate: false,
             invisible: false,
             marker: false,
+            scale: 1.0,
             no_gravity: false,
             no_physics: None,
             custom_name: None,
@@ -2060,27 +2197,41 @@ impl ArmorStand {
             disabled_slots: 0,
             enchantment_block: None,
             enchantment_fall_distance: 0.0,
+            stuck: Vec3::ZERO,
             enchantment_equipment: Default::default(),
             live: Default::default(),
             first_tick: true,
             support: Default::default(),
             speed_instance: false,
+            rest: None,
+            sync_dirty: true,
             nameplate: Default::default(),
+        }
+    }
+    /// The cells [`Self::on_pos_legacy`] answers one of, whatever `tall` says: the supporting
+    /// block and the cell 0.2 below the feet in its column, or the cell the feet are in.
+    pub fn on_pos_candidates(&self) -> ([BlockPos; 2], usize) {
+        let y = (self.position.y - f64::from(0.2_f32)).floor_i32();
+        match self.support.supporting_block {
+            Some(p) => ([p, BlockPos::new(p.x, y, p.z)], 2),
+            None => (
+                [
+                    BlockPos::new(self.position.x.floor_i32(), y, self.position.z.floor_i32()),
+                    BlockPos::new(0, 0, 0),
+                ],
+                1,
+            ),
         }
     }
     /// `Entity.getOnPos(0.2)` (`getOnPosLegacy`): the supporting block's
     /// column 0.2 below the feet, the supporting block itself when `tall`
     /// says it is a fence, wall or fence gate, else the cell 0.2 below.
     pub fn on_pos_legacy(&self, tall: impl Fn(BlockPos) -> bool) -> BlockPos {
-        let y = (self.position.y - f64::from(0.2_f32)).floor() as i32;
+        let y = (self.position.y - f64::from(0.2_f32)).floor_i32();
         match self.support.supporting_block {
             Some(p) if tall(p) => p,
             Some(p) => BlockPos::new(p.x, y, p.z),
-            None => BlockPos::new(
-                self.position.x.floor() as i32,
-                y,
-                self.position.z.floor() as i32,
-            ),
+            None => BlockPos::new(self.position.x.floor_i32(), y, self.position.z.floor_i32()),
         }
     }
     /// `EquipmentSlot.getFilterBit` of an `equipment` index (main hand, off
@@ -2112,6 +2263,30 @@ impl ArmorStand {
         self.environment_tick_inner(&mut world, facts, registry, |_, _| false)
     }
     /// As `environment_tick`, allowing the caller to decide each actual damage attempt.
+    /// Whether a block clears the stand's freeze this tick through
+    /// `applyEffectsFromBlocks`: a fire block applies `CLEAR_FREEZE` itself
+    /// (`BaseFireBlock.entityInside`), whatever the stand's `Fire`, and lava's
+    /// `LAVA_IGNITE` (`Entity.lavaIgnite`) reaches `igniteForTicks`, which calls
+    /// `clearFreeze`. A marker or `NoGravity` stand has `noPhysics`, so no
+    /// block reaches it.
+    pub fn freeze_cleared_by_blocks(
+        &self,
+        world: &World,
+        facts: &BlockFacts,
+        registry: &horizon_world::registry::BlockRegistry,
+    ) -> bool {
+        if self.no_physics.unwrap_or(self.marker || self.no_gravity) {
+            return false;
+        }
+        let (lo, hi) = (self.bounds().min_position(), self.bounds().max_position());
+        let lava = (lo.x.floor_i32()..=hi.x.floor_i32()).any(|x| {
+            (lo.y.floor_i32()..hi.y.ceil() as i32).any(|y| {
+                (lo.z.floor_i32()..=hi.z.floor_i32())
+                    .any(|z| facts.get(world.block(x, y, z)).fluid == Fluid::Lava)
+            })
+        });
+        lava || crate::motion::environment::fire_contact(world, registry, self.bounds()) > 0.0
+    }
     pub fn environment_tick_with_hook(
         &mut self,
         mut world: &mut World,
@@ -2135,9 +2310,9 @@ impl ArmorStand {
         let mut hit_by = None;
         let mut water = false;
         let mut lava = false;
-        for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
-            for y in lo.y.floor() as i32..hi.y.ceil() as i32 {
-                for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
+        for x in lo.x.floor_i32()..=hi.x.floor_i32() {
+            for y in lo.y.floor_i32()..hi.y.ceil() as i32 {
+                for z in lo.z.floor_i32()..=hi.z.floor_i32() {
                     match facts.get(world.block(x, y, z)).fluid {
                         Fluid::Water => water = true,
                         Fluid::Lava => lava = true,
@@ -2162,43 +2337,124 @@ impl ArmorStand {
             }
             self.fire_ticks -= 1;
         }
-        if lava {
-            self.fire_ticks = self.fire_ticks.max(300);
-        }
-        let fire = crate::motion::environment::fire_contact(world, registry, self.bounds()) > 0.0;
-        // The fire block reaches a stand through `applyEffectsFromBlocks`,
-        // which a NoGravity stand does not feel (measured beside the server).
-        if fire && !self.invisible && !self.marker && !self.no_gravity {
-            if self.fire_ticks > 0 {
-                if !invulnerable(world, "minecraft:in_fire") {
+        // `applyEffectsFromBlocks` reaches a stand with physics only (a marker or
+        // NoGravity stand has `noPhysics`), and none that `baseTick`'s burn just
+        // broke (`isAffectedByBlocks` wants it not removed).
+        let affected =
+            !self.no_physics.unwrap_or(self.marker || self.no_gravity) && self.health > 0.5;
+        // The fire blocks the box (less 1e-5) is in, each visited once by
+        // `Entity.checkInsideBlocks`.
+        let fires = if affected {
+            let b = self.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+            let (lo, hi) = (b.min_position(), b.max_position());
+            let mut n = 0;
+            for x in lo.x.floor_i32()..=hi.x.floor_i32() {
+                for y in lo.y.floor_i32()..=hi.y.floor_i32() {
+                    for z in lo.z.floor_i32()..=hi.z.floor_i32() {
+                        let name = registry
+                            .state(world.block(x, y, z))
+                            .map(|s| s.name.as_str());
+                        if matches!(name, Some("minecraft:fire" | "minecraft:soul_fire")) {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            n
+        } else {
+            0
+        };
+        if fires > 0 {
+            // FIRE_IGNITE, `BaseFireBlock.fireIgnite`, once a tick however many
+            // fire blocks: a negative `Fire` counts up by one; from 0 the stand
+            // is lit for 8 seconds, every tick it stays in the fire, against
+            // `baseTick`'s countdown.
+            if self.fire_ticks < 0 {
+                self.fire_ticks += 1;
+            }
+            if self.fire_ticks >= 0 {
+                self.fire_ticks = self.fire_ticks.max(160);
+            }
+            // Then each fire block's `runAfter` `hurt(inFire)`: `ArmorStand.hurtServer`
+            // refuses it for an invulnerable, invisible or marker stand;
+            // IGNITES_ARMOR_STANDS takes 0.15 off a burning stand and lights one
+            // that is not for 5 seconds (`igniteForSeconds(5)`).
+            for _ in 0..fires {
+                if self.health <= 0.5
+                    || self.invisible
+                    || self.marker
+                    || invulnerable(world, "minecraft:in_fire")
+                {
+                    break;
+                }
+                if self.fire_ticks > 0 {
                     self.health -= 0.15;
                     hit_by = Some("minecraft:in_fire");
+                } else {
+                    self.fire_ticks = self.fire_ticks.max(100);
                 }
-            } else {
-                self.fire_ticks = 100;
             }
+        }
+        // LAVA_IGNITE after FIRE_IGNITE (`InsideBlockEffectType` order).
+        if lava {
+            self.fire_ticks = self.fire_ticks.max(300);
         }
         // Dead: the damage type that ran its health out, which vanilla's
         // `brokenByAnything` receives as the `DamageSource`.
         (self.health <= 0.5).then(|| hit_by.unwrap_or("minecraft:generic"))
     }
-    /// EntityType.ARMOR_STAND dimensions (0.5 x 1.975F, half for small).
+    /// `ArmorStand.canBeSeenByAnyone`: neither invisible nor a marker (dead or not, as vanilla
+    /// asks nothing else), so targeting conditions such as a pufferfish's find it.
+    pub fn can_be_seen_by_anyone(&self) -> bool {
+        !self.invisible && !self.marker
+    }
+    /// EntityType.ARMOR_STAND dimensions (0.5 x 1.975F, half for small), times its scale
+    /// (`LivingEntity.getDimensions`: `getDefaultDimensions(pose).scale(getScale())`); a
+    /// marker's are empty (`ArmorStand.MARKER_DIMENSIONS`), its box a point.
     pub fn bounds(&self) -> Aabb {
-        let s = if self.small { 0.5 } else { 1.0 };
+        self.bounds_at(self.position)
+    }
+    /// [`ArmorStand::bounds`] with the stand at `p` (`makeBoundingBox(p)`).
+    pub fn bounds_at(&self, p: Vec3) -> Aabb {
+        if self.marker {
+            return Aabb::new(p, p);
+        }
+        let s = if self.small { 0.5 } else { 1.0 } * f64::from(self.scale);
         // EntityDimensions.makeBoundingBox adds the float height, widened
         // (halving it for the small stand is exact).
         let (w, h) = (0.25 * s, f64::from(1.975_f32) * s);
-        let p = self.position;
         Aabb::new(
             Vec3::new(p.x - w, p.y, p.z - w),
             Vec3::new(p.x + w, p.y + h, p.z + w),
         )
+    }
+    /// `getBbWidth` and `getBbHeight`: none for a marker, half for a small stand, times its
+    /// `minecraft:scale` as `bounds` (a server's scaled stand draws, culls and tags at that size).
+    pub fn box_size(&self) -> (f32, f32) {
+        if self.marker {
+            return (0.0, 0.0);
+        }
+        let s = if self.small { 0.5 } else { 1.0 } * self.scale;
+        (0.5 * s, 1.975 * s)
     }
     /// Leather boots on its feet: it walks on powder snow (`PowderSnowBlock.canEntityWalkOnPowderSnow`).
     fn feet_are_leather_boots(&self) -> bool {
         self.equipment[2]
             .as_ref()
             .is_some_and(|s| &*s.item == "minecraft:leather_boots")
+    }
+    /// What powder snow asks of the stand (`PowderSnowBlock.getCollisionShape`): its fall,
+    /// which over 2.5 blocks lands it on the falling shape, and leather boots, which walk on it.
+    /// Without boots the stand keeps the position context's class for content shapes declared
+    /// per entity class, as it collided before powder snow read its fall.
+    fn powder_snow_subject(&self) -> crate::collisions::PowderSnowSubject<'static> {
+        let leather_boots = self.feet_are_leather_boots();
+        crate::collisions::PowderSnowSubject {
+            fall_distance: self.enchantment_fall_distance,
+            leather_boots,
+            position_class: !leather_boots,
+            ..Default::default()
+        }
     }
     /// LivingEntity.travel (armor stands have no other movement): clamp tiny
     /// velocity components (`LivingEntity.aiStep`), move by the velocity (a
@@ -2226,17 +2482,37 @@ impl ArmorStand {
         entities: &[Aabb],
         context: &horizon_world::native_load_context::LoopContext,
     ) -> Option<StandStep> {
+        self.tick_move_looking(
+            scene,
+            facts,
+            climbing,
+            in_water,
+            border,
+            entities,
+            context,
+            &mut |_| {},
+        )
+    }
+    /// [`ArmorStand::tick_move`], with `after_move` run where `Entity.move` calls
+    /// `checkFallDamage`: after the move, before a collided axis loses its speed (and before
+    /// the travel's drag and gravity), so a current it adds is treated as the mob's is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_move_looking(
+        &mut self,
+        scene: &mut crate::collisions::SceneCollisions,
+        facts: &BlockFacts,
+        climbing: &horizon_world::climbing::ClimbingRegistry<'_>,
+        in_water: bool,
+        border: Option<&BorderGeometry>,
+        entities: &[Aabb],
+        context: &horizon_world::native_load_context::LoopContext,
+        after_move: &mut dyn FnMut(&mut Self),
+    ) -> Option<StandStep> {
         use crate::entity_rules::EntityRules;
         self.previous = self.position;
         if self.marker {
             return None;
         }
-        scene.subject =
-            self.feet_are_leather_boots()
-                .then_some(crate::collisions::PowderSnowSubject {
-                    leather_boots: true,
-                    ..Default::default()
-                });
         let v = self.velocity;
         let mut wanted = Vec3::new(
             if v.x.abs() < 0.003 { 0.0 } else { v.x },
@@ -2279,6 +2555,8 @@ impl ArmorStand {
                 wanted.y = wanted.y.max(-limit);
             }
         }
+        // After the climb: powder snow reads the fall `handleOnClimbable` may have forgotten.
+        scene.subject = Some(self.powder_snow_subject());
         let mut velocity = wanted;
         let mut horizontal_collision = false;
         // The stand's Entity.move goes through the move gate (arismoko/horizon#2414); PR 1a
@@ -2290,7 +2568,16 @@ impl ArmorStand {
             horizon_world::entity_move::MoverType::SelfMovement,
             wanted,
         );
-        let wanted = gate.delta();
+        // Entity.move: a block the stand is stuck in (cobweb, powder snow) scales this move
+        // once and stops it.
+        let stuck = self.stuck.length_squared() > 1.0e-7;
+        let wanted = self.unstick(
+            gate.delta(),
+            horizon_world::entity_move::MoverType::SelfMovement,
+        );
+        if stuck {
+            velocity = Vec3::ZERO;
+        }
         // Entity.collide: the world border's walls and the entities that
         // `canBeCollidedWith` the stand stop it too.
         let moved = crate::move_gate::scene_resolve_in_border_with(
@@ -2316,6 +2603,9 @@ impl ArmorStand {
             self.on_ground = wanted.y < 0.0 && moved.y > wanted.y;
             // Entity.setOnGroundWithMovement: the block under the feet.
             self.ground_support(scene, wanted);
+            self.velocity = velocity;
+            after_move(self);
+            velocity = self.velocity;
             if (wanted.x - moved.x).abs() >= f64::from(1.0e-5_f32) {
                 horizontal_collision = true;
                 velocity.x = 0.0;
@@ -2372,19 +2662,14 @@ impl ArmorStand {
         context: &horizon_world::native_load_context::LoopContext,
     ) {
         let mut scene = SceneCollisions {
-            subject: self.feet_are_leather_boots().then_some(
-                crate::collisions::PowderSnowSubject {
-                    leather_boots: true,
-                    ..Default::default()
-                },
-            ),
+            subject: Some(self.powder_snow_subject()),
             ..scene
         };
         // The lid's `Entity.move(mover, delta)` goes through the
         // move gate (arismoko/horizon#2414); PR 1a records the movement unchanged.
         let mut gate =
             crate::move_gate::armed(context, self.id, "minecraft:armor_stand", mover, delta);
-        let delta = gate.delta();
+        let delta = self.unstick(gate.delta(), mover);
         let Ok(moved) = crate::move_gate::scene_resolve_in_border_with(
             &mut gate,
             SceneCollisions {
@@ -2451,6 +2736,54 @@ impl ArmorStand {
                 )
             });
     }
+    /// `WebBlock` and `PowderSnowBlock.entityInside` -> `makeStuckInBlock` for the stand, a
+    /// living entity, over `Entity.applyEffectsFromBlocks`' sweep of the tick's move (from
+    /// `previous` to `position`, on the shared inside walk): a cobweb the move passes, or
+    /// powder snow while the block at its feet is powder snow, sets the next move's
+    /// [`ArmorStand::stuck`] and forgets the fall. A marker or `NoGravity` stand is not
+    /// affected by blocks.
+    pub fn stick_in_blocks(&mut self, world: &World, facts: &BlockFacts) {
+        if self.marker || self.no_gravity {
+            return;
+        }
+        let feet = BlockPos::containing(self.position);
+        let feet_in_snow =
+            &*facts.get(world.block(feet.x, feet.y, feet.z)).name == "minecraft:powder_snow";
+        let movement = horizon_world::entity_move::MovementRecord {
+            from: self.previous,
+            to: self.position,
+            original: None,
+        };
+        let mut walk = StandInside {
+            stand: self,
+            world,
+            facts,
+            feet_in_snow,
+        };
+        let mut visited = crate::fast_hash::FxHashSet::default();
+        let mut effects = mod_api::InsideEffects::default();
+        let _ = crate::block_contact::sweep_movements(
+            &mut walk,
+            &[movement],
+            &mut visited,
+            &mut effects,
+        );
+    }
+    /// `Entity.move`: a stuck stand's move, whoever makes it, is scaled by the multiplier (not
+    /// a piston's) and clears it, and the stand's speed with it.
+    pub fn unstick(&mut self, delta: Vec3, mover: horizon_world::entity_move::MoverType) -> Vec3 {
+        if self.stuck.length_squared() <= 1.0e-7 {
+            return delta;
+        }
+        let scaled = if mover == horizon_world::entity_move::MoverType::Piston {
+            delta
+        } else {
+            delta.multiply(self.stuck)
+        };
+        self.stuck = Vec3::ZERO;
+        self.velocity = Vec3::ZERO;
+        scaled
+    }
     /// `HoneyBlock.entityInside`: side-slide movement after the stand's travel.
     /// `ArmorStand.hasPhysics` / `Entity.isAffectedByBlocks` exclude markers
     /// and NoGravity stands. Slide effects are separate from this movement.
@@ -2465,9 +2798,9 @@ impl ArmorStand {
         let bounds = self.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
         let (lo, hi) = (bounds.min_position(), bounds.max_position());
         let overlap = 0.4375 + if self.small { 0.125 } else { 0.25 };
-        for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
-            for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
-                for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
+        for x in lo.x.floor_i32()..=hi.x.floor_i32() {
+            for y in lo.y.floor_i32()..=hi.y.floor_i32() {
+                for z in lo.z.floor_i32()..=hi.z.floor_i32() {
                     if &*facts.get(world.block(x, y, z)).name != "minecraft:honey_block"
                         || self.position.y > f64::from(y) + 0.9375 - 1.0e-7
                     {
@@ -2586,6 +2919,7 @@ mod fire_environment_tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 1,
             thrower: None,
@@ -2619,6 +2953,7 @@ mod fire_environment_tests {
             facts,
             assets.registry,
             &can_hurt,
+            false,
             |_, damage| {
                 heard.push(damage.to_owned());
                 damage == "minecraft:lava"
@@ -2633,7 +2968,7 @@ mod fire_environment_tests {
         );
         let mut wood = make("minecraft:oak_planks");
         let mut metal = make("minecraft:netherite_ingot");
-        let first = wood.environment_tick(&world, facts, assets.registry, &can_hurt);
+        let first = wood.environment_tick(&world, facts, assets.registry, &can_hurt, false);
         assert!(first.alive && first.lava_hurt);
         assert!(
             !first.should_play_lava_hurt_sound(1),
@@ -2644,7 +2979,7 @@ mod fire_environment_tests {
             wood.fire_ticks > 0,
             "lava contact must ignite dropped items"
         );
-        let last = wood.environment_tick(&world, facts, assets.registry, &can_hurt);
+        let last = wood.environment_tick(&world, facts, assets.registry, &can_hurt, false);
         assert!(
             !last.alive && last.lava_hurt,
             "lethal lava damage still emits burn sound"
@@ -2655,7 +2990,7 @@ mod fire_environment_tests {
         );
         for _ in 0..40 {
             let (result, allocations) = horizon_threads::allocation_probe::measure(|| {
-                metal.environment_tick(&world, facts, assets.registry, &can_hurt)
+                metal.environment_tick(&world, facts, assets.registry, &can_hurt, false)
             });
             assert_eq!(
                 allocations.calls, 0,
@@ -2675,7 +3010,7 @@ mod fire_environment_tests {
             )
             .unwrap();
         let mut burning = make("minecraft:oak_planks");
-        let result = burning.environment_tick(&world, facts, assets.registry, &can_hurt);
+        let result = burning.environment_tick(&world, facts, assets.registry, &can_hurt, false);
         assert!(result.alive && !result.lava_hurt);
         assert!(burning.fire_ticks > 0);
         world
@@ -2690,7 +3025,7 @@ mod fire_environment_tests {
             )
             .unwrap();
         let mut soul = make("minecraft:oak_planks");
-        soul.environment_tick(&world, facts, assets.registry, &can_hurt);
+        soul.environment_tick(&world, facts, assets.registry, &can_hurt, false);
         assert_eq!(soul.health, 3);
         let mut stand = ArmorStand::new(2, at, 0.0);
         world
@@ -2785,6 +3120,7 @@ mod destroyed_bundle_environment_tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 1,
             thrower: None,
@@ -2807,9 +3143,9 @@ mod destroyed_bundle_environment_tests {
             was_touching_water: false,
         };
         // 5 health against 4 a tick: the first tick leaves 1 and nothing out.
-        let first = bundle.environment_tick(&world, facts, assets.registry, &can_hurt);
+        let first = bundle.environment_tick(&world, facts, assets.registry, &can_hurt, false);
         assert!(first.alive && first.spilled.is_empty());
-        let second = bundle.environment_tick(&world, facts, assets.registry, &can_hurt);
+        let second = bundle.environment_tick(&world, facts, assets.registry, &can_hurt, false);
         assert!(!second.alive);
         assert_eq!(
             second
@@ -2876,112 +3212,7 @@ mod armor_stand_render_tests {
     }
 }
 #[cfg(test)]
-mod armor_stand_light_tests {
-    use super::*;
-
-    fn stand(x: f64, y: f64, z: f64) -> ArmorStand {
-        ArmorStand::new(1, Vec3::new(x, y, z), 0.0)
-    }
-
-    /// `ArmorStand.getLightProbePosition` for a stand that is not a marker is
-    /// `Entity.getEyePosition`: `EntityType.ARMOR_STAND` declares
-    /// `eyeHeight(1.7775)`, and a small stand (`isBaby()`) is the same type
-    /// scaled by 0.5 with `withEyeHeight(0.9875)`. Horizon read
-    /// `floor(base + 0.5)` for every stand, so a stand standing on a lit floor
-    /// took the floor's light instead of the light at its head.
-    #[test]
-    fn a_stand_is_lit_from_the_block_its_eye_is_in() {
-        let dark = |_: i32, _: i32, _: i32| 0u8;
-        // Full stand on y = 64: eye 65.7775, cell 65 (the old 64.5 was 64).
-        assert_eq!(stand(0.5, 64.0, 0.5).light_probe(1.0, dark), [0, 65, 0]);
-        assert_eq!((64.0_f64 + 0.5).floor() as i32, 64);
-        // Small stand: eye 0.9875 above its base, so y = 64.2 is 65.1875.
-        let mut small = stand(0.5, 64.2, 0.5);
-        small.small = true;
-        assert_eq!(small.light_probe(1.0, dark), [0, 65, 0]);
-        assert_eq!((64.2_f64 + 0.5).floor() as i32, 64);
-        // A small stand at y = 64.0 stays in its own cell: eye 64.9875.
-        let mut low = stand(0.5, 64.0, 0.5);
-        low.small = true;
-        assert_eq!(low.light_probe(1.0, dark), [0, 64, 0]);
-    }
-
-    /// `getEyePosition(partialTick)` interpolates: a stand falling from 70 to
-    /// 69 is probed 0.5 down at the middle of the frame, 69.5 + 1.7775 in the
-    /// cell at 71, while its feet's cell is 69.
-    #[test]
-    fn a_stand_probe_follows_the_frame() {
-        let dark = |_: i32, _: i32, _: i32| 0u8;
-        let mut falling = stand(0.5, 70.0, 0.5);
-        falling.interpolate(Some((Vec3::new(0.5, 69.0, 0.5), 0.0)));
-        assert_eq!(falling.light_probe(0.0, dark), [0, 71, 0]);
-        assert_eq!(falling.light_probe(0.5, dark), [0, 71, 0]);
-        assert_eq!(falling.light_probe(1.0, dark), [0, 70, 0]);
-        assert_eq!(falling.position.y.floor() as i32, 69);
-    }
-
-    /// A marker walks `BlockPos.betweenClosed` of its own box - the size it has
-    /// without the marker flag, 0.5 by 1.975 - from `position()`, taking the
-    /// first cell at brightness 15 and else the brightest. Horizon used the
-    /// stand's own cell, so a marker (a hologram on a dark ceiling) was lit by
-    /// its feet's block.
-    #[test]
-    fn a_marker_scans_the_cells_of_its_own_box() {
-        let at = |want: [i32; 3], level: u8| {
-            move |x: i32, y: i32, z: i32| {
-                if [x, y, z] == want { level } else { 0 }
-            }
-        };
-        let mut marker = stand(0.5, 64.0, 0.5);
-        marker.marker = true;
-        // The box is x/z 0.25..0.75 - the cell at 0 - and y 64..65.975.
-        assert_eq!(marker.light_probe(1.0, at([0, 65, 0], 15)), [0, 65, 0]);
-        assert_eq!(marker.light_probe(1.0, at([0, 65, 0], 9)), [0, 65, 0]);
-        // Nothing lit: the first cell walked, x fastest then y then z.
-        assert_eq!(marker.light_probe(1.0, |_, _, _| 0u8), [0, 64, 0]);
-        // The cell above the box is not scanned, so its 15 does not win.
-        assert_eq!(marker.light_probe(1.0, at([0, 66, 0], 15)), [0, 64, 0]);
-        // 15 wins over a brighter-looking neighbour, and y is walked before z:
-        // (0, 65, 0) comes before (0, 64, 1) though both are at 15.
-        let mut wide = stand(0.5, 64.0, 0.9);
-        wide.marker = true;
-        let two = |x: i32, y: i32, z: i32| {
-            if (x, y, z) == (0, 65, 0) || (x, y, z) == (0, 64, 1) {
-                15
-            } else {
-                0
-            }
-        };
-        assert_eq!(wide.light_probe(1.0, two), [0, 65, 0]);
-        // `getLightProbePosition`'s marker branch reads `position()`, not the
-        // partial-tick position: falling does not move the scan.
-        let mut moving = stand(0.5, 64.0, 0.5);
-        moving.marker = true;
-        moving.interpolate(Some((Vec3::new(0.5, 70.0, 0.5), 0.0)));
-        assert_eq!(moving.light_probe(0.0, |_, _, _| 0u8), [0, 70, 0]);
-        assert_eq!(moving.light_probe(0.5, |_, _, _| 0u8), [0, 70, 0]);
-    }
-
-    /// `EntityRenderer.getBlockLightLevel`: a stand `isOnFire` is drawn at 15
-    /// block light whatever the level says, and the sky light is the probe
-    /// cell's own.
-    #[test]
-    fn a_burning_stand_is_drawn_at_full_block_light() {
-        let light = |sky: u8, block: u8| (sky << 4) | block;
-        let cold = stand(0.5, 64.0, 0.5);
-        assert_eq!(cold.render_light(light(15, 0)), (15 * 16) as u32);
-        assert_eq!(cold.render_light(light(0, 9)), ((9 * 16) << 8) as u32);
-        let burning = ArmorStand {
-            fire_ticks: 100,
-            ..stand(0.5, 64.0, 0.5)
-        };
-        assert_eq!(
-            burning.render_light(light(15, 0)),
-            ((15 * 16) | ((15 * 16) << 8)) as u32
-        );
-        assert_eq!(burning.render_light(light(0, 0)), ((15 * 16) << 8) as u32);
-    }
-}
+mod armor_stand_light_tests;
 #[cfg(test)]
 mod merge_tests {
     use super::*;
@@ -2994,6 +3225,7 @@ mod merge_tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 0,
             thrower: None,
@@ -3210,6 +3442,76 @@ mod merge_tests {
         assert_eq!(items[1].pickup_delay, 30, "the longer pickup delay stays");
     }
 
+    /// `ItemEntity.tick`'s pickup delay countdown: one off a positive delay,
+    /// never below zero, and the infinite sentinel stays.
+    #[test]
+    fn a_pickup_delay_counts_down_once_but_never_below_zero() {
+        let mut it = item("minecraft:sand", 1, 0.5, 0);
+        it.pickup_delay = 10;
+        it.tick_pickup_delay();
+        assert_eq!(it.pickup_delay, 9);
+        it.pickup_delay = 1;
+        it.tick_pickup_delay();
+        assert_eq!(it.pickup_delay, 0);
+        it.tick_pickup_delay();
+        assert_eq!(it.pickup_delay, 0, "zero is not negative");
+        it.pickup_delay = -1;
+        it.tick_pickup_delay();
+        assert_eq!(it.pickup_delay, -1, "a loaded negative delay stays");
+        for infinite in [i64::from(i16::MAX), i64::from(u32::MAX)] {
+            it.pickup_delay = infinite;
+            it.tick_pickup_delay();
+            assert_eq!(it.pickup_delay, infinite, "an infinite delay stays");
+        }
+    }
+
+    /// `ItemEntity.tick` discards at `age >= 6000` on the server only; a
+    /// client keeps the entity until the server removes it.
+    #[test]
+    fn only_the_server_discards_at_the_lifetime() {
+        let mut it = item("minecraft:sand", 1, 0.5, 5999);
+        assert!(!it.expired(true));
+        assert!(!it.expired(false));
+        it.age = 6000;
+        assert!(it.expired(true));
+        assert!(!it.expired(false), "a client does not age items out");
+    }
+
+    /// `ItemStack.isSameItemSameComponents`: a different damage value or
+    /// component keeps two otherwise equal stacks apart, and so does a
+    /// different owner target (`ItemEntity.tryToMerge`).
+    #[test]
+    fn equal_items_with_different_components_or_owners_stay_apart() {
+        let mut items = [
+            item("minecraft:stone", 1, 0.5, 1),
+            item("minecraft:stone", 1, 0.5, 1),
+        ];
+        items[1].stack.damage = 1;
+        assert_eq!(merge(&mut items, 0), [Some(1), Some(1)]);
+        let mut items = [
+            item("minecraft:stone", 1, 0.5, 1),
+            item("minecraft:stone", 1, 0.5, 1),
+        ];
+        items[1].target = Some([0, 0, 0, 1]);
+        assert_eq!(merge(&mut items, 0), [Some(1), Some(1)]);
+    }
+
+    /// `ItemEntity.setFluidMovement`: water drag is `0.99F`, lava `0.95F`,
+    /// and a vertical speed below `0.06F` gains `5.0E-4F`.
+    #[test]
+    fn fluid_movement_drags_and_lifts_below_the_threshold() {
+        let mut it = item("minecraft:sand", 1, 0.5, 0);
+        it.velocity = Vec3::new(1.0, 0.04, 1.0);
+        it.set_fluid_movement(0.99_f32);
+        assert_eq!(it.velocity.x, f64::from(0.99_f32));
+        assert_eq!(it.velocity.z, f64::from(0.99_f32));
+        assert_eq!(it.velocity.y, 0.04 + f64::from(5.0e-4_f32));
+        it.velocity = Vec3::new(1.0, 0.06, 1.0);
+        it.set_fluid_movement(0.95_f32);
+        assert_eq!(it.velocity.y, 0.06, "at the threshold there is no lift");
+        assert_eq!(it.velocity.x, f64::from(0.95_f32));
+    }
+
     #[test]
     fn the_cells_follow_moves() {
         let mut items = [
@@ -3318,6 +3620,7 @@ mod world_border_tests {
                 fall_distance: 0.0,
                 rotation: [0.0, 0.0],
                 join: Default::default(),
+                section_order: 0,
                 no_gravity: false,
                 id: 2,
                 position: Vec3::new(24.0, 4.0, 20.5),
@@ -3517,6 +3820,33 @@ mod honey_slide_tests {
         assert_eq!(surfaces(9.0), Vec::new());
     }
 
+    /// A water entry's splash draws from the item's own random: 62 steps of it
+    /// (2 floats for the pitch, 6 bubbles of 3 doubles, 6 splashes of 2), and
+    /// none on the first tick or while it stays in water.
+    #[test]
+    fn a_splash_advances_the_items_own_random_by_62() {
+        let mut item = falling_item(0.5, 64.0, 0.5, 0.0, -0.5, 0.0);
+        let mut expected = item.random.clone();
+        for _ in 0..62 {
+            expected.next_int();
+        }
+        let mut splashes = 0;
+        item.water_entry(true, false, item.velocity, &mut |_| splashes += 1);
+        assert!(splashes > 0);
+        assert_eq!(item.random.state(), expected.state());
+        let after = item.random.state();
+        item.water_entry(true, false, item.velocity, &mut |_| {});
+        assert_eq!(
+            item.random.state(),
+            after,
+            "still in water: no second splash"
+        );
+        let mut first = falling_item(0.5, 64.0, 0.5, 0.0, -0.5, 0.0);
+        let before = first.random.state();
+        first.water_entry(true, true, first.velocity, &mut |_| {});
+        assert_eq!(first.random.state(), before, "no splash on the first tick");
+    }
+
     pub(super) fn falling_item(x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64) -> ItemEntity {
         let at = Vec3::new(x, y, z);
         ItemEntity {
@@ -3525,6 +3855,7 @@ mod honey_slide_tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 1,
             thrower: None,
@@ -3612,7 +3943,110 @@ mod honey_slide_tests {
 
 #[cfg(test)]
 mod slime_bounce_tests {
+    use super::honey_slide_tests::falling_item;
     use super::*;
+
+    /// `Entity.restituteMovementAfterCollisions` reads the restitution of the block an item
+    /// lands on (`getBlockBounciness`), 0.8 of it for an item: a bed's bounces it as slime's
+    /// does (vanilla 26.3: an item dropped on a bed leaves it upward); stone's does not.
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_landing_on_a_bed_bounces() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, facts, collision) = (&v.assets, &v.facts, &v.collision);
+        let registry = assets.registry;
+        let fluids = crate::motion::FluidResources::new(assets, facts).unwrap();
+        let state = |name: &str, properties: &[(&str, &str)]| {
+            let mut state = registry
+                .state(registry.default_state(name).unwrap())
+                .unwrap()
+                .clone();
+            for (key, value) in properties {
+                state.properties.insert((*key).into(), (*value).into());
+            }
+            registry.id(&state).unwrap()
+        };
+        let drop = |block| {
+            let mut world = World::new(registry.default_state("minecraft:air").unwrap(), 3);
+            world.chunks.insert(
+                (1, 1),
+                std::sync::Arc::new(crate::chunk::Chunk::empty(1, 1)),
+            );
+            world.set(20, 10, 20, block).unwrap();
+            let mut item = falling_item(20.5, 11.0, 20.5, 0.0, -0.5, 0.0);
+            item.tick(
+                &world,
+                registry,
+                facts,
+                collision,
+                false,
+                &fluids,
+                &[],
+                None,
+                Some(&v.motion.blocks),
+            );
+            assert!(item.on_ground, "it landed");
+            item.velocity.y
+        };
+        let bed = drop(state(
+            "minecraft:red_bed",
+            &[("part", "foot"), ("facing", "east")],
+        ));
+        assert!(bed > 0.0, "the bed bounces it: {bed}");
+        let stone = drop(state("minecraft:stone", &[]));
+        assert!(stone <= 0.0, "stone does not: {stone}");
+    }
+
+    /// `Entity.restituteMovementAfterCollisions`: a block in `minecraft:suppresses_bounce`
+    /// gives no bounce, slime too when a datapack puts it there.
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_on_slime_in_suppresses_bounce_does_not_bounce() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, facts, collision) = (&v.assets, &v.facts, &v.collision);
+        let registry = assets.registry;
+        let fluids = crate::motion::FluidResources::new(assets, facts).unwrap();
+        let file = horizon_world::registry::BlockTableFile::open(
+            &v.root.join("movement-properties.nbt"),
+            registry,
+        )
+        .unwrap();
+        let properties = horizon_world::movement_properties::MovementProperties::from_table(
+            file.table("movement").unwrap(),
+        )
+        .unwrap();
+        let blocks = properties
+            .bind(&horizon_world::movement_properties::MovementTags {
+                suppresses_bounce: ["minecraft:slime_block".to_owned()].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut world = World::new(registry.default_state("minecraft:air").unwrap(), 3);
+        world.chunks.insert(
+            (1, 1),
+            std::sync::Arc::new(crate::chunk::Chunk::empty(1, 1)),
+        );
+        let slime = registry.default_state("minecraft:slime_block").unwrap();
+        world.set(20, 10, 20, slime).unwrap();
+        let mut item = falling_item(20.5, 11.0, 20.5, 0.0, -0.5, 0.0);
+        item.tick(
+            &world,
+            registry,
+            facts,
+            collision,
+            false,
+            &fluids,
+            &[],
+            None,
+            Some(&blocks),
+        );
+        assert!(item.on_ground, "it landed");
+        assert!(item.velocity.y <= 0.0, "no bounce: {}", item.velocity.y);
+    }
 
     #[test]
     fn landing_on_slime_bounces_a_dropped_item_like_vanilla() {
@@ -3679,6 +4113,7 @@ mod slime_bounce_tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 1,
             thrower: None,
@@ -3983,6 +4418,49 @@ mod entity_collision_tests {
         assert!(snow < free, "powder snow slows it: {snow} vs {free}");
     }
 
+    /// `PowderSnowBlock.getCollisionShape` for an item: one that has fallen over 2.5 blocks
+    /// lands on the 0.9 high falling shape, as a falling stand does (vanilla 26.3: an item
+    /// dropped 6 blocks stops at y 301.9 on powder snow at 301).
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_falling_far_lands_on_top_of_powder_snow() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, render, facts) = (&v.assets, &v.render, &v.facts);
+        let fluids = crate::motion::FluidResources::new(assets, facts).unwrap();
+        let collision = &v.collision;
+        let mut world = World::test_scene(assets, render, 3).unwrap();
+        let snow = assets
+            .registry
+            .default_state("minecraft:powder_snow")
+            .unwrap();
+        world.set(20, 10, 20, snow).unwrap();
+        let top = 10.0 + f64::from(0.9f32);
+        let drop = |fall_distance: f64| {
+            let mut item = falling_item(20.5, 11.2, 20.5, 0.0, -0.5, 0.0);
+            item.fall_distance = fall_distance;
+            item.tick(
+                &world,
+                assets.registry,
+                facts,
+                collision,
+                false,
+                &fluids,
+                &[],
+                None,
+                None,
+            );
+            item.position.y
+        };
+        let landed = drop(3.0);
+        assert!(
+            (landed - top).abs() < 1.0e-9,
+            "a fall over 2.5 blocks lands on the falling shape, y={landed}"
+        );
+        assert!(drop(1.0) < top, "a short fall goes into the snow");
+    }
+
     #[test]
     fn obstacle_grid_returns_only_the_boxes_near_an_item() {
         // A boat every 100 blocks along a line, 1000 of them.
@@ -4085,6 +4563,49 @@ mod entity_collision_tests {
 #[cfg(test)]
 mod armor_stand_motion_tests {
     use super::*;
+
+    /// `Entity.move` scales any move of a stuck entity by its stuck multiplier and clears it,
+    /// a shulker lid's shove too: a stand stuck in a cobweb shoved 0.4 east moves 0.1, and
+    /// its next move is free.
+    #[test]
+    #[ignore = "daily"]
+    fn a_shulker_shove_of_a_stand_stuck_in_a_cobweb_is_scaled_and_clears_it() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, facts, collision) = (&v.assets, &v.facts, &v.collision);
+        let registry = assets.registry;
+        let mut world = World::new(registry.default_state("minecraft:air").unwrap(), 3);
+        world.chunks.insert(
+            (1, 1),
+            std::sync::Arc::new(crate::chunk::Chunk::empty(1, 1)),
+        );
+        let web = registry.default_state("minecraft:cobweb").unwrap();
+        world.set(20, 10, 20, web).unwrap();
+        let mut stand = ArmorStand::new(1, Vec3::new(20.5, 10.0, 20.5), 0.0);
+        stand.stick_in_blocks(&world, facts);
+        assert!(stand.stuck.length_squared() > 0.0, "the web holds it");
+        let scene = SceneCollisions {
+            world: &world,
+            binding: collision,
+            subject: None,
+        };
+        stand.shove(
+            scene,
+            Vec3::new(0.4, 0.0, 0.0),
+            None,
+            &[],
+            false,
+            horizon_world::entity_move::MoverType::Shulker,
+            crate::test_resources::server_loop_context(),
+        );
+        assert!(
+            (stand.position.x - 20.6).abs() < 1.0e-9,
+            "0.25 of the shove: x {}",
+            stand.position.x
+        );
+        assert_eq!(stand.stuck, Vec3::ZERO, "the shove used the multiplier");
+    }
 
     #[test]
     #[ignore = "daily"]
@@ -4535,6 +5056,98 @@ mod armor_stand_motion_tests {
             booted.position.y
         );
     }
+
+    /// `PowderSnowBlock.getCollisionShape`: a stand that has fallen over 2.5 blocks lands on
+    /// the 0.9 high falling shape (vanilla 26.3: a stand dropped 6 blocks stops at y 301.9 on
+    /// powder snow at 301); with a shorter fall it goes into the snow.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_falling_far_lands_on_top_of_powder_snow() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, render, collision, facts) = (&v.assets, &v.render, &v.collision, &v.facts);
+        let mut world = World::test_scene(assets, render, 3).unwrap();
+        let snow = assets
+            .registry
+            .default_state("minecraft:powder_snow")
+            .unwrap();
+        world.set(20, 10, 20, snow).unwrap();
+        let top = 10.0 + f64::from(0.9f32);
+        let drop = |fall_distance: f64| {
+            let mut stand = ArmorStand::new(1, Vec3::new(20.5, 11.2, 20.5), 0.0);
+            stand.velocity = Vec3::new(0.0, -0.5, 0.0);
+            stand.enchantment_fall_distance = fall_distance;
+            tick_stand(&mut stand, &world, facts, collision);
+            stand.position.y
+        };
+        let landed = drop(3.0);
+        assert!(
+            (landed - top).abs() < 1.0e-9,
+            "a fall over 2.5 blocks lands on the falling shape, y={landed}"
+        );
+        assert!(drop(1.0) < top, "a short fall goes into the snow");
+    }
+
+    /// `LivingEntity.handleOnClimbable` forgets the fall before the move, so powder snow sees
+    /// the forgotten fall: a stand that fell 3 blocks onto a ladder over powder snow climbs down
+    /// into the snow (0.15 a tick) instead of landing on its 0.9 high falling shape.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stand_on_a_ladder_over_powder_snow_goes_into_it_after_the_climb_reset() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let (assets, facts) = (&v.assets, &v.facts);
+        let (collision, motion) = (&v.collision, &v.motion);
+        let registry = assets.registry;
+        let mut ladder = registry
+            .state(registry.default_state("minecraft:ladder").unwrap())
+            .unwrap()
+            .clone();
+        ladder.properties.insert("facing".into(), "west".into());
+        let mut world = World::new(registry.default_state("minecraft:air").unwrap(), 3);
+        world.chunks.insert(
+            (1, 1),
+            std::sync::Arc::new(crate::chunk::Chunk::empty(1, 1)),
+        );
+        world
+            .set(20, 11, 20, registry.id(&ladder).unwrap())
+            .unwrap();
+        let snow = registry.default_state("minecraft:powder_snow").unwrap();
+        world.set(20, 10, 20, snow).unwrap();
+        let mut stand = ArmorStand::new(1, Vec3::new(20.5, 11.0, 20.5), 0.0);
+        stand.velocity.y = -0.5;
+        stand.enchantment_fall_distance = 3.0;
+        let mut scene = SceneCollisions {
+            world: &world,
+            binding: collision,
+            subject: None,
+        };
+        stand.tick(&mut scene, facts, &motion.climbing, false, None);
+        let climbed = 11.0 - f64::from(0.15f32);
+        assert!(
+            (stand.position.y - climbed).abs() < 1.0e-9,
+            "the climb forgot the fall: into the snow, y={}",
+            stand.position.y
+        );
+    }
+
+    /// A stand without leather boots collides in the context it always had for content
+    /// shapes declared per entity class (none, as a position context), with the entity
+    /// powder snow asks about; with boots it is the living context it had.
+    #[test]
+    fn a_stand_keeps_its_collision_context_class() {
+        use horizon_world::collision_context::EntityContextKind;
+        let mut stand = ArmorStand::new(1, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        stand.enchantment_fall_distance = 3.0;
+        let bare = SceneCollisions::subject_context(Some(stand.powder_snow_subject()), 64.0);
+        assert_eq!(bare.entity_kind(), EntityContextKind::None);
+        assert!(bare.entity().is_some(), "powder snow sees the stand");
+        stand.equipment[2] = Some(ItemStack::new("minecraft:leather_boots", 1));
+        let booted = SceneCollisions::subject_context(Some(stand.powder_snow_subject()), 64.0);
+        assert_eq!(booted.entity_kind(), EntityContextKind::Living);
+    }
 }
 
 #[cfg(test)]
@@ -4553,6 +5166,7 @@ mod item_destroyed_tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 1,
             thrower: None,
@@ -4662,75 +5276,7 @@ mod experience_cost_tests {
     }
 }
 #[cfg(test)]
-mod orb_underwater_tests {
-    use super::*;
-
-    #[test]
-    fn matches_the_executed_java_private_method() {
-        // Actual 26.3 setUnderwaterMovement calls on server-level orbs,
-        // captured by test_orb_water_parity.py (orb-water-reference.json).
-        // Cover both horizontal signs, falling/rising, and the vertical cap.
-        let cases: [([f64; 3], [u64; 3]); 6] = [
-            (
-                [0.0, 0.0, 0.0],
-                [0x0000000000000000, 0x3f40624de0000000, 0x0000000000000000],
-            ),
-            (
-                [0.1, 0.01, -0.2],
-                [0x3fb9581066666667, 0x3f85810625ae147b, 0xbfc9581066666667],
-            ),
-            (
-                [-0.25, -0.03, 0.125],
-                [0xbfcfae1480000000, 0xbf9e353f7c851eb8, 0x3fbfae1480000000],
-            ),
-            (
-                [0.0, 0.059, 0.0],
-                [0x0000000000000000, 0x3fae76c8b46d9168, 0x0000000000000000],
-            ),
-            (
-                [0.5, 0.0595, -0.5],
-                [0x3fdfae1480000000, 0x3faeb851e0000000, 0xbfdfae1480000000],
-            ),
-            (
-                [-1.0, 0.2, 1.0],
-                [0xbfefae1480000000, 0x3faeb851e0000000, 0x3fefae1480000000],
-            ),
-        ];
-        let actual: Vec<_> = cases
-            .iter()
-            .map(|(v, _)| {
-                let mut orb = ExperienceOrb {
-                    attachment_lifetime: Default::default(),
-                    fall_distance: 0.0,
-                    rotation: [0.0, 0.0],
-                    join: Default::default(),
-                    no_gravity: false,
-                    id: 1,
-                    position: Vec3::ZERO,
-                    previous: Vec3::ZERO,
-                    velocity: Vec3::new(v[0], v[1], v[2]),
-                    value: 1,
-                    age: 0,
-                    on_ground: false,
-                    count: 1,
-                    ticks: 0,
-                    health: 5,
-                    air: 300,
-                    following: None,
-                    fire_ticks: 0,
-                };
-                orb.set_underwater_movement();
-                [
-                    orb.velocity.x.to_bits(),
-                    orb.velocity.y.to_bits(),
-                    orb.velocity.z.to_bits(),
-                ]
-            })
-            .collect();
-        let expected: Vec<_> = cases.into_iter().map(|(_, bits)| bits).collect();
-        assert_eq!(actual, expected);
-    }
-}
+mod orb_underwater_tests;
 
 #[cfg(test)]
 mod render_light_tests {
@@ -4742,6 +5288,7 @@ mod render_light_tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 1,
             position: Vec3::new(0.5, y, 0.5),
@@ -4821,6 +5368,7 @@ mod dropped_item_light_tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 1,
             thrower: None,
@@ -4912,14 +5460,95 @@ mod dropped_item_light_tests {
         assert_eq!(burning.render_light(light(0, 0)), ((15 * 16) << 8) as u32);
     }
 }
-crate::impl_joined!(
-    ItemEntity,
-    ExperienceOrb,
-    ArmorStand,
-    Painting,
-    Cushion,
-    ItemFrame
-);
+impl crate::join_seq::Joined for ExperienceOrb {
+    fn join_seq(&self) -> crate::join_seq::JoinSeq {
+        self.join
+    }
+
+    fn set_join_seq(&mut self, join: crate::join_seq::JoinSeq) {
+        self.join = join;
+        self.enter_section();
+    }
+}
+
+/// The stand's view of the shared inside walk (`Entity.checkInsideBlocks`): only the blocks
+/// that make it stuck act on it here.
+struct StandInside<'a> {
+    stand: &'a mut ArmorStand,
+    world: &'a World,
+    facts: &'a BlockFacts,
+    feet_in_snow: bool,
+}
+impl crate::block_contact::InsideWalk for StandInside<'_> {
+    type Error = std::convert::Infallible;
+    fn bounds_at(&self, at: Vec3) -> Aabb {
+        self.stand.bounds_at(at)
+    }
+    fn is_alive(&self) -> bool {
+        true
+    }
+    fn block(&self, at: BlockPos) -> horizon_world::registry::BlockStateId {
+        self.world.block(at.x, at.y, at.z)
+    }
+    fn is_air(&self, state: horizon_world::registry::BlockStateId) -> bool {
+        matches!(
+            &*self.facts.get(state).name,
+            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+        )
+    }
+    fn inside_shape(
+        &mut self,
+        _state: horizon_world::registry::BlockStateId,
+        _at: BlockPos,
+    ) -> crate::block_contact::InsideShape {
+        crate::block_contact::InsideShape::Full
+    }
+    fn entity_inside(
+        &mut self,
+        _at: BlockPos,
+        state: horizon_world::registry::BlockStateId,
+        _step: i32,
+        _precise: bool,
+        _effects: &mut mod_api::InsideEffects,
+    ) -> Result<(), Self::Error> {
+        let stuck = match &*self.facts.get(state).name {
+            "minecraft:cobweb" => Vec3::new(0.25, f64::from(0.05_f32), 0.25),
+            "minecraft:powder_snow" if self.feet_in_snow => {
+                Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32))
+            }
+            _ => return Ok(()),
+        };
+        self.stand.stuck = stuck;
+        self.stand.enchantment_fall_distance = 0.0;
+        Ok(())
+    }
+}
+impl crate::join_seq::Joined for ArmorStand {
+    fn join_seq(&self) -> crate::join_seq::JoinSeq {
+        self.join
+    }
+    fn set_join_seq(&mut self, seq: crate::join_seq::JoinSeq) {
+        self.join = seq;
+    }
+    /// Every `&mut ArmorStand` a list hands out comes through here: what the network was last
+    /// told of this stand may no longer be true.
+    fn touch(&mut self) {
+        self.sync_dirty = true;
+    }
+}
+
+crate::impl_joined!(Painting, Cushion, ItemFrame);
+
+impl crate::join_seq::Joined for ItemEntity {
+    fn join_seq(&self) -> crate::join_seq::JoinSeq {
+        self.join
+    }
+
+    fn set_join_seq(&mut self, join: crate::join_seq::JoinSeq) {
+        self.join = join;
+        self.enter_section();
+    }
+}
 horizon_mod_runtime::impl_attachment_lifetime!(
     ItemEntity,
     ExperienceOrb,
@@ -4963,6 +5592,7 @@ mod orb_lava_tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 1,
             position: at,
@@ -4978,6 +5608,273 @@ mod orb_lava_tests {
             following: None,
             fire_ticks: 0,
         }
+    }
+
+    /// `ExperienceOrb.tick` applies the blocks' effects after its move and before its drag,
+    /// a bubble column's among them: an orb at rest in a column over soul sand rises 5e-4
+    /// (the water's buoyancy), then the column adds 0.06 and the drag keeps 0.98 of it
+    /// (vanilla 26.3: Motion y 0.05929000117721967 after the first tick). Over magma it
+    /// drags down instead.
+    #[test]
+    #[ignore = "daily"]
+    fn an_orb_in_a_bubble_column_is_lifted_or_dragged() {
+        with_fixture(|world, facts, collision, fluids, assets| {
+            let registry = assets.registry;
+            for (floor, drag, up) in [
+                ("minecraft:soul_sand", "false", true),
+                ("minecraft:magma_block", "true", false),
+            ] {
+                let mut column = registry
+                    .state(registry.default_state("minecraft:bubble_column").unwrap())
+                    .unwrap()
+                    .clone();
+                column.properties.insert("drag".into(), drag.into());
+                let column = registry.id(&column).unwrap();
+                world
+                    .set(20, 3, 20, registry.default_state(floor).unwrap())
+                    .unwrap();
+                for y in 4..8 {
+                    world.set(20, y, 20, column).unwrap();
+                }
+                let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
+                orb.tick_among(
+                    world,
+                    facts,
+                    collision,
+                    None,
+                    true,
+                    &mut || 0.0,
+                    None,
+                    fluids,
+                    crate::test_resources::server_loop_context(),
+                    &mut |_, _| {},
+                    &[],
+                );
+                if up {
+                    assert!(
+                        (orb.velocity.y - 0.05929000117721967).abs() < 1.0e-9,
+                        "lifted: {}",
+                        orb.velocity.y
+                    );
+                } else {
+                    assert!(orb.velocity.y < -0.02, "dragged: {}", orb.velocity.y);
+                }
+            }
+        });
+    }
+
+    /// `Entity.applyEffectsFromBlocks` walks the tick's move: an orb that starts in a bubble
+    /// column and leaves it sideways in one tick still takes the column's last lift.
+    #[test]
+    #[ignore = "daily"]
+    fn an_orb_leaving_a_bubble_column_sideways_takes_its_last_lift() {
+        with_fixture(|world, facts, collision, fluids, assets| {
+            let registry = assets.registry;
+            let mut column = registry
+                .state(registry.default_state("minecraft:bubble_column").unwrap())
+                .unwrap()
+                .clone();
+            column.properties.insert("drag".into(), "false".into());
+            let column = registry.id(&column).unwrap();
+            world
+                .set(
+                    20,
+                    3,
+                    20,
+                    registry.default_state("minecraft:soul_sand").unwrap(),
+                )
+                .unwrap();
+            for y in 4..8 {
+                world.set(20, y, 20, column).unwrap();
+            }
+            let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
+            orb.velocity = Vec3::new(1.0, 0.0, 0.0);
+            orb.tick_among(
+                world,
+                facts,
+                collision,
+                None,
+                true,
+                &mut || 0.0,
+                None,
+                fluids,
+                crate::test_resources::server_loop_context(),
+                &mut |_, _| {},
+                &[],
+            );
+            assert!(
+                orb.position.x - 0.25 > 21.0,
+                "clear of the column: {:?}",
+                orb.position
+            );
+            assert!(orb.velocity.y > 0.05, "the last lift: {}", orb.velocity.y);
+        });
+    }
+
+    /// `Entity.applyEffectsFromBlocks` walks the blocks the box sweeps, not the box around
+    /// the whole move: an orb moving diagonally past a submerged column that lies inside that
+    /// box but off its path takes no lift and keeps its fall.
+    #[test]
+    #[ignore = "daily"]
+    fn an_orb_moving_diagonally_past_a_bubble_column_is_not_pushed() {
+        with_fixture(|world, facts, collision, fluids, assets| {
+            let registry = assets.registry;
+            let mut column = registry
+                .state(registry.default_state("minecraft:bubble_column").unwrap())
+                .unwrap()
+                .clone();
+            column.properties.insert("drag".into(), "false".into());
+            let column = registry.id(&column).unwrap();
+            world
+                .set(
+                    21,
+                    3,
+                    23,
+                    registry.default_state("minecraft:soul_sand").unwrap(),
+                )
+                .unwrap();
+            for y in 4..7 {
+                world.set(21, y, 23, column).unwrap();
+            }
+            world
+                .set(
+                    21,
+                    7,
+                    23,
+                    registry.default_state("minecraft:water").unwrap(),
+                )
+                .unwrap();
+            let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
+            orb.velocity = Vec3::new(3.0, 0.0, 3.0);
+            let (_, step) = orb.tick_among(
+                world,
+                facts,
+                collision,
+                None,
+                true,
+                &mut || 0.0,
+                None,
+                fluids,
+                crate::test_resources::server_loop_context(),
+                &mut |_, _| {},
+                &[],
+            );
+            assert!(orb.position.x > 23.0, "it went past: {:?}", orb.position);
+            assert!(orb.velocity.y < 0.0, "no lift: {}", orb.velocity.y);
+            assert!(!step.reset_fall, "the fall is kept");
+        });
+    }
+
+    /// The walk follows Entity.move's axis-ordered path, as the lava contact does: an orb
+    /// moving (3, 0, 3) goes along x first, so a submerged column at (22, 20) on that leg
+    /// lifts it and resets its fall although the straight diagonal misses it.
+    #[test]
+    #[ignore = "daily"]
+    fn an_orb_crossing_a_bubble_column_on_its_x_leg_is_pushed() {
+        with_fixture(|world, facts, collision, fluids, assets| {
+            let registry = assets.registry;
+            let mut column = registry
+                .state(registry.default_state("minecraft:bubble_column").unwrap())
+                .unwrap()
+                .clone();
+            column.properties.insert("drag".into(), "false".into());
+            let column = registry.id(&column).unwrap();
+            world
+                .set(
+                    22,
+                    3,
+                    20,
+                    registry.default_state("minecraft:soul_sand").unwrap(),
+                )
+                .unwrap();
+            for y in 4..7 {
+                world.set(22, y, 20, column).unwrap();
+            }
+            world
+                .set(
+                    22,
+                    7,
+                    20,
+                    registry.default_state("minecraft:water").unwrap(),
+                )
+                .unwrap();
+            let mut orb = sample_orb(Vec3::new(20.5, 5.0, 20.5), 5);
+            orb.velocity = Vec3::new(3.0, 0.0, 3.0);
+            let (_, step) = orb.tick_among(
+                world,
+                facts,
+                collision,
+                None,
+                true,
+                &mut || 0.0,
+                None,
+                fluids,
+                crate::test_resources::server_loop_context(),
+                &mut |_, _| {},
+                &[],
+            );
+            assert!(orb.position.z > 23.0, "it went past: {:?}", orb.position);
+            assert!(
+                orb.velocity.y > 0.0,
+                "the column's lift: {}",
+                orb.velocity.y
+            );
+            assert!(step.reset_fall, "the column resets the fall");
+        });
+    }
+
+    /// `BubbleColumnBlock.entityInside` acts only on a precise visit: a column cell the final
+    /// box meets (or any on a long move). An orb rising 0.06 out of the lower of two column
+    /// cells it spans is pushed once, by the cell it ends in (vanilla 26.3 hand row 995401:
+    /// Motion y 0.11760000097453592 on that tick, not 0.1764).
+    #[test]
+    #[ignore = "daily"]
+    fn an_orb_rising_out_of_a_column_cell_is_pushed_by_the_cell_it_ends_in() {
+        with_fixture(|world, facts, collision, fluids, assets| {
+            let registry = assets.registry;
+            let mut column = registry
+                .state(registry.default_state("minecraft:bubble_column").unwrap())
+                .unwrap()
+                .clone();
+            column.properties.insert("drag".into(), "false".into());
+            let column = registry.id(&column).unwrap();
+            world
+                .set(
+                    20,
+                    3,
+                    20,
+                    registry.default_state("minecraft:soul_sand").unwrap(),
+                )
+                .unwrap();
+            for y in 4..8 {
+                world.set(20, y, 20, column).unwrap();
+            }
+            let mut orb = sample_orb(Vec3::new(20.5, 4.96, 20.5), 5);
+            orb.velocity = Vec3::new(0.0, 0.06, 0.0);
+            orb.tick_among(
+                world,
+                facts,
+                collision,
+                None,
+                true,
+                &mut || 0.0,
+                None,
+                fluids,
+                crate::test_resources::server_loop_context(),
+                &mut |_, _| {},
+                &[],
+            );
+            assert!(
+                orb.position.y > 5.0,
+                "it left the lower cell: {:?}",
+                orb.position
+            );
+            assert!(
+                (orb.velocity.y - 0.11760000097453592).abs() < 1.0e-6,
+                "one push: {}",
+                orb.velocity.y
+            );
+        });
     }
 
     /// `Entity.baseTick`: a server orb with `remainingFireTicks > 0` is hurt for
@@ -5095,9 +5992,44 @@ mod orb_lava_tests {
         });
     }
 
+    /// An `Invulnerable` orb refuses its burn too (`ExperienceOrb.hurtServer`'s
+    /// `isInvulnerableToBase`): the 20th tick asks the hook for `on_fire`, and a
+    /// refusal keeps the health while the fire burns on.
     #[test]
     #[ignore = "daily"]
-    fn an_invulnerable_orb_keeps_its_health_but_still_emits_lava_sound() {
+    fn an_invulnerable_orb_keeps_its_health_on_fire() {
+        with_fixture(|world, facts, collision, fluids, _| {
+            for refuses in [true, false] {
+                let mut orb = sample_orb(Vec3::new(20.5, 30.0, 20.5), 5);
+                orb.fire_ticks = 20;
+                let mut asked = Vec::new();
+                orb.tick_among_with_hook(
+                    world,
+                    facts,
+                    collision,
+                    None,
+                    true,
+                    &mut || 0.0,
+                    None,
+                    fluids,
+                    crate::test_resources::server_loop_context(),
+                    &mut |_, _| {},
+                    &[],
+                    &mut |_, damage| {
+                        asked.push(damage.to_string());
+                        refuses
+                    },
+                );
+                assert_eq!(asked, ["minecraft:on_fire"]);
+                assert_eq!(orb.health, if refuses { 5 } else { 4 });
+                assert_eq!(orb.fire_ticks, 19);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_invulnerable_orb_keeps_its_health_and_makes_no_lava_sound() {
         with_fixture(|world, facts, collision, fluids, assets| {
             let lava = assets.registry.default_state("minecraft:lava").unwrap();
             world.set(20, 4, 20, lava).unwrap();
@@ -5117,7 +6049,8 @@ mod orb_lava_tests {
                     crate::test_resources::server_loop_context(),
                     &mut |_, _| sounds += 1,
                     &[],
-                    &mut |_| {
+                    &mut |_, damage| {
+                        assert_eq!(damage, "minecraft:lava");
                         calls += 1;
                         true
                     },
@@ -5126,7 +6059,9 @@ mod orb_lava_tests {
             );
             assert_eq!(orb.health, 5);
             assert_eq!(calls, 1);
-            assert_eq!(sounds, 1);
+            // Entity.lavaHurt plays the burn (and draws its pitch) only for a
+            // hurt hurtServer took.
+            assert_eq!(sounds, 0);
         });
     }
 
@@ -5251,23 +6186,54 @@ mod orb_lava_tests {
             );
             assert_eq!(client_orb.health, 5);
 
-            // Dead orb (health <= 0) takes no contact damage and emits no sound
-            let mut dead_orb = sample_orb(Vec3::new(20.5, 4.1, 20.5), 0);
+            // A loaded zero-health orb survives in air until lava actually damages it (vanilla
+            // checks health only inside `ExperienceOrb.hurtServer`).
+            let mut zero_health_air = sample_orb(Vec3::new(22.5, 4.1, 22.5), 0);
             sounds.clear();
-            let mut dead_draws = 0;
-            let discarded = dead_orb.apply_lava_contact_damage(
+            let mut air_draws = 0;
+            let discarded_in_air = zero_health_air.apply_lava_contact_damage(
                 world,
                 fluids,
                 Vec3::ZERO,
                 &mut || {
-                    dead_draws += 1;
+                    air_draws += 1;
                     0.5
                 },
                 &mut |pos, pitch| sounds.push((pos, pitch)),
             );
-            assert!(discarded, "dead orb remains discarded");
-            assert!(sounds.is_empty(), "dead orb must not play burn sound");
-            assert_eq!(dead_draws, 0, "dead orb must not consume random float");
+            assert!(
+                !discarded_in_air,
+                "zero-health orb in air survives until damaged"
+            );
+            assert!(
+                sounds.is_empty(),
+                "zero-health orb in air must not play burn sound"
+            );
+            assert_eq!(
+                air_draws, 0,
+                "zero-health orb in air must not consume random float"
+            );
+
+            // Once lava contacts a zero-health orb, hurt() discards it and plays the burn sound.
+            let mut zero_health_lava = sample_orb(Vec3::new(20.5, 4.1, 20.5), 0);
+            sounds.clear();
+            let mut lava_draws = 0;
+            let discarded_in_lava = zero_health_lava.apply_lava_contact_damage(
+                world,
+                fluids,
+                Vec3::ZERO,
+                &mut || {
+                    lava_draws += 1;
+                    0.5
+                },
+                &mut |pos, pitch| sounds.push((pos, pitch)),
+            );
+            assert!(
+                discarded_in_lava,
+                "zero-health orb in lava is discarded on contact damage"
+            );
+            assert_eq!(sounds.len(), 1, "lava contact plays burn sound");
+            assert_eq!(lava_draws, 1, "lava contact consumes one random float");
         });
     }
 
@@ -5383,6 +6349,30 @@ fn orb_lava_contacts(
     wanted: Vec3,
     mut lava_height: impl FnMut(BlockPos) -> Option<f64>,
 ) -> usize {
+    orb_inside_blocks(from, to, wanted, |p, start, end, _| {
+        let Some(height) = lava_height(p) else {
+            return false;
+        };
+        let min = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
+        let fluid = Aabb::new(min, min.add_vector(Vec3::new(1.0, height, 1.0)));
+        ExperienceOrb::box_at(start).collided_along_vector(end.subtract(start), &[fluid])
+    })
+}
+
+/// `Entity.checkInsideBlocks` over an orb's move as vanilla walks it: the blocks the box
+/// sweeps along Entity.move's axis-ordered path (`Direction.axisStepOrder` of `wanted`, the
+/// uncollided movement), sixteen iterations in all, and the final box once more when they
+/// run out. `inside(block, leg start, leg end, precise)` is asked for each block the walk
+/// reaches that is not counted yet; a block it answers true for is counted once. `precise` is
+/// vanilla's `isPrecise`: the leg's final box meets the block, or the leg is a block long or
+/// more. Returns the count. The lava contact and the bubble-column push both walk it, so they
+/// reach the same blocks.
+fn orb_inside_blocks(
+    from: Vec3,
+    to: Vec3,
+    wanted: Vec3,
+    mut inside: impl FnMut(BlockPos, Vec3, Vec3, bool) -> bool,
+) -> usize {
     let delta = to.subtract(from);
     let mut visited = std::collections::HashSet::new();
     let mut contacts = 0;
@@ -5391,6 +6381,9 @@ fn orb_lava_contacts(
         let mut iterations = 0;
         let epsilon = f64::from(1.0e-5_f32);
         let target = ExperienceOrb::box_at(end).deflate(Vec3::new(epsilon, epsilon, epsilon));
+        // Mth.square(0.9999900000002526): a long leg makes every block it crosses precise.
+        let far = 0.999_990_000_000_252_6_f64;
+        let moved_far = start.distance_squared(end) > far * far;
         let _ = horizon_core::geometry::sweep_intersected_blocks(
             start,
             end,
@@ -5404,15 +6397,10 @@ fn orb_lava_contacts(
                 if visited.contains(&p) {
                     return true;
                 }
-                if let Some(height) = lava_height(p) {
-                    let min = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
-                    let fluid = Aabb::new(min, min.add_vector(Vec3::new(1.0, height, 1.0)));
-                    if ExperienceOrb::box_at(start)
-                        .collided_along_vector(end.subtract(start), &[fluid])
-                    {
-                        visited.insert(p);
-                        contacts += 1;
-                    }
+                let precise = moved_far || target.intersects(Aabb::block(p));
+                if inside(p, start, end, precise) {
+                    visited.insert(p);
+                    contacts += 1;
                 }
                 true
             },

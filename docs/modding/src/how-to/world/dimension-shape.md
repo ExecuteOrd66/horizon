@@ -25,6 +25,10 @@ level on a vanilla type returns that type's values, a registered dimension retur
 a stale handle. On a client, it reads the displayed level's received dimension type,
 including custom types sent by another server.
 
+For mob gameplay, a data pack's dimension type can set `minecraft:visual/cloud_height` and
+`minecraft:visual/cloud_color` in `attributes`. A color with zero alpha means mobs never count as
+being in clouds. Omitting either attribute keeps that value from the base dimension type.
+
 ## Registering a dimension
 
 `register_dimension` gives every world a level of the mod's own. Call it once, at startup, in
@@ -180,6 +184,28 @@ synchronous, `/locate`-cost search, not a cheap loaded-chunk lookup: cache resul
 per-tick use. The radius counts placement-cell rings (at most 100); stronghold rings are
 checked regardless of radius. It does not load or generate chunks.
 
+## Loaded chunk diagnostics
+
+On a server, `level.loaded_chunks(host)` enumerates the resident chunks. For each handle,
+`chunk.full_status(host)` reads the last propagated loading level: `EntityTicking` at 31
+or below, `BlockTicking` at 32, `Full` at 33 and `Inaccessible` above that. This is the
+loading track, not a guarantee that simulation is ticking there. `chunk.status(host)` still
+reports generation status (`ChunkStatus::Full` for a resident chunk).
+
+`chunk.tickets(host)` returns the direct tickets as `{ kind, level }`, sorted by name and level.
+Player loading is `player_loading` on chunks inside the server's view range; `player_simulation`
+is on player chunks themselves. `portal` is on the arrival chunk and `dragon` is on the arena
+chunk while watched. Each viewed area contributes `viewed` inside its square (33 if loaded-only,
+31 if ticking). `/forceload` contributes `forced`, and each active persistent or transient mod
+ticket contributes its controller id (for example `mymod:quarry`); both use level 31.
+The list shows live forced and timed portal tickets, and player, dragon and viewed sources
+from the last scheduler update. A non-ticking view pass can stream chunks without updating
+the loading lattice. No block, entity or operation identities are returned.
+
+Propagated tickets do not appear in the list: an otherwise unheld neighbour of a forced chunk
+can be `BlockTicking` with `Some(vec![])`. Both reads work on parked server levels, load
+nothing and return `None` for clients, stale or unavailable levels, and unloaded chunks.
+
 ## Watered-area tickets
 
 On the server, `level.add_water_ticket(host, min, max)` returns an `Option<WaterTicket>`
@@ -257,6 +283,28 @@ features, and one that asks for features the game cannot place yet, refuses to o
 naming the generator and what is missing; the surface and the carvers alone need neither. A level that asks for none of them costs
 what it did before; one that asks for any runs on vanilla's generator, with the mod's terrain in
 place of the noise.
+
+A generator can own only some of its level's chunks. `declines_chunks` (asked once, at
+registration) answers true and `owns_chunk(level, seed, pos)` then says per chunk whether the
+generator builds it. A chunk it declines gets vanilla's whole pipeline over the level's
+`noise_settings` (noise terrain, surface, carvers, structures, features) and none of the
+generator's code; a chunk it owns gets `build_terrain` and the `vanilla_stages` it asked for. Both
+default to owning everything. `stages_at(level, seed, pos)` gives the stages an owned chunk keeps (per zone: vanilla caves, structures or decoration under the mod's terrain), defaulting to `vanilla_stages`. `owns_chunk` runs on the worker threads, more than once per chunk, so
+keep it pure, cheap and a function of the level, seed and position only. The level needs the
+`noise_settings` and resources the stages need, as with `vanilla_stages`, because it runs all of
+them. Chunks generated before a change in the answer keep the terrain they have.
+
+`ChunkAccess::biome_at(pos)` names the biome stored at a block of the chunk being built
+(`minecraft:plains`), because the biome cells are filled before `build_terrain`: pick a surface by
+biome. It answers None outside the chunk and range, and on a level with no vanilla stage (those
+keep a fixed or registered biome source and no name table). `vanilla_mobs_at(level, seed, pos)`
+(false by default) asks vanilla's creature packs for a new chunk it owns; a chunk it declines
+always gets them. It runs on the game thread when the chunk is first built, with the same purity
+rules as `owns_chunk`.
+
+A mod reads what a level's generator makes without touching the world with
+`level.generate_chunk(chunk, seed)`: the sections of a new chunk (terrain, then decoration over its
+3x3), under the level's seed or, as a world made with that seed would, another one.
 
 A generator in an unowned namespace, an empty name, a name that is not a folder of the world (as
 for a dimension), an id registered twice and `minecraft:noise` stop the game at startup with a

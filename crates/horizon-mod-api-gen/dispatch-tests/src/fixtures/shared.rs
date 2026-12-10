@@ -178,6 +178,9 @@ fn receives_cancelled(hook: HookId) -> bool {
     MODS.get()
         .is_some_and(|installed| installed.subscribers.receives_cancelled(hook as usize))
 }
+fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {
+    f()
+}
 fn entered(hook_id: HookId, hook: &'static str) -> impl Iterator<Item = &'static dyn Hooks> {
     entered_with_id(hook_id, hook).map(|(_, hooks)| hooks)
 }
@@ -189,6 +192,9 @@ fn entered_with_id(
         let ((), hooks) = enter_listener(entry, hook);
         (entry.id, hooks)
     })
+}
+fn effect_owner(_: EffectKey) -> Option<&'static str> {
+    None
 }
 fn listening(hook_id: HookId) -> impl Iterator<Item = (bool, &'static ModEntry)> {
     MODS.get().into_iter().flat_map(move |installed| {

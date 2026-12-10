@@ -162,16 +162,22 @@ metadata-check game dependencies; it does not compile or link a game executable.
 check cache is not a native mod build route. `[[native.state]]` is refused with
 `E_MIXIN_STATE_LAYOUT`; use attachments for per-object mod data.
 
-Without support modules, `internals add`, `inject add`, `inject update` and `update` read `internals.json` and
-`points.json` from the build data (`build-data.tar.xz`) of each pin's SDK release, `sdk-<build id>`, fetched and
+Without support modules, `internals add` and `update` read `internals.json` from the build data (`build-data.tar.xz`) of each pin's SDK release, `sdk-<build id>`, fetched and
 checked against its signed `SHA256SUMS` as every SDK is, from `HORIZON_SDK_BASE` when it is set. A build with no
 SDK release is refused by name; there is no other source. No game or mod code is run. With support modules, they run
 `horizon-launcher native-build --catalog` (which needs trusted native code), stage the pinned source with the
 modules, and keep the discovery catalog under `target/horizon-mod/catalog-snapshots/`; the game and the mod do not
 run. Each build's data is kept in
-`.horizon/cache/<build id>/build-data/`, so `update` can show the old signatures after that release expires.
-If a needed catalog is neither cached nor downloadable, the command fails without changing the pin
-or declarations. A mod with no declared internals needs no catalogs to update. Quote paths containing
+`.horizon/cache/<build id>/build-data-<archive>/`, so `update` can show the old signatures after that release expires, while
+the build's kept `sdk.json` still checks under today's release keys. When no build data kept for a build can be used
+(kept from before its archive stamp, `.archive.sha256`, or no longer vouched for, or none kept) and every host answers
+that its release or its `build-data.tar.xz` is gone, it is refused, and the error names a newer build to move to.
+`update` itself moves past such an old catalog, since nothing can verify it any more: it says why once and reads
+nothing from it. Each declaration the new catalog resolves is reported as `not compared`,
+and its pinned fingerprint is refreshed; one the new catalog lacks is reported as `missing`. An old release that is
+still served but fails its checks, or hosts that can't be reached, stop the command instead. If the new catalog is
+neither cached nor downloadable, or an old one that is read is refused, the command fails without changing the pin or
+declarations. A mod with no declared internals needs no catalogs to update. Quote paths containing
 Rust lifetimes or other shell metacharacters, for example:
 
 ```sh

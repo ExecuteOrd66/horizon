@@ -43,9 +43,61 @@ fn corners(b: Aabb) -> [[f64; 3]; 2] {
 
 impl Game<'_> {
     /// The simulated entity (one of the shared entity walk's lists) with `id`.
+    /// The resident table already knows which list holds the id and the entity's join number, so the
+    /// list is searched by that number (a binary search) instead of every list being walked: a mod
+    /// that asks `velocity()` of each of 300 projectiles walked every entity 300 times a tick. An id
+    /// the table does not place in a list of the walk (another level, a kind the walk does not hold,
+    /// a lifted or extracted list, a table that is busy) takes the walk, so the answer is the same.
     pub(super) fn native_walk_entity(&self, id: u32) -> Option<EntityHandle> {
+        if let Some(h) = self.indexed_walk_entity(id) {
+            debug_assert_eq!(Some(h), self.linear_walk_entity(id));
+            return Some(h);
+        }
+        self.linear_walk_entity(id)
+    }
+    /// [`Self::native_walk_entity`] the long way: a walk over every list.
+    pub(super) fn linear_walk_entity(&self, id: u32) -> Option<EntityHandle> {
         self.entity_handles()
             .find(|h| with_entity!(self, *h, e => e.id() == id))
+    }
+    /// The handle of the entity `id` through the resident table, or None when the table cannot say (the walk
+    /// then decides). Only the list the table names is searched, and the id found there must be `id`. The table is
+    /// only read (`EntityTable::peek_location`): a place that does not hold sends the caller to the walk and retires
+    /// nothing, so a read through a mod's `EntityRef` changes no row of the table (the walk it replaces changed none).
+    pub(super) fn indexed_walk_entity(&self, id: u32) -> Option<EntityHandle> {
+        use horizon_client::join_seq::residency::Kind;
+        let at = self
+            .resident_entities
+            .table
+            .try_borrow_mut()
+            .ok()?
+            .peek_location(id)?;
+        // Another level's entity, or a kind the walk does not hold: the walk answers.
+        if at.owner.dimension != self.dim.key() {
+            return None;
+        }
+        let join = at.join;
+        macro_rules! in_list {
+            ($list:expr, $kind:ident) => {{
+                let i = $list.locate(join)?;
+                ($list[i].id == id).then_some(EntityHandle::$kind(i))
+            }};
+        }
+        match at.owner.kind {
+            Kind::Mob => in_list!(self.mobs, Mob),
+            Kind::Item => in_list!(self.dropped, Item),
+            Kind::Boat => in_list!(self.boats, Boat),
+            Kind::Cart => in_list!(self.carts, Cart),
+            Kind::Stand => in_list!(self.armor_stands, ArmorStand),
+            Kind::Tnt => in_list!(self.tnts, Tnt),
+            Kind::Falling => in_list!(self.falling, Falling),
+            Kind::Orb => in_list!(self.orbs, Orb),
+            Kind::Projectile => in_list!(self.creatures.projectiles, Projectile),
+            Kind::Rocket => in_list!(self.rockets, Rocket),
+            Kind::Trident => in_list!(self.tridents, Trident),
+            Kind::General => in_list!(self.resident_entities.general.rows, General),
+            _ => None,
+        }
     }
     /// This window's own player, when a client's target names it.
     fn native_client_player(&self, t: Target) -> Option<&horizon_client::motion::PlayerMotion> {
@@ -195,6 +247,57 @@ impl Game<'_> {
         with_entity_mut!(self, h, e => e.reset_fall_distance());
         true
     }
+    /// Sets whether a server player or guest is swimming (`Entity.setSwimming`): the flag
+    /// the next water update reads, as `Player` keeps it. False for a mob or another kind,
+    /// and for a stale handle.
+    pub(super) fn entity_set_swimming(&mut self, entity: EntityRef, swimming: bool) -> bool {
+        let Some(target) = self.native_entity_target(entity) else {
+            return false;
+        };
+        let motion = match target {
+            Target::Player => self.player.as_mut(),
+            Target::Guest(conn) => self
+                .lan
+                .as_mut()
+                .and_then(|host| host.hub.guests.motion_mut(conn)),
+            _ => None,
+        };
+        let Some(motion) = motion else {
+            return false;
+        };
+        motion.swimming = swimming;
+        true
+    }
+
+    /// Sets `Entity.fallDistance` of a server player, guest or mob, as Paper's
+    /// `Entity#setFallDistance` does. False for another kind, a client, a stale handle, or a
+    /// value that is not finite.
+    pub(super) fn entity_set_fall_distance(&mut self, entity: EntityRef, distance: f64) -> bool {
+        if !distance.is_finite() {
+            return false;
+        }
+        match self.native_entity_target(entity) {
+            Some(Target::Mob(id)) => self.mobs.iter_mut().find(|m| m.id == id).is_some_and(|m| {
+                m.fall_distance = distance;
+                true
+            }),
+            Some(target @ (Target::Player | Target::Guest(_))) => {
+                let motion = match target {
+                    Target::Player => self.player.as_mut(),
+                    Target::Guest(conn) => self
+                        .lan
+                        .as_mut()
+                        .and_then(|host| host.hub.guests.motion_mut(conn)),
+                    _ => None,
+                };
+                motion.is_some_and(|motion| {
+                    motion.fall_distance = distance;
+                    true
+                })
+            }
+            _ => false,
+        }
+    }
     /// Whether the entity stands on a block (`Entity.onGround`).
     /// Whether the entity stands on a block (`Entity.onGround`). API
     /// 379.
@@ -212,9 +315,15 @@ impl Game<'_> {
         )
     }
     /// The entity's box (`Entity.getBoundingBox`): its lowest and highest
-    /// corner. None for the kinds whose box Horizon doesn't keep (displays,
-    /// markers, End crystals, the dragon); a dragon part's is its own. API 379.
+    /// corner. A display's corners both equal its position. None for the kinds
+    /// whose box Horizon doesn't keep (markers, End crystals, the dragon); a
+    /// dragon part's is its own. API 379.
     pub(super) fn entity_bounding_box(&self, entity: EntityRef) -> Option<[[f64; 3]; 2]> {
+        if !self.is_logical_server()
+            && let Some(bounds) = self.native_client_display_bounds(entity)
+        {
+            return Some(corners(bounds));
+        }
         let t = self.native_entity_read_target(entity)?;
         if let Some(p) = self.native_client_player(t) {
             return Some(corners(p.bounds()));
@@ -226,6 +335,10 @@ impl Game<'_> {
             return Some(corners(with_entity!(self, h, e => e.bounds())));
         }
         let (lo, hi) = match t {
+            Target::Other(id) => {
+                let entity = self.others.iter().find(|entity| entity.id == id)?;
+                return entity.display_bounds().map(corners);
+            }
             Target::DragonPart(id) => {
                 let (dragon, part) = self.resident_dragon_part(id)?;
                 return Some(corners(dragon.part_geometry(part).1));
@@ -528,6 +641,80 @@ mod tests {
             // An entity that is gone: nothing.
             game.mobs.clear();
             assert!(!game.entity_reset_fall_distance(zombie));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_set_swimming_writes_a_players_flag_and_refuses_a_mob() {
+        fn fake_swimming<'a>(game: &'a mut super::super::Game<'_>) -> &'a mut bool {
+            let host = game.lan.as_mut().unwrap();
+            let conn = host.hub.guests.iter().find(|g| g.uuid == 2).unwrap().conn;
+            &mut host
+                .hub
+                .guests
+                .motion_mut(conn)
+                .expect("a fake has a motion")
+                .swimming
+        }
+        super::super::native_entity_refs::tests::with_game(|game| {
+            super::super::bossbars::audience_tests::add_real_and_fake(game);
+            game.options.dedicated = Some(Vec::new());
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            use horizon_client::mobs::Mob;
+            game.mobs.push(Mob::new(40, kind, Vec3::ZERO, 0.0));
+            // A mob refuses: its swim is its own AI's.
+            assert!(!game.entity_set_swimming(game.entity(40).unwrap(), true));
+            // A fake guest takes the flag, then gives it up.
+            let level = game.level(game.dim.id()).unwrap();
+            let fake = game.fake_player(level, 2, "fake").unwrap().entity();
+            assert!(game.entity_set_swimming(fake, true));
+            assert!(*fake_swimming(game));
+            assert!(game.entity_set_swimming(fake, false));
+            assert!(!*fake_swimming(game));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_set_fall_distance_writes_a_mob_or_guest_and_refuses_the_rest() {
+        fn fake_fall<'a>(game: &'a mut super::super::Game<'_>) -> &'a mut f64 {
+            let host = game.lan.as_mut().unwrap();
+            let conn = host.hub.guests.iter().find(|g| g.uuid == 2).unwrap().conn;
+            &mut host
+                .hub
+                .guests
+                .motion_mut(conn)
+                .expect("a fake has a motion")
+                .fall_distance
+        }
+        super::super::native_entity_refs::tests::with_game(|game| {
+            super::super::bossbars::audience_tests::add_real_and_fake(game);
+            game.options.dedicated = Some(Vec::new());
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            use horizon_client::mobs::Mob;
+            game.mobs.push(Mob::new(40, kind, Vec3::ZERO, 0.0));
+            let zombie = game.entity(40).unwrap();
+            assert!(game.entity_set_fall_distance(zombie, 3.5));
+            assert_eq!(game.mobs[0].fall_distance, 3.5);
+            // A value that is not finite is refused and changes nothing.
+            assert!(!game.entity_set_fall_distance(zombie, f64::NAN));
+            assert_eq!(game.mobs[0].fall_distance, 3.5);
+            // A fake guest's own motion takes the value.
+            let level = game.level(game.dim.id()).unwrap();
+            let fake = game.fake_player(level, 2, "fake").unwrap().entity();
+            assert!(game.entity_set_fall_distance(fake, 9.0));
+            assert_eq!(*fake_fall(game), 9.0);
         });
     }
 

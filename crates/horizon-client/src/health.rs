@@ -186,6 +186,34 @@ impl<'a> DamageLevel<'a> {
             knock_entry: mod_api::KnockbackEntry::Full,
         }
     }
+    /// A hookless level over `world` using `random`, for parallel mob lanes that run only while
+    /// no native mods are loaded.
+    pub fn hookless(
+        world: &'a crate::world::World,
+        registry: &'a horizon_world::registry::BlockRegistry,
+        tags: Option<&'a crate::items::Items>,
+        random: &'a mut horizon_core::random::LevelRandom,
+        attachments: &'a mut horizon_mod_runtime::attachments::Attachments,
+        attachment_syncs: &'a mut crate::fast_hash::FxHashSet<
+            horizon_mod_runtime::attachments::Holder,
+        >,
+    ) -> Self {
+        Self {
+            shape: world.shape,
+            chunks: &world.chunks,
+            air: world.air,
+            registry,
+            tags,
+            block_registries: None,
+            random,
+            attachments,
+            attachment_syncs,
+            hooks: &DamageHooks::NONE,
+            attack: &NO_ATTACK,
+            client_side: false,
+            knock_entry: mod_api::KnockbackEntry::Full,
+        }
+    }
     /// The same level, for a shorter borrow.
     pub fn reborrow(&mut self) -> DamageLevel<'_> {
         DamageLevel {
@@ -260,7 +288,7 @@ impl<'a> DamageLevel<'a> {
         self.attack
     }
     /// The authoritative world's merged tag tables, if available.
-    pub fn tags(&self) -> Option<&crate::items::Items> {
+    pub fn tags(&self) -> Option<&'a crate::items::Items> {
         self.tags
     }
     /// The cached block parser context, if available.
@@ -413,6 +441,16 @@ impl TestLevel {
     }
     pub fn level(&mut self) -> DamageLevel<'_> {
         DamageLevel::of(&mut self.world, &self.registry, None, None, &self.hooks)
+    }
+    /// [`Self::level`] whose hits read the tags and registries of `items` (its enchantments).
+    pub fn level_with<'a>(&'a mut self, items: &'a crate::items::Items) -> DamageLevel<'a> {
+        DamageLevel::of(
+            &mut self.world,
+            &self.registry,
+            Some(items),
+            None,
+            &self.hooks,
+        )
     }
     /// The level's random, for a probe that draws from it outside a hit.
     pub fn random(&mut self) -> &mut horizon_core::random::LevelRandom {
@@ -910,6 +948,13 @@ impl PlayerHealth {
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    /// A test sets this to give a hit its own copy of the victim's status, the reference the borrowed one is
+    /// compared with.
+    pub(crate) static OWN_STATUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl PlayerMotion {
     /// Where the player stands and looks (`getViewVector`), as a hit's [`Victim`].
     pub(crate) fn victim(&self) -> Victim {
@@ -1223,7 +1268,18 @@ impl PlayerMotion {
             dead: &mut h.dead,
             sync_velocity: &mut h.sync_velocity,
             game_time: h.game_time,
-            status: self.status.clone(),
+            // Borrowed (a field of the body no other field of the hit touches).
+            status: {
+                #[cfg(test)]
+                let own = OWN_STATUS.get();
+                #[cfg(not(test))]
+                let own = false;
+                if own {
+                    std::borrow::Cow::Owned(self.status.clone())
+                } else {
+                    std::borrow::Cow::Borrowed(&self.status)
+                }
+            },
             helmet: hit.helmet,
             blocking: hit.blocking.take(),
             blocked: hit.blocked,
@@ -1318,8 +1374,10 @@ pub(crate) struct Environment<'a> {
     pub(crate) dead: &'a mut bool,
     pub(crate) sync_velocity: &'a mut bool,
     pub(crate) game_time: i64,
-    /// Resistance, fire resistance and armor protection (effects.rs).
-    pub(crate) status: crate::effects::StatusFlags,
+    /// Resistance, fire resistance and armor protection (effects.rs). Borrowed from the victim's body for a hit
+    /// (the table of armor protection per damage type is a `Vec` of owned strings: every step of a hit cloned
+    /// it); read only. Owned where a hit is made from a copy (the hunger tick's).
+    pub(crate) status: std::borrow::Cow<'a, crate::effects::StatusFlags>,
     /// The head slot holds something, for a hit that stops at `hurtHelmet`.
     pub(crate) helmet: bool,
     /// The raised blocking item, if any, and what it blocked.

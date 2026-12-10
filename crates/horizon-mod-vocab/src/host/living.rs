@@ -277,10 +277,10 @@ pub trait LivingBackend {
     #[access(WorldOnly)]
     fn living_can_freeze(&self, living: LivingRef) -> Option<bool>;
     /// Side: server.
-    /// `LivingEntity.canBreatheUnderwater`: the species' own breath —
-    /// `is(#can_breathe_under_water)` in vanilla, `breathes_water` here (a
-    /// squid's true, a dolphin's false); a player answers false (no player
-    /// kind is in the tag). This is the tag read only, not the whole drown
+    /// `LivingEntity.canBreatheUnderwater`: `is(#can_breathe_under_water)`,
+    /// the world's loaded tag with its data packs' changes (by default a
+    /// squid's true, a dolphin's false, a player's false: vanilla's tag
+    /// doesn't list the player). This is the tag read only, not the whole drown
     /// decision: the air tick itself also keeps the air up behind Water
     /// Breathing, the conduit's power and a player's invulnerability,
     /// which this read does not carry. None for a stale handle, an armor
@@ -427,6 +427,22 @@ pub trait LivingBackendMut {
     /// dragon.
     #[access(WorldOnly)]
     fn living_set_is_jumping(&mut self, living: LivingRef, jumping: bool) -> bool;
+    /// Side: server.
+    /// `Entity.setSprinting` for a mob: sets its shared sprinting flag (the one a
+    /// cat or ocelot dashing after its target keeps) and sends it to the players
+    /// tracking it. Players are refused: their sprint is what their own client
+    /// reports, so the server could not hold it (Paper's `Player#setSprinting`
+    /// is not covered yet). False for a player, a guest, an armor stand, the
+    /// dragon or a stale handle.
+    #[access(WorldOnly)]
+    fn living_set_sprinting(&mut self, living: LivingRef, sprinting: bool) -> bool;
+    /// `TamableAnimal.setTame(tame, false)`: sets whether a tamable mob (a wolf,
+    /// cat, parrot or horse) is tame. The owner stays as it was, and the taming
+    /// side effects do not run: no advancement, no particles, no attribute
+    /// update. False for a kind that cannot be tamed, a player, an armor stand,
+    /// the dragon or a stale handle.
+    #[access(WorldOnly)]
+    fn living_set_tamed(&mut self, living: LivingRef, tamed: bool) -> bool;
     /// Side: server.
     /// Sets the entity's health (`LivingEntity.setHealth`; Paper's
     /// `Damageable#setHealth`), cut to its maximum health. No heal or damage

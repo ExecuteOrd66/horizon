@@ -10,6 +10,7 @@ use crate::{
     worldgen::{
         anchor::WorldGenerationContext,
         biome::BiomeId,
+        biome_temperature::BiomeTemperature,
         feature::FeatureWorld,
         live::LiveFeatures,
         placement::{LayerBlock, PlacementContext, PlacementQueryError},
@@ -23,6 +24,8 @@ pub(crate) struct LevelFeatureWorld<'s, 'a, L: LevelAccess + ?Sized> {
     /// The entities a structure template placed (`add_entity`), for the caller
     /// to spawn.
     pub entities: Vec<horizon_core::nbt::Compound>,
+    /// The positions this feature changed, in order, for `structure_grow`.
+    pub placed: Vec<[i32; 3]>,
 }
 
 fn pos([x, y, z]: [i32; 3]) -> BlockPos {
@@ -53,7 +56,11 @@ impl<L: LevelAccess + ?Sized> FeatureWorld for LevelFeatureWorld<'_, '_, L> {
         state: BlockStateId,
         flags: i32,
     ) -> Result<bool, Self::Error> {
-        Ok(self.sim.set_block(pos(position), state, flags))
+        let changed = self.sim.set_block(pos(position), state, flags);
+        if changed {
+            self.placed.push(position);
+        }
+        Ok(changed)
     }
 }
 
@@ -123,7 +130,12 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         position: [i32; 3],
         state: BlockStateId,
     ) -> Result<(), PlacementQueryError> {
-        self.sim.level.set_raw(pos(position), state);
+        let at = pos(position);
+        let changed = self.sim.state(at) != state;
+        self.sim.level.set_raw(at, state);
+        if changed {
+            self.placed.push(position);
+        }
         Ok(())
     }
     /// LevelChunk.setBlockState without neighbour or shape updates.
@@ -132,7 +144,9 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         position: [i32; 3],
         state: BlockStateId,
     ) -> Result<(), PlacementQueryError> {
-        self.sim.set_block(pos(position), state, 2 | 16);
+        if self.sim.set_block(pos(position), state, 2 | 16) {
+            self.placed.push(position);
+        }
         Ok(())
     }
     fn collision_full_block(
@@ -185,14 +199,103 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         self.sim.level.load_block_entity(pos(position), nbt);
         Ok(())
     }
-    /// Live levels hold no loot-table containers placed by these features.
+    /// `RandomizableContainer.setBlockEntityLootTable`: a randomizable
+    /// container at `position` takes the table and a seed from `random`
+    /// (`setLootTable(table, random.nextLong())`); any other block draws nothing.
     fn set_block_entity_loot_table(
         &mut self,
-        _position: [i32; 3],
-        _table: &str,
-        _random: &mut impl RandomSource,
+        position: [i32; 3],
+        table: &str,
+        random: &mut impl RandomSource,
     ) -> Result<(), PlacementQueryError> {
+        let at = pos(position);
+        let name = self.sim.b.table.name(self.sim.state(at));
+        if let Some(nbt) =
+            crate::worldgen::generator_decoration::loot_table_nbt_for(name, table, random)
+        {
+            self.sim.level.load_block_entity(at, nbt);
+        }
         Ok(())
+    }
+    /// `SpikeFeature.placeSpike`: `level.addFreshEntity(endCrystal)`. The
+    /// crystal goes to the caller with the template entities, to spawn.
+    fn spawn_end_crystal(
+        &mut self,
+        position: [f64; 3],
+        yaw: f32,
+        beam_target: Option<[i32; 3]>,
+        invulnerable: bool,
+    ) -> Result<(), PlacementQueryError> {
+        self.entities
+            .push(crate::worldgen::generator_decoration::end_crystal_nbt(
+                position,
+                yaw,
+                beam_target,
+                invulnerable,
+            ));
+        Ok(())
+    }
+    /// `EndGatewayFeature.place`: `getBlockEntity(pos) instanceof
+    /// TheEndGatewayBlockEntity` → `setExitPosition(exit, exact)`.
+    fn configure_end_gateway(
+        &mut self,
+        position: [i32; 3],
+        exit: [i32; 3],
+        exact: bool,
+    ) -> Result<(), PlacementQueryError> {
+        let at = pos(position);
+        if self.sim.b.table.name(self.sim.state(at)) == "minecraft:end_gateway" {
+            let nbt = crate::worldgen::generator_decoration::end_gateway_exit_nbt(exit, exact);
+            self.sim.level.load_block_entity(at, nbt);
+        }
+        Ok(())
+    }
+    /// `Biome.shouldFreeze(level, pos, requireEdge)` on the live level.
+    fn biome_should_freeze(
+        &mut self,
+        biome: BiomeId,
+        position: [i32; 3],
+        require_edge: bool,
+    ) -> Result<bool, PlacementQueryError> {
+        let features = self.features;
+        let weather = features
+            .biome_weather()
+            .ok_or(PlacementQueryError::Unavailable)?;
+        let settings = features
+            .biome_temperature(biome)
+            .ok_or(PlacementQueryError::Unavailable)?;
+        if crate::worldgen::generator_decoration::cannot_freeze_fast(
+            settings,
+            position[1],
+            self.sea(),
+        ) {
+            return Ok(false);
+        }
+        let mut temperature = BiomeTemperature::new(settings);
+        weather.should_freeze(self, &mut temperature, position, require_edge)
+    }
+    /// `Biome.shouldSnow(level, pos)` on the live level.
+    fn biome_should_snow(
+        &mut self,
+        biome: BiomeId,
+        position: [i32; 3],
+    ) -> Result<bool, PlacementQueryError> {
+        let features = self.features;
+        let weather = features
+            .biome_weather()
+            .ok_or(PlacementQueryError::Unavailable)?;
+        let settings = features
+            .biome_temperature(biome)
+            .ok_or(PlacementQueryError::Unavailable)?;
+        if crate::worldgen::generator_decoration::cannot_snow_fast(
+            settings,
+            position[1],
+            self.sea(),
+        ) {
+            return Ok(false);
+        }
+        let mut temperature = BiomeTemperature::new(settings);
+        weather.should_snow(self, &mut temperature, position)
     }
     fn block_brightness(&mut self, position: [i32; 3]) -> Result<i32, PlacementQueryError> {
         Ok(self.sim.level.block_light(pos(position)))

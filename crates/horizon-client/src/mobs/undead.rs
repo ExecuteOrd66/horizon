@@ -66,8 +66,9 @@ pub fn register(m: &mut Mob) {
             t.add(3, NearestTarget::species(&[S::IronGolem], true));
             t.add(
                 5,
+                // `Turtle.BABY_ON_LAND_SELECTOR`: a swimming hatchling is safe.
                 NearestTarget::new(
-                    super::goals::Prey::Filter(|s| s.species == Species::Turtle && s.baby),
+                    super::goals::Prey::Filter(super::tame::baby_turtle_on_land),
                     true,
                 )
                 .interval(10),
@@ -131,8 +132,9 @@ pub fn register(m: &mut Mob) {
             t.add(3, NearestTarget::species(&[S::Axolotl], true));
             t.add(
                 5,
+                // `Turtle.BABY_ON_LAND_SELECTOR`: a swimming hatchling is safe.
                 NearestTarget::new(
-                    super::goals::Prey::Filter(|s| s.species == Species::Turtle && s.baby),
+                    super::goals::Prey::Filter(super::tame::baby_turtle_on_land),
                     true,
                 )
                 .interval(10),
@@ -171,8 +173,9 @@ pub fn register(m: &mut Mob) {
             t.add(3, NearestTarget::species(&[S::IronGolem], true));
             t.add(
                 3,
+                // `Turtle.BABY_ON_LAND_SELECTOR`: a swimming hatchling is safe.
                 NearestTarget::new(
-                    super::goals::Prey::Filter(|s| s.species == Species::Turtle && s.baby),
+                    super::goals::Prey::Filter(super::tame::baby_turtle_on_land),
                     true,
                 )
                 .interval(10),
@@ -290,7 +293,7 @@ fn drowned_throw(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     let Some(t) = cx.w.target_info(who) else {
         return;
     };
-    let start = Vec3::new(m.position.x, m.eye_y() - 0.1, m.position.z);
+    let start = Vec3::new(m.position.x, m.eye_y() - f64::from(0.1_f32), m.position.z);
     let xd = t.position.x - m.position.x;
     let yd = t.position.y + (t.bounds.max_position().y - t.bounds.min_position().y) / 3.0 - start.y;
     let zd = t.position.z - m.position.z;
@@ -314,12 +317,8 @@ fn drowned_throw(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     );
     cx.events.push(MobEvent::Projectile(p));
     let pitch = 1.0 / (m.random.next_float() * 0.4 + 0.8);
-    cx.events.push(MobEvent::Sound(
-        "entity.drowned.shoot",
-        m.center(),
-        1.0,
-        pitch,
-    ));
+    cx.events
+        .extend(m.play_sound("entity.drowned.shoot", 1.0, pitch));
 }
 /// Drowned.DrownedTridentAttackGoal: the ranged goal while holding a trident.
 #[derive(Clone, Debug)]
@@ -501,12 +500,8 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
             if m.extra.counter == 0 {
                 let base = if m.is_baby() { 1.5 } else { 1.0 };
                 let pitch = ((m.random.next_float() - m.random.next_float()) * 0.2 + base) * 1.8;
-                cx.events.push(MobEvent::Sound(
-                    "entity.zombified_piglin.angry",
-                    m.center(),
-                    2.0,
-                    pitch,
-                ));
+                cx.events
+                    .extend(m.play_sound("entity.zombified_piglin.angry", 2.0, pitch));
             }
         }
         if m.extra.anger == 0 && m.ai.target.is_none() {
@@ -988,12 +983,8 @@ pub fn perform_ranged_attack(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
         arrow: p,
     });
     let pitch = 1.0 / (m.random.next_float() * 0.4 + 0.8);
-    cx.events.push(MobEvent::Sound(
-        "entity.skeleton.shoot",
-        m.center(),
-        1.0,
-        pitch,
-    ));
+    cx.events
+        .extend(m.play_sound("entity.skeleton.shoot", 1.0, pitch));
 }
 /// `WitherSkeleton.getArrow`: the arrow the parent made is then
 /// `igniteForSeconds(100)` — 2000 fire ticks — so it burns on its way and sets
@@ -1941,5 +1932,77 @@ mod turtle_egg_target_tests {
                 assert!(turtle_egg_target(&world, 1, [4, 64, 0]));
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod baby_turtle_target_tests {
+    use super::*;
+    use crate::mobs::goals::Cx;
+    use crate::mobs::world::with_test_world;
+    use std::sync::Arc;
+
+    /// Whether a freshly registered `species` takes a baby turtle three blocks
+    /// away as its target within 200 target-selector ticks, the turtle in or out
+    /// of water. `None` without the extracted mob data.
+    fn hunts(species: &str, in_water: bool) -> Option<bool> {
+        let mut kinds = None;
+        if !with_test_world(&[], |_, types| {
+            kinds = Some((
+                Arc::new(types.types[species].clone()),
+                Arc::new(types.types["minecraft:turtle"].clone()),
+            ));
+        }) {
+            return None;
+        }
+        let (kind, turtle) = kinds?;
+        let mut turtle = Mob::new(2, turtle, Vec3::new(3.5, 64.0, 0.5), 0.0);
+        turtle.extra.age = -24000;
+        turtle.fluids.in_water = in_water;
+        let seen = [turtle.seen(None, &crate::items::Items::empty())];
+        let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        register(&mut m);
+        let mut out = None;
+        with_test_world(&seen, |w, _| {
+            let mut targets = std::mem::take(&mut m.ai.targets);
+            let mut level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w,
+                level: &mut level.level(),
+                events: &mut events,
+            };
+            // `NearestAttackableTargetGoal`'s random interval of 10: tick until
+            // the goal has had many turns.
+            for _ in 0..200 {
+                targets.tick(&mut m, &mut cx);
+                if m.ai.target == Some(Who::Mob(2)) {
+                    break;
+                }
+            }
+            out = Some(m.ai.target == Some(Who::Mob(2)));
+        });
+        out
+    }
+
+    /// `Zombie.addBehaviourGoals`, `Drowned.addBehaviourGoals` and
+    /// `AbstractSkeleton.registerGoals` target turtles through
+    /// `Turtle.BABY_ON_LAND_SELECTOR` (`isBaby() && !isInWater()`): a hatchling
+    /// on the beach is hunted, one that reached the water is not.
+    #[test]
+    #[ignore = "daily"]
+    fn undead_hunt_baby_turtles_on_land_only() {
+        for species in [
+            "minecraft:zombie",
+            "minecraft:drowned",
+            "minecraft:skeleton",
+        ] {
+            let (Some(land), Some(water)) = (hunts(species, false), hunts(species, true)) else {
+                eprintln!("skipped: no extracted mob data");
+                return;
+            };
+            assert!(land, "{species} hunts a baby turtle on land");
+            assert!(!water, "{species} leaves a swimming baby turtle alone");
+        }
     }
 }

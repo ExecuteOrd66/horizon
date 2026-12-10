@@ -1,12 +1,14 @@
+use super::super::Target;
 use super::entity::{entity_ref, target_of};
 use crate::game::Game;
-use super::super::Target;
 use horizon_core::random::RandomSource;
 use horizon_gameplay::commands::{entity::EntityRef, sound::SoundHost};
 
 impl SoundHost for Game<'_> {
-    fn player_in_place(&self) -> EntityRef {
-        entity_ref(Target::Player)
+    fn source_player(&self) -> Option<EntityRef> {
+        self.source_entity()
+            .filter(|t| t.is_player())
+            .map(entity_ref)
     }
     fn hears_sounds(&self, entity: EntityRef) -> bool {
         let t = target_of(entity);
@@ -35,9 +37,23 @@ impl SoundHost for Game<'_> {
         source: usize,
         seed: i64,
     ) {
-        Game::play_sound_to(self, target_of(entity), sound, at, volume, pitch, source, seed);
+        Game::play_sound_to(
+            self,
+            target_of(entity),
+            sound,
+            at,
+            volume,
+            pitch,
+            source,
+            seed,
+        );
     }
-    fn stop_sound_for(&mut self, targets: &[EntityRef], sound: Option<&str>, source: Option<usize>) {
+    fn stop_sound_for(
+        &mut self,
+        targets: &[EntityRef],
+        sound: Option<&str>,
+        source: Option<usize>,
+    ) {
         let targets: Vec<Target> = targets.iter().map(|&e| target_of(e)).collect();
         Game::stop_sound_for(self, &targets, sound, source);
     }

@@ -59,6 +59,68 @@ fn banner_matrix(head: glam::Mat4) -> glam::Mat4 {
         * glam::Mat4::from_scale(glam::Vec3::new(2.0 / 3.0, -2.0 / 3.0, -2.0 / 3.0))
 }
 
+/// `CustomHeadLayer.Transforms`: where a renderer's head layer puts a worn item or skull.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeadTransforms {
+    y_offset: f32,
+    skull_y_offset: f32,
+    horizontal_scale: f32,
+    vertical_scale: f32,
+}
+
+impl HeadTransforms {
+    /// `CustomHeadLayer.Transforms.DEFAULT`.
+    const DEFAULT: Self = Self::new(0.0, 0.0, 1.0, 1.0);
+
+    const fn new(y_offset: f32, skull_y_offset: f32, horizontal: f32, vertical: f32) -> Self {
+        Self {
+            y_offset,
+            skull_y_offset,
+            horizontal_scale: horizontal,
+            vertical_scale: vertical,
+        }
+    }
+}
+
+/// The `CustomHeadLayer.Transforms` the mob's renderer adds its head layer with, or `None` for a
+/// renderer with no `CustomHeadLayer`: in 26.3 only `HumanoidMobRenderer` (zombies, skeletons,
+/// piglins and their kin), `IllagerRenderer`, `VillagerRenderer`, `WanderingTraderRenderer`,
+/// `CopperGolemRenderer`, `SulfurCubeRenderer` and `AvatarRenderer` add one (`ArmorStandRenderer`
+/// too, drawn in `armor_stands.rs`). A creeper, pig, enderman, witch or giant draws nothing in its
+/// head slot.
+fn custom_head_transforms(mob: &Mob) -> Option<HeadTransforms> {
+    if render::avatar(mob) {
+        return Some(HeadTransforms::DEFAULT);
+    }
+    Some(match mob.species() {
+        Species::Zombie
+        | Species::Husk
+        | Species::Drowned
+        | Species::Skeleton
+        | Species::Stray
+        | Species::Bogged
+        | Species::Parched
+        | Species::WitherSkeleton
+        | Species::Pillager
+        | Species::Vindicator
+        | Species::Evoker
+        | Species::Illusioner
+        | Species::WanderingTrader
+        | Species::CopperGolem => HeadTransforms::DEFAULT,
+        // `VillagerRenderer.CUSTOM_HEAD_TRANSFORMS`, which `ZombieVillagerRenderer` shares.
+        Species::Villager | Species::ZombieVillager => {
+            HeadTransforms::new(-0.117_187_5, -0.074_218_75, 1.0, 1.0)
+        }
+        // `PiglinRenderer.PIGLIN_CUSTOM_HEAD_TRANSFORMS`, which `ZombifiedPiglinRenderer` shares.
+        Species::Piglin | Species::PiglinBrute | Species::ZombifiedPiglin => {
+            HeadTransforms::new(0.0, 0.0, 1.001_953_1, 1.0)
+        }
+        // `SulfurCubeRenderer.CUSTOM_HEAD_TRANSFORMS`: a skull fills the cube.
+        Species::SulfurCube => HeadTransforms::new(0.0, 0.625, 0.842_105_27, 0.842_105_27),
+        _ => return None,
+    })
+}
+
 /// `BlockDecorationLayer.submit` and `CopperGolemModel.applyBlockOnAntennaTransform`, then the
 /// block model's own display transformation, which `BlockModelRenderState.submitModel` post-multiplies.
 fn antenna_block_matrix(head: glam::Mat4, flowerbed_shift: bool) -> glam::Mat4 {
@@ -143,15 +205,23 @@ impl Game<'_> {
         if !horizon_client::mobs::raider::is_captain(mob) {
             return;
         }
+        // The entity drawn now, as a mod's `render_worn_equipment` lets its head slot be drawn.
+        let shown = render::shown_equipment();
+        let worn = mod_api::EquipmentRenderSlot::Head;
+        if shown.hides(worn, mod_api::EquipmentRenderPart::Base) {
+            return;
+        }
         let Some((pole, flag)) = &self.entity_models.banner else {
             return;
         };
-        let Some(head) =
-            render::part_transform(mob, alpha as f32, camera, self.res.mob_data(), "head")
-        else {
+        // Only a renderer with a `CustomHeadLayer` draws the banner.
+        let Some((transforms, head)) = self.custom_head_matrix(mob, camera, alpha) else {
             return;
         };
-        let m = banner_matrix(head);
+        // `translateToHead`'s `yOffset`, which `banner_matrix` leaves at the default.
+        let m = banner_matrix(
+            head * glam::Mat4::from_translation(glam::Vec3::new(0.0, transforms.y_offset, 0.0)),
+        );
         let atlas = &self.gui.atlas;
         let uv = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         // BannerRenderer: the flag sways with a per-banner phase.
@@ -164,6 +234,7 @@ impl Game<'_> {
         );
         let still = Poses::new(pole);
         let white = 0xFFFF_FFFF;
+        let start = out.len();
         if let Some(r) = uv("entity/banner/banner_base") {
             render::draw(pole, m, &still, r, white, light, 0, out);
             render::draw(flag, m, &flag_poses, r, white, light, 0, out);
@@ -181,6 +252,7 @@ impl Game<'_> {
             let color = render::abgr(render::dye(index));
             render::draw(flag, m, &flag_poses, r, color, light, 0, out);
         }
+        render::tint_vertices(&mut out[start..], shown.tint_color(worn));
     }
     /// `BlockModelRenderState.submit` of a block state's baked model, as every block layer of
     /// a mob draws it (`CarriedBlockLayer`, `MushroomCowMushroomLayer`, `SnowGolemHeadLayer`,
@@ -232,7 +304,8 @@ impl Game<'_> {
     /// antenna slot (a flower, or any block item), drawn at the antenna by
     /// `CopperGolemModel.applyBlockOnAntennaTransform` with `NO_OVERLAY`. Only
     /// the block's default state with the item's `block_state` component
-    /// applied (`BlockItemStateProperties.apply`).
+    /// applied (`BlockItemStateProperties.apply`). It has no `isInvisible` check: the block
+    /// stays on an invisible golem.
     fn antenna_block_geometry(
         &self,
         mob: &Mob,
@@ -241,7 +314,7 @@ impl Game<'_> {
         light: u32,
         out: &mut Vec<Vertex>,
     ) {
-        if mob.species() != Species::CopperGolem || mob.is_invisible() {
+        if mob.species() != Species::CopperGolem {
             return;
         }
         let Some(stack) = mob.saddle_item() else {
@@ -286,7 +359,8 @@ impl Game<'_> {
         self.block_layer_vertices(state, 42, t, light, out);
     }
     /// `IronGolemFlowerLayer`: the poppy in the right arm while the golem
-    /// offers it (`getOfferFlowerTick() > 0`), drawn with `NO_OVERLAY`.
+    /// offers it (`getOfferFlowerTick() > 0`), drawn with `NO_OVERLAY`, an invisible golem's too
+    /// (the layer has no `isInvisible` check).
     fn golem_flower_geometry(
         &self,
         mob: &Mob,
@@ -296,7 +370,7 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         use glam::{Mat4, Vec3};
-        if mob.species() != Species::IronGolem || mob.extra.counter <= 0 || mob.is_invisible() {
+        if mob.species() != Species::IronGolem || mob.extra.counter <= 0 {
             return;
         }
         let Some(state) = self.pack.assets.registry.default_state("minecraft:poppy") else {
@@ -399,6 +473,9 @@ impl Game<'_> {
         mut skin: Option<&mut super::creatures::Skinned>,
         out: &mut Vec<Vertex>,
     ) {
+        // The entity drawn now, as a mod's `render_worn_equipment` lets its hands be drawn.
+        let shown = render::shown_equipment();
+        use mod_api::{EquipmentRenderPart as Drawn, EquipmentRenderSlot as Worn};
         // ItemInHandLayer submits with OverlayTexture.NO_OVERLAY: no hurt tint.
         for (slot, off_hand) in [
             (horizon_items::equipment::MAINHAND, false),
@@ -407,6 +484,14 @@ impl Game<'_> {
             let Some(item) = mob.extra.slot_stack(slot).map(|s| &s.item) else {
                 continue;
             };
+            let worn_hand = if off_hand {
+                Worn::OffHand
+            } else {
+                Worn::MainHand
+            };
+            if shown.hides(worn_hand, Drawn::Base) {
+                continue;
+            }
             let left = off_hand != mob.main_arm_left();
             // PlayerItemInHandLayer.submitArmWithItem (avatars only): a spyglass
             // in use, with no swing in progress, is held to the eye (`heldOnHead`).
@@ -445,7 +530,7 @@ impl Game<'_> {
                 && horizon_client::mobs::witch::holds_potion(item)
                 && &**item != "minecraft:potion"
             {
-                // A drinking witch's main hand holds the potion's type, drawn as a potion item.
+                // A witch an older Horizon saved mid-drink holds the potion's type: draw a potion.
                 ItemStack::new("minecraft:potion", 1).with_potion(item)
             } else {
                 // The stack the equipment packet (or the mob's own AI) left:
@@ -505,23 +590,63 @@ impl Game<'_> {
             } else {
                 horizon_client::cit::Hand::Main
             };
-            let state = self.resolve_item_in_hand(&stack, context, Some(&owner), seed, hand);
+            let mut state = self.resolve_item_in_hand(&stack, context, Some(&owner), seed, hand);
+            if shown.hides(worn_hand, Drawn::Glint) {
+                for layer in &mut state.layers {
+                    layer.foil = horizon_assets::item_model::FoilType::None;
+                }
+            }
+            // A tinted item is drawn on the CPU, where its colours are multiplied.
+            let tint = shown.tint_color(worn_hand);
             if lit
+                && tint == 0xFF_FFFF
                 && let Some(skinned) = skin.as_deref_mut()
                 && self.skin_item_into(&state, t, light, skinned)
             {
                 continue;
             }
+            let start = out.len();
             if lit {
                 self.submit_item_world(&state, t, light, out);
             } else {
                 self.submit_item_unlit(&state, t, light, out);
             }
+            render::tint_vertices(&mut out[start..], tint);
         }
     }
-    /// `CustomHeadLayer`: non-armour items worn in the head slot (carved
-    /// pumpkins, mob skulls and player heads, or custom blocks) on players
-    /// and mobs.
+    /// `CustomHeadLayer.submit` up to the worn item: the renderer's `Transforms`, and the pose
+    /// after its scale, `root().translateAndRotate` and `translateToHead` (the sulfur cube's
+    /// head is its `cube`). `None` for a mob whose renderer adds no `CustomHeadLayer`.
+    fn custom_head_matrix(
+        &self,
+        mob: &Mob,
+        camera: glam::DVec3,
+        alpha: f64,
+    ) -> Option<(HeadTransforms, glam::Mat4)> {
+        let transforms = custom_head_transforms(mob)?;
+        let part = if mob.species() == Species::SulfurCube {
+            "cube"
+        } else {
+            "head"
+        };
+        let scale = glam::Vec3::new(
+            transforms.horizontal_scale,
+            transforms.vertical_scale,
+            transforms.horizontal_scale,
+        );
+        let head = render::scaled_part_transform(
+            mob,
+            alpha as f32,
+            camera,
+            self.res.mob_data(),
+            part,
+            scale,
+        )?;
+        Some((transforms, head))
+    }
+    /// `CustomHeadLayer.submit`: non-armour items worn in the head slot (carved
+    /// pumpkins, mob skulls and player heads, or custom blocks) on players and
+    /// the mobs whose renderer adds the layer ([`custom_head_transforms`]).
     pub(super) fn head_item_geometry(
         &self,
         mob: &Mob,
@@ -531,20 +656,31 @@ impl Game<'_> {
         lit: bool,
         out: &mut Vec<Vertex>,
     ) {
-        // The layer also draws on an invisible mob.
-        let species = mob.species();
-        if species == Species::SnowGolem
-            || horizon_client::mobs::species::body_slot(species)
-            || horizon_client::mobs::equine::is_equine(species)
-            || horizon_client::mobs::raider::is_captain(mob)
-        {
+        // The layer also draws on an invisible mob. A captain's banner is drawn by
+        // `captain_banner_geometry`.
+        if horizon_client::mobs::raider::is_captain(mob) {
             return;
         }
+        // The entity drawn now, as a mod's `render_worn_equipment` lets its head slot be drawn.
+        let shown = render::shown_equipment();
+        let worn = mod_api::EquipmentRenderSlot::Head;
+        if shown.hides(worn, mod_api::EquipmentRenderPart::Base) {
+            return;
+        }
+        let unglinted = shown.hides(worn, mod_api::EquipmentRenderPart::Glint);
         let local_player = self
             .player_model
             .as_ref()
             .is_some_and(|p| p.id == mob.id && p.kind.id == mob.kind.id);
-        let mut stack = if local_player {
+        // `SulfurCubeRenderer.extractRenderState`: a skull the cube swallowed (its body slot)
+        // is worn in place of whatever its head slot holds.
+        let swallowed_skull = (mob.species() == Species::SulfurCube)
+            .then(|| mob.extra.body_stack())
+            .flatten()
+            .filter(|s| super::armor_stands::skull_kind(&s.item).is_some());
+        let mut stack = if let Some(skull) = swallowed_skull {
+            skull.clone()
+        } else if local_player {
             let Some(stack) = &self.armor[0] else { return };
             stack.clone()
         } else if let Some(stack) = mob.extra.slot_stack(horizon_items::equipment::HEAD) {
@@ -554,62 +690,30 @@ impl Game<'_> {
         };
         // Helmets are drawn by HumanoidArmorLayer, not CustomHeadLayer
         // (LivingEntityRenderer.extractRenderState: HumanoidArmorLayer.shouldRender).
-        if horizon_client::item_sync::equippable(&stack, self.res.items())
-            .is_some_and(|e| e.asset_id.is_some() && e.slot == "head")
+        if swallowed_skull.is_none()
+            && horizon_client::item_sync::equippable(&stack, self.res.items())
+                .is_some_and(|e| e.asset_id.is_some() && e.slot == "head")
         {
             return;
         }
         if !local_player
+            && swallowed_skull.is_none()
             && horizon_client::mobs::gear::enchanted(mob, horizon_client::mobs::gear::HEAD)
         {
             stack.enchant("minecraft:unbreaking", 1);
         }
-        let Some(head) =
-            render::part_transform(mob, alpha as f32, camera, self.res.mob_data(), "head")
-        else {
+        // Only the renderers that add a `CustomHeadLayer` draw the head slot.
+        let Some((transforms, head)) = self.custom_head_matrix(mob, camera, alpha) else {
             return;
         };
         if let Some(kind) = super::armor_stands::skull_kind(&stack.item) {
-            // Only the renderers that add a `CustomHeadLayer` draw a skull:
-            // the humanoid mobs, the illagers, the villagers, the copper golem
-            // and the avatars.
-            if !(&*mob.kind.id == "minecraft:player"
-                || matches!(
-                    species,
-                    Species::Zombie
-                        | Species::Husk
-                        | Species::Drowned
-                        | Species::ZombieVillager
-                        | Species::Skeleton
-                        | Species::Stray
-                        | Species::Bogged
-                        | Species::Parched
-                        | Species::WitherSkeleton
-                        | Species::Piglin
-                        | Species::PiglinBrute
-                        | Species::ZombifiedPiglin
-                        | Species::Pillager
-                        | Species::Vindicator
-                        | Species::Evoker
-                        | Species::Illusioner
-                        | Species::Villager
-                        | Species::WanderingTrader
-                        | Species::CopperGolem
-                        | Species::Mannequin
-                ))
-            {
-                return;
-            }
-            // translateToHead, the renderer's `skullYOffset` (the villager's
-            // `CUSTOM_HEAD_TRANSFORMS`), then the skull's SKULL_SCALE.
-            let y_offset = if species == Species::Villager {
-                -0.074_218_75
-            } else {
-                0.0
-            };
-            let pose = head
-                * glam::Mat4::from_translation(glam::Vec3::new(0.0, y_offset, 0.0))
-                * glam::Mat4::from_scale(glam::Vec3::splat(1.1875));
+            // The renderer's `skullYOffset`, then the skull's SKULL_SCALE.
+            let pose =
+                head * glam::Mat4::from_translation(glam::Vec3::new(
+                    0.0,
+                    transforms.skull_y_offset,
+                    0.0,
+                )) * glam::Mat4::from_scale(glam::Vec3::splat(1.1875));
             let special = horizon_assets::item_model::SpecialModel {
                 kind: if kind == "player" {
                     horizon_assets::item_model::SpecialKind::PlayerHead
@@ -629,6 +733,7 @@ impl Game<'_> {
                     }
                 },
             };
+            let start = out.len();
             let mut sink = horizon_client::item_render::WorldSink {
                 out,
                 light,
@@ -648,7 +753,7 @@ impl Game<'_> {
                 .and_then(|d| d.other.iter().find(|(k, _)| k == "minecraft:profile"))
                 .map(|(_, t)| horizon_client::scoreboard::tag_to_json(t))
                 .unwrap_or(serde_json::Value::Null);
-            let has_foil = stack.data().is_some_and(|d| !d.enchantments.is_empty());
+            let has_foil = !unglinted && stack.data().is_some_and(|d| !d.enchantments.is_empty());
             self.pack.item_renderer.submit_special(
                 &special,
                 &profile,
@@ -658,11 +763,13 @@ impl Game<'_> {
                 &self.item_host(),
                 &mut sink,
             );
+            render::tint_vertices(&mut sink.out[start..], shown.tint_color(worn));
             return;
         }
         use horizon_assets::item_model::DisplayContext;
+        // `CustomHeadLayer.translateToHead` with the renderer's `yOffset`.
         let pose = head
-            * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.25, 0.0))
+            * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.25 + transforms.y_offset, 0.0))
             * glam::Mat4::from_rotation_y(std::f32::consts::PI)
             * glam::Mat4::from_scale(glam::Vec3::new(0.625, -0.625, -0.625));
         let owner = super::item_draw::owner_at(
@@ -671,12 +778,19 @@ impl Game<'_> {
             &mob.kind.id,
         );
         let seed = mob.id as i32 + 5;
-        let state = self.resolve_item(&stack, DisplayContext::Head, Some(&owner), seed);
+        let mut state = self.resolve_item(&stack, DisplayContext::Head, Some(&owner), seed);
+        if unglinted {
+            for layer in &mut state.layers {
+                layer.foil = horizon_assets::item_model::FoilType::None;
+            }
+        }
+        let start = out.len();
         if lit {
             self.submit_item_world(&state, pose, light, out);
         } else {
             self.submit_item_unlit(&state, pose, light, out);
         }
+        render::tint_vertices(&mut out[start..], shown.tint_color(worn));
     }
 }
 

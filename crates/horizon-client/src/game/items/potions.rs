@@ -353,6 +353,19 @@ impl PotionOwner {
     }
 }
 /// A mob's effect ids carry the `minecraft:` namespace; a mod's has its own.
+/// `ThrownSplashPotion.onHitAsPotion`'s `new MobEffectInstance(effect, duration,
+/// amplifier, ambient, visible)` for a timed effect: the instance's ambient and
+/// particle flags at the splash's duration, the icon shown exactly when the
+/// particles are.
+fn splash_instance(e: &EffectInstance, duration: i32) -> EffectInstance {
+    EffectInstance {
+        duration,
+        hidden: None,
+        client_blend: (false, false),
+        ..e.clone()
+    }
+    .with_flags(e.ambient, e.visible)
+}
 pub(super) fn mob_effect_id(id: &str) -> Option<&'static str> {
     brewing::effect(id).map(|e| brewing::namespaced(e.id))
 }
@@ -503,11 +516,27 @@ impl Game<'_> {
                 source: bearer,
                 owner: bearer,
             };
+            // `level.explode(mob, ...)`: the bearer is the explode event's source.
+            let event = if player {
+                crate::game::sculk::BlastEventSource {
+                    guest: self.lan_acting,
+                    ..crate::game::sculk::BlastEventSource::of(
+                        horizon_client_core::who::EventSource::Player,
+                    )
+                }
+            } else {
+                crate::game::sculk::BlastEventSource {
+                    source: bearer.map(horizon_client_core::who::EventSource::Mob),
+                    ..Default::default()
+                }
+            };
             let _ = self.wind_burst(
                 center,
                 radius,
                 1.0,
-                super::wind::Source::wind_charged(player, silent).with_cause(cause),
+                super::wind::Source::wind_charged(player, silent)
+                    .with_cause(cause)
+                    .with_event(event),
             );
         }
     }
@@ -594,6 +623,21 @@ pub(super) fn thrown_projectile(stack: ItemStack, position: Vec3, by_player: boo
     };
     Projectile::new(kind, position, by_player.then_some(Who::Player))
 }
+/// Whether armor protects as the armor its protection was last worked out for: the same
+/// items, counts and components. The damage (wear) is left out: `getDamageProtection`
+/// reads only the enchantments, and every hit wears the armor.
+pub(super) fn same_protection_armor(
+    cached: &[Option<ItemStack>],
+    now: &[Option<ItemStack>],
+) -> bool {
+    cached.len() == now.len()
+        && cached.iter().zip(now).all(|(a, b)| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.item == b.item && a.count == b.count && a.same_extra(b),
+            _ => false,
+        })
+}
+
 /// What a player's body was last given for its effects and enchantments:
 /// a guest keeps their own while the host's are in `PotionState`.
 #[derive(Default)]
@@ -778,8 +822,12 @@ impl Game<'_> {
                     count: 1,
                     ..stack.clone()
                 };
-                let mut shot =
-                    thrown_projectile(one, Vec3::new(eye[0], eye[1] - 0.1, eye[2]), true);
+                // ThrowableItemProjectile(type, owner, level, stack): getEyeY() - 0.1F.
+                let mut shot = thrown_projectile(
+                    one,
+                    Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]),
+                    true,
+                );
                 shot.shoot_from_rotation(
                     self.pitch, self.yaw, -20.0, power, 1.0, velocity, on_ground,
                 );
@@ -828,6 +876,13 @@ impl Game<'_> {
                 let Some(hit) = self.pick_fluid() else {
                     return Ok(false);
                 };
+                // `level.mayInteract` at the ray's block passes the use: spawn
+                // protection and the world border (`ServerLevel.mayInteract`).
+                if !self.may_interact_at(horizon_core::position::BlockPos::new(
+                    hit.pos[0], hit.pos[1], hit.pos[2],
+                )) {
+                    return Ok(false);
+                }
                 let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
                 if self.res.facts().get(state).fluid != horizon_client::blocks::Fluid::Water {
                     return Ok(false);
@@ -840,8 +895,14 @@ impl Game<'_> {
                 else {
                     return Ok(false);
                 };
-                self.audio
-                    .play("minecraft:item.bottle.fill", Some(at), 1.0, 1.0);
+                // BottleItem.use: SoundSource.NEUTRAL.
+                self.audio.play_on(
+                    mod_api::SoundSource::Neutral.index(),
+                    "minecraft:item.bottle.fill",
+                    Some(at),
+                    1.0,
+                    1.0,
+                );
                 self.post_block_game_event(
                     "minecraft:fluid_pickup",
                     hit.pos,
@@ -891,7 +952,7 @@ impl Game<'_> {
             self.particles.add(&options, at, [0.0; 3]);
             self.lan_send_particles(super::lan_particles::QueuedParticle {
                 dimension: self.dim.id(),
-                options,
+                options: options.into(),
                 state: None,
                 at,
                 spread: [0.0; 3],
@@ -975,9 +1036,9 @@ impl Game<'_> {
             return true;
         }
         // PotionContents.onConsume: the potion's and the custom effects, at the
-        // stack's POTION_DURATION_SCALE.
+        // stack's POTION_DURATION_SCALE, each with its own flags.
         let (lasting, now) = PlayerEffects::contents_effects(
-            &brewing::contents_effects(stack),
+            brewing::contents_instances(stack),
             stack.potion_duration_scale(),
         );
         for e in lasting {
@@ -1010,20 +1071,20 @@ impl Game<'_> {
     /// other way round for the undead.
     pub(super) fn arrow_post_hurt_effects(&mut self, p: &Projectile, who: Who) {
         let from_item = p.arrow.as_ref().map(|a| &a.pickup_item);
-        let mut effects: Vec<(&'static str, i32, i32)> = match from_item {
+        let mut effects: Vec<EffectInstance> = match from_item {
             // SpectralArrow.doPostHurtEffects: Glowing for the arrow's own
             // (saved) Duration.
             Some(s) if &*s.item == "minecraft:spectral_arrow" => {
                 let ticks = p.arrow.as_ref().map_or(200, |a| a.spectral_duration);
-                vec![("glowing", ticks, 0)]
+                vec![EffectInstance::new("glowing", ticks, 0)]
             }
+            // `PotionContents.forEachEffect`: each instance's scaled copy, its
+            // ambient, particle and icon flags kept.
             Some(s) => {
                 let scale = s.potion_duration_scale();
-                brewing::contents_effects(s)
+                brewing::contents_instances(s)
                     .into_iter()
-                    .map(|(id, d, amp)| {
-                        (id, horizon_client::effects::scaled_duration(d, scale), amp)
-                    })
+                    .map(|e| e.with_scaled_duration(scale))
                     .collect()
             }
             None => Vec::new(),
@@ -1035,20 +1096,20 @@ impl Game<'_> {
             } = p.kind
             && let Some(e) = brewing::effect(id)
         {
-            effects.push((e.id, ticks, 0));
+            effects.push(EffectInstance::from_def(e, ticks, 0));
         }
         if effects.is_empty() {
             return;
         }
         match who {
             Who::Player => {
-                for (id, duration, amp) in effects {
-                    if brewing::effect(id).is_some_and(|e| e.instant) {
-                        if let Some(a) = horizon_client::effects::instant(id, amp, 1.0) {
+                for e in effects {
+                    if brewing::effect(e.id).is_some_and(|d| d.instant) {
+                        if let Some(a) = horizon_client::effects::instant(e.id, e.amplifier, 1.0) {
                             self.apply_effect_action(a);
                         }
                     } else {
-                        self.add_player_effect(EffectInstance::new(id, duration, amp));
+                        self.add_player_effect(e);
                     }
                 }
             }
@@ -1063,7 +1124,9 @@ impl Game<'_> {
                     .entity_tags
                     .get("minecraft:inverted_healing_and_harm")
                     .is_some_and(|t| t.contains(&self.mobs[i].kind.id));
-                for (effect, duration, amp) in effects {
+                for instance in effects {
+                    let (effect, amp, duration) =
+                        (instance.id, instance.amplifier, instance.duration);
                     // A mod's `onEffectAdded` may have changed the mobs.
                     let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) else {
                         return;
@@ -1094,8 +1157,16 @@ impl Game<'_> {
                                     return;
                                 };
                                 let new = !m.has_effect(name);
-                                m.add_effect(name, duration, amp);
+                                m.add_effect_from(name, instance);
                                 self.mod_effect_added(name, Some(id as i32), amp, new);
+                                self.effect_added_detail(
+                                    name,
+                                    Some(id as i32),
+                                    amp,
+                                    duration,
+                                    new,
+                                    "unknown",
+                                );
                             }
                         }
                     }
@@ -1117,6 +1188,12 @@ impl Game<'_> {
                     if cancel {
                         return;
                     }
+                    horizon_client::hunger::native_living_heal_cause(
+                        &self.loop_context,
+                        player.entity_id as u32,
+                        "magic",
+                        amount,
+                    );
                 }
                 EffectAction::Heal(amount)
             }
@@ -1255,6 +1332,14 @@ impl Game<'_> {
         } else {
             Vec::new()
         };
+        let active_effects: Vec<mod_api::EffectKey> = effects
+            .list
+            .iter()
+            .filter_map(|e| {
+                e.registry_index
+                    .and_then(mod_api::__private::effect_key_by_index)
+            })
+            .collect();
         let (actions, raid_omen_added) = effects.tick_with(
             &mut |e, t, actions, dispatch| {
                 for action in actions.drain(..) {
@@ -1294,6 +1379,7 @@ impl Game<'_> {
                         health,
                         max_health,
                         food,
+                        &active_effects,
                     );
                     let registry = &self.motion.health.damage;
                     actions.extend(changes.into_iter().filter_map(|change| {
@@ -1399,6 +1485,10 @@ impl Game<'_> {
         }
     }
     pub(super) fn add_player_effect(&mut self, effect: EffectInstance) -> bool {
+        self.add_player_effect_by(effect, "unknown")
+    }
+    /// `add_player_effect` with the cause the added-effect detail hook reports.
+    pub(super) fn add_player_effect_by(&mut self, effect: EffectInstance, cause: &str) -> bool {
         // `LivingEntity.addEffect` refuses what cannot affect the entity;
         // players pass the tag check, but the `mob_effect_applicable` hook
         // is asked for every add.
@@ -1410,6 +1500,7 @@ impl Game<'_> {
         }
         let id = effect.id;
         let amp = effect.amplifier;
+        let ticks = effect.duration;
         let new = self.potions.effects.get(id).is_none();
         let changed = self.potions.effects.add(effect);
         self.apply_effect_status();
@@ -1433,6 +1524,7 @@ impl Game<'_> {
         if let Some(key) = key {
             self.mod_effect_added_resolved(key, None, amp, new);
         }
+        self.effect_added_detail(id, None, amp, ticks, new, cause);
         changed
     }
     /// Removes one effect, or all effects, and refreshes the player's derived state.
@@ -1523,12 +1615,20 @@ impl Game<'_> {
         health: f32,
         max_health: f32,
         food: Option<PlayerFood>,
+        active_effects: &[mod_api::EffectKey],
     ) -> (bool, Vec<EffectTickChange>) {
         let mut apply = false;
         self.native_should_apply_effect_tick_this_tick(effect, tick_count, amplifier, &mut apply);
         let mut keep = true;
         let mut changes = Vec::new();
         if apply {
+            if let Some(owner) = mod_api::__private::effect_index(effect)
+                .and_then(horizon_client_core::potions::effect_by_index)
+                .and_then(|def| def.owner)
+            {
+                mod_api::__private::set_effect_owner(effect, owner);
+            }
+            let _active = mod_api::__private::scope_active_tick_effects(active_effects);
             self.native_apply_effect_tick(mod_api::__private::ApplyEffectTickCall {
                 effect,
                 dimension: self.dim.id(),
@@ -1588,16 +1688,18 @@ impl Game<'_> {
     /// `EnchantmentHelper.getDamageProtection` after equipment changes. This
     /// does not tick effects or clear absorption while a hit is in progress.
     pub(in crate::game) fn refresh_armor_protection(&mut self) {
-        // EnchantmentHelper.getDamageProtection per damage type, recomputed on armor change.
-        let armor: Vec<Option<ItemStack>> = self.armor.to_vec();
+        // EnchantmentHelper.getDamageProtection per damage type, recomputed on armor change: a
+        // change of the enchantments, not the wear every hit puts on the armor.
         if !self
             .potions
             .protection_for
             .as_ref()
             .is_some_and(|(generation, cached)| {
-                *generation == self.damage_tag_generation && cached == &armor
+                *generation == self.damage_tag_generation
+                    && same_protection_armor(cached, &self.armor)
             })
         {
+            let armor: Vec<Option<ItemStack>> = self.armor.to_vec();
             let mut table = Vec::new();
             let e = &self.stations().enchantments;
             let mut random = horizon_core::random::LegacyRandom::new(0);
@@ -1663,7 +1765,7 @@ impl Game<'_> {
             Who::Mob(id) => self
                 .lan
                 .as_ref()
-                .and_then(|h| h.hub.guests.iter().find(|g| g.entity_id as u32 == id))
+                .and_then(|h| h.hub.guests.find_entity(id as i32, |_| true))
                 .and_then(|g| g.vehicle),
         };
         let vehicle = vehicle_of(owner);
@@ -1880,10 +1982,14 @@ impl Game<'_> {
         if self.breath_clouds.iter().all(|c| c.potion.is_none()) {
             return;
         }
+        // `AreaEffectCloud.serverTick`'s `getEntitiesOfClass(LivingEntity, box)`
+        // passes `EntitySelector.NO_SPECTATORS`, then `isAffectedByPotions`
+        // (`!isDeadOrDying`): a spectator is never a victim, so it gets no
+        // effect and uses up none of the cloud's radius or duration.
         let players: Vec<FightPlayer> = self
             .fight_players()
             .into_iter()
-            .filter(|p| p.alive)
+            .filter(|p| p.alive && !p.spectator)
             .collect();
         let mut clouds = self.breath_clouds.lift();
         #[cfg(test)]
@@ -2144,6 +2250,13 @@ impl Game<'_> {
                                         ),
                                     );
                                 }
+                                // What the mob's Resistance and absorption took goes to the
+                                // cloud's owner, as a projectile's does.
+                                if owner == Some(Who::Player) {
+                                    self.settle_dealt_stats_of(guest);
+                                } else {
+                                    self.settle_dealt_stats(false);
+                                }
                             } else {
                                 m.heal(&self.loop_context, amount(4));
                             }
@@ -2168,6 +2281,14 @@ impl Game<'_> {
                                     !hidden.contains(id),
                                 );
                                 self.mod_effect_added(name, Some(mob as i32), *amp, new);
+                                self.effect_added_detail(
+                                    name,
+                                    Some(mob as i32),
+                                    *amp,
+                                    scaled(*duration),
+                                    new,
+                                    "unknown",
+                                );
                             }
                         }
                     }
@@ -2307,16 +2428,24 @@ impl Game<'_> {
         self.apply_effect_action(a);
     }
     /// A splash potion's effects on the player in place, by their distance,
-    /// for the stack's `potion_duration_scale`.
+    /// for the stack's `potion_duration_scale`. `ThrownSplashPotion.onHitAsPotion`
+    /// finds its targets with `getEntitiesOfClass(LivingEntity.class, aabb)`, which
+    /// leaves spectators out (`EntitySelector.NO_SPECTATORS`), and keeps those that
+    /// `isAffectedByPotions` (not dead or dying).
     fn splash_on_player(
         &mut self,
-        effects: &[(&'static str, i32, i32)],
+        effects: &[EffectInstance],
         at: Vec3,
         age: u32,
         owner: &PotionOwner,
         duration_scale: f64,
     ) {
-        if let Some(p) = self.player.as_ref() {
+        if self.spectator() {
+            return;
+        }
+        if let Some(p) = self.player.as_ref()
+            && !p.health.dead_or_dying()
+        {
             let w = f64::from(p.dimensions.width) / 2.0;
             let bounds = Aabb::new(
                 Vec3::new(p.position.x - w, p.position.y, p.position.z - w),
@@ -2328,18 +2457,18 @@ impl Game<'_> {
             );
             if let Some(d2) = splash_distance_sqr(at, age, bounds) {
                 let intensity = 1.0 - d2.sqrt() / 4.0;
-                for (id, duration, amp) in effects {
-                    let instant = brewing::effect(id).is_some_and(|e| e.instant);
+                for e in effects {
+                    let instant = brewing::effect(e.id).is_some_and(|d| d.instant);
                     if instant {
-                        if let Some(a) = horizon_client::effects::instant(id, *amp, intensity) {
+                        if let Some(a) =
+                            horizon_client::effects::instant(e.id, e.amplifier, intensity)
+                        {
                             self.apply_indirect_effect_action(a, owner);
                         }
                     } else {
-                        let d = (intensity * f64::from(*duration) * duration_scale + 0.5) as i32;
-                        if d > 20
-                            && let Some(e) = brewing::effect(id)
-                        {
-                            self.add_player_effect(EffectInstance::new(e.id, d, *amp));
+                        let d = (intensity * f64::from(e.duration) * duration_scale + 0.5) as i32;
+                        if d > 20 {
+                            self.add_player_effect(splash_instance(e, d));
                         }
                     }
                 }
@@ -2432,7 +2561,7 @@ impl Game<'_> {
         }
         // `PotionContents.hasEffects`: the potion's effects and the stack's
         // custom ones; without either `onHitAsPotion` is not called at all.
-        let effects = brewing::contents_effects(stack);
+        let effects = brewing::contents_instances(stack);
         if effects.is_empty() {
             return;
         }
@@ -2458,7 +2587,7 @@ impl Game<'_> {
                         duration_scale: stack.potion_duration_scale(),
                         ..CloudSettings::lingering()
                     },
-                    effects,
+                    effects: brewing::contents_effects(stack),
                     hidden: Vec::new(),
                     ambient: Vec::new(),
                     radius_per_tick: -3.0 / 600.0,
@@ -2492,18 +2621,30 @@ impl Game<'_> {
             }
         }
         for (i, intensity, inverted) in hits {
-            for (id, duration, amp) in &effects {
-                let harm = match *id {
+            for e in &effects {
+                let amp = e.amplifier;
+                let harm = match e.id {
                     "instant_damage" => !inverted,
                     "instant_health" => inverted,
                     _ => {
                         // `Potion.applySplash`: timed effects last in
                         // proportion to how close the mob was.
-                        let d = (intensity * f64::from(*duration) * duration_scale + 0.5) as i32;
+                        let d = (intensity * f64::from(e.duration) * duration_scale + 0.5) as i32;
                         if d > 20
-                            && let Some(name) = mob_effect_id(id)
+                            && let Some(name) = mob_effect_id(e.id)
                         {
-                            self.mobs[i].add_effect(name, d, *amp);
+                            let mob = self.mobs[i].id;
+                            let new = !self.mobs[i].has_effect(name);
+                            self.mobs[i].add_effect_from(name, splash_instance(e, d));
+                            self.mod_effect_added(name, Some(mob as i32), amp, new);
+                            self.effect_added_detail(
+                                name,
+                                Some(mob as i32),
+                                amp,
+                                d,
+                                new,
+                                "unknown",
+                            );
                         }
                         continue;
                     }
@@ -2537,6 +2678,12 @@ impl Game<'_> {
                                 horizon_client::lan::playerdata::ints_uuid(uuid),
                             ),
                         );
+                    }
+                    // What the mob's Resistance and absorption took goes to the thrower.
+                    if owner.player {
+                        self.settle_dealt_stats_of(owner.guest);
+                    } else {
+                        self.settle_dealt_stats(false);
                     }
                 } else {
                     m.heal(
@@ -2734,6 +2881,16 @@ impl horizon_client::mobs::ModEffectTicks for Game<'_> {
         let Some(effect) = mod_api::__private::effect_key_by_index(effect) else {
             return true;
         };
+        let active_effects: Vec<mod_api::EffectKey> = mob
+            .extra
+            .effects
+            .iter()
+            .filter_map(|e| {
+                e.registry_index
+                    .and_then(mod_api::__private::effect_key_by_index)
+                    .or_else(|| mod_api::__private::effect_key(e.id))
+            })
+            .collect();
         let (keep, changes) = self.mod_effect_tick(
             effect,
             Some(mob.id as i32),
@@ -2743,6 +2900,7 @@ impl horizon_client::mobs::ModEffectTicks for Game<'_> {
             mob.health,
             mob.attrs.max_health,
             None,
+            &active_effects,
         );
         for change in changes {
             match change {
@@ -2976,7 +3134,8 @@ mod tests {
             "test-potions",
             Box::new(TestMod),
         )]));
-        assert!(brewing::register_mod_effects([(
+        assert!(brewing::register_mod_effects_owned([(
+            "test-potions".into(),
             "test:effect".into(),
             0,
             brewing::Category::Neutral,
@@ -3843,6 +4002,9 @@ mod xp_bottle_tests {
 #[cfg(test)]
 #[path = "potions/potion_contents_tests.rs"]
 mod potion_contents_tests;
+#[cfg(test)]
+#[path = "potions/spectator_potion_tests.rs"]
+mod spectator_potion_tests;
 
 #[cfg(test)]
 mod mob_absorption_max_tests {

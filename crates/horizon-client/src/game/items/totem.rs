@@ -60,12 +60,11 @@ impl Game<'_> {
     /// the window's player once a tick, a server's player for each of its
     /// turns.
     pub(super) fn update_totem_ready(&mut self) {
-        let ready = self.held().is_some_and(|s| self.has_death_protection(s))
-            || self
-                .offhand
-                .as_ref()
-                .is_some_and(|s| self.has_death_protection(s));
-        let off = !self.held().is_some_and(|s| self.has_death_protection(s));
+        // Each hand is looked at once: this runs for every guest turn.
+        let models = &self.pack.item_renderer.models;
+        let (ready, off) = totem_flags(self.held(), self.offhand.as_ref(), |s| {
+            protects_memo(models, s)
+        });
         if let Some(p) = self.player.as_mut() {
             p.health.totem_ready = ready;
             p.health.totem_off_hand = off;
@@ -157,8 +156,16 @@ impl Game<'_> {
             body.bounds,
             30,
         );
-        self.audio
-            .play_unshared("minecraft:item.totem.use", Some(body.bounds.feet), 1.0, 1.0);
+        // On the holder's `getSoundSource()`: PLAYERS for a player, HOSTILE or
+        // NEUTRAL for a mob that held one.
+        let source = self.totem_sound_source(target);
+        self.audio.play_unshared_on(
+            source as usize,
+            "minecraft:item.totem.use",
+            Some(body.bounds.feet),
+            1.0,
+            1.0,
+        );
         if target == TrackingTarget::LocalPlayer {
             self.input_feedback(horizon_client::input_source::Feedback::Totem);
             // findTotem, then LocalPlayer.displayItemActivation. The offsets
@@ -169,6 +176,18 @@ impl Game<'_> {
             let totem = body.protector.unwrap_or_else(|| self.find_totem());
             self.item_activation
                 .activate(totem, self.particles.random());
+        }
+    }
+    /// `Entity.getSoundSource` of the totem's holder: PLAYERS for this
+    /// client's player and every other player, the mob's own source for a
+    /// mob, PLAYERS for a guest this window doesn't draw as a mob.
+    fn totem_sound_source(&mut self, target: TrackingTarget) -> mod_api::SoundSource {
+        let TrackingTarget::Entity(id) = target else {
+            return mod_api::SoundSource::Players;
+        };
+        match self.mob_index.get(&self.mobs, id as u32) {
+            Some(m) if &*m.kind.id != "minecraft:player" => m.sound_source(),
+            _ => mod_api::SoundSource::Players,
         }
     }
     /// `ClientPacketListener.findTotem`: the first hand's item with
@@ -221,6 +240,67 @@ impl Game<'_> {
         let pose = pose * glam::Mat4::from_scale(glam::Vec3::splat(size));
         self.submit_item_lit(&state, to_world * pose, vertex_light(0xFF), lights, out);
     }
+}
+
+/// `(totem_ready, totem_off_hand)` for the stacks in the acting hand and the off hand: whether either carries
+/// death protection (`protects`), and whether the acting hand does not. The acting hand's answer is asked once and
+/// the off hand's only when it matters.
+fn totem_flags(
+    held: Option<&ItemStack>,
+    offhand: Option<&ItemStack>,
+    protects: impl Fn(&ItemStack) -> bool,
+) -> (bool, bool) {
+    let main = held.is_some_and(&protects);
+    (main || offhand.is_some_and(&protects), !main)
+}
+
+/// What a guest turn's start keeps of [`death_protection_of`]: for each item name, whether the item's default has
+/// the component, valid for the item models it was worked out for (`prototypes`: the memo holds a share of that
+/// table, so the table cannot be written in place while it is kept, and a different table starts the memo over).
+struct ProtectionMemo {
+    prototypes: Option<
+        std::sync::Arc<std::collections::BTreeMap<String, horizon_assets::item_model::Components>>,
+    >,
+    items: Vec<(std::sync::Arc<str>, bool)>,
+}
+
+/// The most items the memo keeps (a kit's few: past it the lookup answers).
+const PROTECTION_MEMO_ITEMS: usize = 32;
+
+thread_local! {
+    static PROTECTION_MEMO: std::cell::RefCell<ProtectionMemo> =
+        const { std::cell::RefCell::new(ProtectionMemo { prototypes: None, items: Vec::new() }) };
+}
+
+/// `death_protection_of(models, &stack.item, Some(stack)).is_some()`. A stack with no patch for the component has
+/// the item's default, which is kept by item name for these models; a patched stack takes the lookup.
+fn protects_memo(models: &horizon_assets::item_model::ItemModels, stack: &ItemStack) -> bool {
+    let lookup = || death_protection_of(models, &stack.item, Some(stack)).is_some();
+    let patched = stack.data().is_some_and(|data| {
+        data.other("minecraft:death_protection").is_some()
+            || data.other("!minecraft:death_protection").is_some()
+    });
+    if patched {
+        return lookup();
+    }
+    PROTECTION_MEMO.with_borrow_mut(|memo| {
+        if !memo
+            .prototypes
+            .as_ref()
+            .is_some_and(|kept| std::sync::Arc::ptr_eq(kept, &models.prototypes))
+        {
+            memo.prototypes = Some(models.prototypes.clone());
+            memo.items.clear();
+        }
+        if let Some((_, yes)) = memo.items.iter().find(|(item, _)| **item == *stack.item) {
+            return *yes;
+        }
+        let yes = lookup();
+        if memo.items.len() < PROTECTION_MEMO_ITEMS {
+            memo.items.push((stack.item.clone(), yes));
+        }
+        yes
+    })
 }
 
 /// The `minecraft:death_protection` component of `item` (of `stack`, when
@@ -302,6 +382,74 @@ mod death_protection_tests {
                 assert_eq!(by_id, expected, "{}", stack.item);
             }
         }
+    }
+
+    /// The kept answer is the lookup's, for stacks that keep, set or remove the component, asked again (kept), and
+    /// after the item models changed (the memo starts over).
+    #[test]
+    fn the_kept_answer_is_the_lookups() {
+        use super::protects_memo;
+        let totem = json!({"death_effects": []});
+        let mut models = ItemModels::default();
+        let prototypes = std::sync::Arc::make_mut(&mut models.prototypes);
+        prototypes.insert(
+            "minecraft:totem_of_undying".into(),
+            [("minecraft:death_protection".to_owned(), totem.clone())].into(),
+        );
+        prototypes.insert("minecraft:diamond_sword".into(), Default::default());
+        let mut patched_sword = ItemStack::new("minecraft:diamond_sword", 1);
+        patched_sword.data_mut().set_other(
+            "minecraft:death_protection",
+            Some(Tag::Compound(Default::default())),
+        );
+        let mut stripped_totem = ItemStack::new("minecraft:totem_of_undying", 1);
+        stripped_totem.data_mut().set_other(
+            "!minecraft:death_protection",
+            Some(Tag::Compound(Default::default())),
+        );
+        let stacks = [
+            ItemStack::new("minecraft:totem_of_undying", 1),
+            ItemStack::new("minecraft:diamond_sword", 1),
+            patched_sword,
+            stripped_totem,
+            ItemStack::new("minecraft:unknown_item", 1),
+        ];
+        let lookup = |models: &ItemModels, stack: &ItemStack| {
+            death_protection_of(models, &stack.item, Some(stack)).is_some()
+        };
+        for round in 0..3 {
+            for stack in &stacks {
+                assert_eq!(
+                    protects_memo(&models, stack),
+                    lookup(&models, stack),
+                    "round {round}: {}",
+                    stack.item
+                );
+            }
+        }
+        // The models change: the sword now carries the component, the totem no longer does.
+        let prototypes = std::sync::Arc::make_mut(&mut models.prototypes);
+        prototypes.insert("minecraft:totem_of_undying".into(), Default::default());
+        prototypes.insert(
+            "minecraft:diamond_sword".into(),
+            [("minecraft:death_protection".to_owned(), totem)].into(),
+        );
+        for stack in &stacks {
+            assert_eq!(
+                protects_memo(&models, stack),
+                lookup(&models, stack),
+                "changed models: {}",
+                stack.item
+            );
+        }
+        assert!(protects_memo(
+            &models,
+            &ItemStack::new("minecraft:diamond_sword", 1)
+        ));
+        assert!(!protects_memo(
+            &models,
+            &ItemStack::new("minecraft:totem_of_undying", 1)
+        ));
     }
 
     /// A server sends the component as wire bytes, not as a saved tag: the
@@ -407,4 +555,45 @@ mod death_protection_tests {
 pub(super) struct Body {
     pub bounds: TrackingBody,
     protector: Option<ItemStack>,
+}
+
+#[cfg(test)]
+mod totem_flags_tests {
+    use super::totem_flags;
+    use horizon_client::items::ItemStack;
+    use std::cell::Cell;
+
+    /// The flags `update_totem_ready` computed before the hands were asked once each.
+    fn reference(
+        held: Option<&ItemStack>,
+        offhand: Option<&ItemStack>,
+        protects: impl Fn(&ItemStack) -> bool,
+    ) -> (bool, bool) {
+        let ready = held.is_some_and(&protects) || offhand.is_some_and(&protects);
+        let off = !held.is_some_and(&protects);
+        (ready, off)
+    }
+
+    #[test]
+    fn the_flags_are_the_old_ones_for_every_pair_of_hands_with_fewer_questions() {
+        let stacks = [
+            None,
+            Some(ItemStack::new("minecraft:totem_of_undying", 1)),
+            Some(ItemStack::new("minecraft:stick", 1)),
+        ];
+        let protects = |s: &ItemStack| &*s.item == "minecraft:totem_of_undying";
+        for held in &stacks {
+            for offhand in &stacks {
+                let asked = Cell::new(0u32);
+                let counted = |s: &ItemStack| {
+                    asked.set(asked.get() + 1);
+                    protects(s)
+                };
+                let new = totem_flags(held.as_ref(), offhand.as_ref(), counted);
+                assert_eq!(new, reference(held.as_ref(), offhand.as_ref(), protects));
+                let hands = u32::from(held.is_some()) + u32::from(offhand.is_some());
+                assert!(asked.get() <= hands, "each hand is asked at most once");
+            }
+        }
+    }
 }

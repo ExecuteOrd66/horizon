@@ -363,6 +363,8 @@ impl Game<'_> {
             });
         } else if let Some(op) = case.get("wake") {
             used.push(self.fixture_wake(origin, op)?);
+        } else if let Some(op) = case.get("use_entity") {
+            used = self.fixture_use_entity(op, &targets)?;
         } else if let Some(op) = case.get("attack") {
             used = self.fixture_attack(op, &targets)?;
         } else if case.get("hopper").is_some() {
@@ -388,10 +390,11 @@ impl Game<'_> {
         }
 
         let mut out = Vec::new();
-        let mut changed: Vec<(i32, i32, i32)> = self.world.block_log.take().unwrap_or_default();
-        changed.sort_unstable();
-        changed.dedup();
-        for p in changed {
+        let mut changed = changed_positions(
+            self.world.block_log.take().unwrap_or_default(),
+            before.keys().copied(),
+        );
+        for p in changed.drain(..) {
             let now = self.world.block(p.0, p.1, p.2).0;
             if before.get(&p).copied().unwrap_or(self.res.facts().air.0) != now {
                 out.push(format!("set {},{},{} {now}", p.0, p.1, p.2));
@@ -512,8 +515,10 @@ impl Game<'_> {
         } else {
             GameMode::Survival
         };
-        let mut player =
-            PlayerMotion::new(self.motion, horizon_core::geometry::Vec3::new(0.0, 0.0, 0.0))?;
+        let mut player = PlayerMotion::new(
+            self.motion,
+            horizon_core::geometry::Vec3::new(0.0, 0.0, 0.0),
+        )?;
         // GameType.updatePlayerAbilities, as a mode change sets it: a creative
         // player's `Abilities.invulnerable` turns the arrow away in `hurtServer`,
         // before `applyItemBlocking` counts the shield as used.
@@ -742,6 +747,79 @@ impl Game<'_> {
         self.player = None;
         self.using = None;
         self.offhand = None;
+        Ok(out)
+    }
+
+    /// A player at the case's `player` position right-clicks the first target
+    /// holding the case's item, sneaking or not, as a guest's interact packet
+    /// reaches `Player.interactOn`: whether the click was taken and the held
+    /// stack, as `VanillaDispenserOracle.useEntity` prints them.
+    fn fixture_use_entity(&mut self, op: &Value, targets: &[Target]) -> Result<Vec<String>> {
+        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
+        self.mode = if op["creative"].as_bool().unwrap_or(false) {
+            GameMode::Creative
+        } else {
+            GameMode::Survival
+        };
+        self.creative = self.mode == GameMode::Creative;
+        let p = &op["player"];
+        let at = horizon_core::geometry::Vec3::new(
+            p[0].as_f64().unwrap_or(0.0),
+            p[1].as_f64().unwrap_or(0.0),
+            p[2].as_f64().unwrap_or(0.0),
+        );
+        self.player = Some(PlayerMotion::new(self.motion, at)?);
+        self.keys.clear();
+        if op["sneaking"].as_bool().unwrap_or(false) {
+            self.keys.insert(KeyCode::ShiftLeft);
+        }
+        self.using = None;
+        self.armor = Default::default();
+        // The used and broken statistics of the held item, as the oracle's
+        // player records every statistic it is awarded.
+        let item = stack.as_ref().map(|s| s.item.clone());
+        let stats_before = item.as_ref().map_or((0, 0), |i| {
+            (self.stats.get("used", i), self.stats.get("broken", i))
+        });
+        self.inventory[self.selected] = stack;
+        self.offhand = None;
+        let Some(&Target::Mob(id)) = targets.first() else {
+            return Err("a use_entity case has a mob target".into());
+        };
+        self.guest_use = Some(super::GuestUse::Entity(
+            super::Hand::Main,
+            super::InteractTarget {
+                id: id as i32,
+                location: [0.0; 3],
+            },
+        ));
+        // The click is a server player's turn: a broken item's sound and crumbs
+        // are its client's (`LivingEntity.breakItem` from the entity event).
+        let acting = self.lan_acting.replace(0);
+        let used = self.use_item_as_player();
+        self.lan_acting = acting;
+        self.guest_equipment_breaks.clear();
+        self.guest_use = None;
+        let consumed = used?.is_some();
+        self.process_level_events()?;
+        let mut out = Vec::new();
+        if let Some(item) = &item {
+            let used = self.stats.get("used", item) - stats_before.0;
+            if used != 0 {
+                out.push(format!("stat {item} minecraft:used {used}"));
+            }
+            let broken = self.stats.get("broken", item) - stats_before.1;
+            if broken != 0 {
+                out.push(format!("stat {item} minecraft:broken {broken}"));
+            }
+        }
+        out.push(format!(
+            "use_entity {} held {}",
+            if consumed { "consumed" } else { "pass" },
+            canon_stack(self.inventory[self.selected].as_ref())
+        ));
+        self.player = None;
+        self.riding = None;
         Ok(out)
     }
 
@@ -1286,6 +1364,7 @@ impl Game<'_> {
         super::living_attributes::collect_equipment(
             &self.motion.attributes,
             world_items!(self),
+            &world_stations!(self).enchantments,
             &mut mob,
         );
         self.mobs.push(mob);
@@ -1312,11 +1391,17 @@ impl Game<'_> {
         let mut line = format!("T {index} ");
         match *target {
             Target::Boat(id) => match self.boats.iter().find(|b| b.id == id) {
-                Some(b) => line.push_str(&b.entity_type()),
+                Some(b) => {
+                    line.push_str(&b.entity_type());
+                    append_container_slots(&mut line, &b.items);
+                }
                 None => line.push_str("removed"),
             },
             Target::Cart(id) => match self.carts.iter().find(|c| c.id == id) {
-                Some(c) => line.push_str(c.kind.id()),
+                Some(c) => {
+                    line.push_str(c.kind.id());
+                    append_container_slots(&mut line, &c.items);
+                }
                 None => line.push_str("removed"),
             },
             Target::Stand(id) => {
@@ -1530,5 +1615,55 @@ impl Game<'_> {
             };
             out.push(line(kind, centre(f.bounds()), [0.0; 3], ""));
         }
+    }
+}
+
+/// Positions to diff against `before`: everything `block_log` recorded plus every initial input
+/// cell so quiet edits without `UPDATE_CLIENTS` (such as sapling stage growth) are compared too.
+fn changed_positions(
+    mut logged: Vec<(i32, i32, i32)>,
+    inputs: impl IntoIterator<Item = (i32, i32, i32)>,
+) -> Vec<(i32, i32, i32)> {
+    logged.extend(inputs);
+    logged.sort_unstable();
+    logged.dedup();
+    logged
+}
+
+/// Appends ` slot<i>=<canon>` for each non-empty container slot, matching
+/// `VanillaDispenserOracle.describe`'s `Container` branch.
+fn append_container_slots(line: &mut String, items: &[Option<ItemStack>]) {
+    for (slot, stack) in items.iter().enumerate() {
+        if let Some(stack) = stack
+            && stack.count > 0
+        {
+            let _ = write!(line, " slot{slot}={}", canon_stack(Some(stack)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_slots_and_quiet_input_cells_appear_in_fixture_summary() {
+        let mut line = "T 0 minecraft:hopper_minecart".to_owned();
+        append_container_slots(
+            &mut line,
+            &[
+                Some(ItemStack::new("minecraft:stone", 3)),
+                None,
+                Some(ItemStack::new("minecraft:dirt", 1)),
+            ],
+        );
+        assert_eq!(
+            line,
+            r#"T 0 minecraft:hopper_minecart slot0={count:3,id:"minecraft:stone"} slot2={count:1,id:"minecraft:dirt"}"#
+        );
+        assert_eq!(
+            changed_positions(vec![(1, 2, 3)], [(0, 64, 0), (1, 2, 3)]),
+            vec![(0, 64, 0), (1, 2, 3)]
+        );
     }
 }

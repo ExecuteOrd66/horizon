@@ -19,13 +19,13 @@ mod anger_tests;
 #[cfg(test)]
 #[path = "persist/completion_tests.rs"]
 mod completion_tests;
-#[path = "persist/passenger_graph.rs"]
-mod passenger_graph;
 #[path = "persist/hurt_by_refs.rs"]
 mod hurt_by_refs;
 #[cfg(test)]
 #[path = "persist/lookup_order_tests.rs"]
 mod lookup_order_tests;
+#[path = "persist/passenger_graph.rs"]
+mod passenger_graph;
 
 use super::{FallingBlock, Game};
 use horizon_client::{
@@ -215,6 +215,9 @@ pub struct EntityMemory {
     /// spawner, a shulker bullet): the value replaces the kind's constructor
     /// default and is never saved.
     pub(super) no_physics: HashMap<u32, bool>,
+    /// The entities a mod kept out of the saves (`entity_set_saved`), by id;
+    /// forgotten with the entity.
+    pub(super) unsaved: HashSet<u32>,
     /// Entities of types Horizon does not simulate, kept per chunk and
     /// written back unchanged.
     unknown: HashMap<(i32, i32), Vec<Tag>>,
@@ -746,13 +749,15 @@ impl Game<'_> {
             self.tick_chunks.wait(key);
         }
         // The saved list is consumed: later saves take the scheduler's ticks.
-        if loaded && let Some(c) = self.world.chunks.get_mut(&key) {
-            let c = Arc::make_mut(c);
-            if let Some(s) = c.saved.as_mut() {
-                let s = Arc::make_mut(s);
-                s.block_ticks.clear();
-                s.fluid_ticks.clear();
-            }
+        if loaded {
+            self.world.chunks.mutate_chunk(key, |c| {
+                let c = Arc::make_mut(c);
+                if let Some(s) = c.saved.as_mut() {
+                    let s = Arc::make_mut(s);
+                    s.block_ticks.clear();
+                    s.fluid_ticks.clear();
+                }
+            });
         }
         // PistonMovingBlockEntity.loadAdditional: blocks saved mid-move carry
         // on moving; later saves take them from the level (arismoko/horizon#3310).
@@ -768,7 +773,7 @@ impl Game<'_> {
         for &(pos, piston) in &pistons {
             self.restore_moving_piston(pos, piston, saved.as_deref());
         }
-        if let Some(c) = self.world.chunks.get_mut(&key) {
+        self.world.chunks.mutate_chunk(key, |c| {
             let c = Arc::make_mut(c);
             if let Some(s) = c.saved.as_mut() {
                 Arc::make_mut(s).block_entities.retain(|tag| {
@@ -776,7 +781,7 @@ impl Game<'_> {
                     !pistons.iter().any(|(p, _)| [p.x, p.y, p.z] == at)
                 });
             }
-        }
+        });
     }
     /// `PistonMovingBlockEntity.loadAdditional`, for a `minecraft:piston`
     /// entity whose block is still a moving piston.
@@ -1021,6 +1026,11 @@ impl Game<'_> {
     ) {
         self.next_entity += 1;
         if let Some(mut a) = entity_nbt::armor_stand_from_nbt(&tag, self.next_entity) {
+            let uuid = with_constructor_uuid(uuid);
+            a.equipment
+                .iter_mut()
+                .flatten()
+                .for_each(|stack| self.clean_stack(stack));
             a.live
                 .retain_supplier(&self.motion.attributes, "minecraft:armor_stand");
             if let Some(state) = transferred {
@@ -1102,7 +1112,10 @@ impl Game<'_> {
     ) {
         self.next_entity += 1;
         if let Some(mut f) = entity_nbt::item_frame_from_nbt(&tag, self.next_entity) {
-            let item = f.item.take();
+            let mut item = f.item.take();
+            if let Some(stack) = item.as_mut() {
+                self.clean_stack(stack);
+            }
             f.set_item(item);
             if let Some(state) = transferred {
                 self.adopt_transferred_entity_state(f.id, state);
@@ -1172,10 +1185,17 @@ impl Game<'_> {
             self.persist.unknown.entry(key).or_default().push(tag);
         }
     }
-
-    /// `Entity.load`: adopt the bounded TAG_LIST_CODEC input as a set.
-    /// Keep that adopted Mob state in the retained compound for commands and saves.
+    /// `Entity.load`: adopt the bounded TAG_LIST_CODEC input as a set
+    /// (`this.tags.clear(); input.read("Tags", TAG_LIST_CODEC).ifPresent(this.tags::addAll)`,
+    /// Entity.java:2230-2231, into the `Set<String> tags` of :286).
+    /// Keep that adopted state in the retained compound for commands and saves.
     pub(in crate::game) fn normalize_loaded_mob_tags(tag: &mut Tag) {
+        Self::normalize_loaded_tags(tag);
+    }
+
+    /// [`Self::normalize_loaded_mob_tags`] for every kind that keeps `Tags`, not
+    /// only a mob: the same `Entity.load` set for a retained raw compound.
+    pub(in crate::game) fn normalize_loaded_tags(tag: &mut Tag) {
         let Tag::Compound(raw) = tag else {
             return;
         };
@@ -1461,6 +1481,11 @@ impl Game<'_> {
     ) -> Option<(Tag, u32, [i32; 4])> {
         let vehicle = vehicle?;
         let root = parent_vehicle_root(vehicle, others, |id| self.vehicle_of(id))?;
+        // A root vehicle a mod kept out of the saves (`entity_set_saved`) is not in the
+        // rider's file either, or it would come back with the player.
+        if self.persist.unsaved.contains(&root) {
+            return None;
+        }
         let entity = self.vehicle_tree_nbt(root)?;
         let attach = self.uuid_for(vehicle);
         Some((root_vehicle_tag(attach, entity), root, attach))
@@ -1589,6 +1614,7 @@ impl Game<'_> {
         self.entity_attachments.remove(&id);
         self.persist.raw.remove(&id);
         self.persist.no_physics.remove(&id);
+        self.persist.unsaved.remove(&id);
     }
     /// Detach a travelling entity without discarding its in-memory attachments.
     pub(super) fn detach_entity(&mut self, id: u32) {
@@ -1606,9 +1632,14 @@ impl Game<'_> {
     }
     /// `Entity.applyEffectsFromBlocks` on a fire-immune entity that is not
     /// burning (`EndCrystal.tick`): the loaded `Fire` is reset to
-    /// `-getFireImmuneTicks()`, which is 0.
+    /// `-getFireImmuneTicks()`, which is 0. Only a crystal that ticked: one in
+    /// an entity-ticking chunk.
     pub(super) fn clear_crystal_fire(&mut self) {
+        let ticking = self.entity_ticking_area();
         for c in &self.crystals {
+            if !ticking(c.position.x.floor() as i32, c.position.z.floor() as i32) {
+                continue;
+            }
             let key = anon_key("minecraft:end_crystal", c.position);
             if let Some((_, Tag::Compound(raw))) = self.persist.anon.get_mut(&key)
                 && let Some(fire) = raw.get_mut(&"Fire".into())
@@ -1647,8 +1678,18 @@ impl Game<'_> {
                 map.insert(key.into(), v.clone());
             }
         }
+        // `Entity.saveWithoutId` writes `TicksFrozen` only while it is positive,
+        // and only a `LivingEntity` thaws, so these entities keep it unchanged.
+        // Read as an int (`NumericTag.intValue`) and written back as one, whatever tag type was loaded.
+        if let Some(ticks) = horizon_client::save::number(tag.get("TicksFrozen"))
+            && ticks as i32 > 0
+        {
+            map.insert("TicksFrozen".into(), Tag::Int(ticks as i32));
+        }
         if !map.is_empty() {
-            self.persist.raw.insert(id, Tag::Compound(map));
+            let mut kept = Tag::Compound(map);
+            Self::normalize_loaded_tags(&mut kept);
+            self.persist.raw.insert(id, kept);
         }
     }
     /// `Entity.isSilent`: mobs model it directly; other entities retain it
@@ -1677,6 +1718,7 @@ impl Game<'_> {
         if let Tag::Compound(c) = &mut tag {
             c.remove(&"Team".into());
         }
+        Self::normalize_loaded_tags(&mut tag);
         self.persist.raw.insert(id, tag);
     }
     /// The UUID entity `id` was loaded with, and the attachments `tag` saved under it.
@@ -1914,16 +1956,53 @@ impl Game<'_> {
         // yet given an id is not a lookup member: its join stands in.
         let mut out: HashMap<(i32, i32), Vec<Tag>> =
             keys.iter().map(|k| (*k, Vec::new())).collect();
+        let orb_entries: HashMap<_, _> = self
+            .orbs
+            .iter()
+            .filter(|orb| keys.contains(&chunk_of(orb.position)))
+            .map(|orb| (orb.join, orb.section_order))
+            .collect();
+        let item_entries: HashMap<_, _> = self
+            .dropped
+            .iter()
+            .filter(|item| keys.contains(&chunk_of(item.position)))
+            .map(|item| (item.join, item.section_order))
+            .collect();
         {
             let admission = self.resident_entities.table.get_mut().admission_order();
-            for (key, mut tags) in roots {
+            for tags in roots.values_mut() {
                 tags.sort_by_cached_key(|(id, join, tag)| {
                     (section_order(tag), admission(*id).unwrap_or(*join))
                 });
-                out.entry(key)
-                    .or_default()
-                    .extend(tags.into_iter().map(|(_, _, tag)| tag));
             }
+        }
+        for (key, mut tags) in roots {
+            // Reorder only the root-orb slots, then the root-item slots, so pickups
+            // preserve section entry order across reload. Passengers are written with
+            // their vehicles.
+            for entries in [&orb_entries, &item_entries] {
+                if entries.is_empty() {
+                    continue;
+                }
+                let mut slots = Vec::new();
+                let mut moved = Vec::new();
+                for (_, join, tag) in &mut tags {
+                    if let Some(&entry) = entries.get(join)
+                        && self.saved_entity_is_root(tag)
+                    {
+                        let order = (section_order(tag), entry);
+                        moved.push((order, std::mem::replace(tag, Tag::End)));
+                        slots.push(tag);
+                    }
+                }
+                moved.sort_by_key(|(order, _)| *order);
+                for (slot, (_, tag)) in slots.into_iter().zip(moved) {
+                    *slot = tag;
+                }
+            }
+            out.entry(key)
+                .or_default()
+                .extend(tags.into_iter().map(|(_, _, tag)| tag));
         }
         for key in keys {
             let unknown = if remove {
@@ -2178,12 +2257,24 @@ impl Game<'_> {
         keys.contains(&chunk_of(o.position)).then(|| {
             let raw = anon_raw(&self.persist, "minecraft:experience_orb", o.position);
             let uuid = saved_uuid(&self.persist, o.id);
-            let tag = with_raw(
+            let mut tag = with_raw(
                 with_raw(entity_nbt::orb_to_nbt(o, uuid), raw.as_ref()),
                 self.persist.raw.get(&o.id),
             );
+            self.save_portal_cooldown(o.id, &mut tag);
             (chunk_of(o.position), tag)
         })
+    }
+    /// `Projectile.addAdditionalSaveData`'s `Owner`: the reference the projectile was loaded
+    /// with, else the UUID of the mob that shot it (a shulker's bullet), which the mob keeps
+    /// for its own save. A player's is left to the callers that write it.
+    pub(in crate::game) fn projectile_owner_uuid(&mut self, i: usize) -> Option<[i32; 4]> {
+        let p = &self.creatures.projectiles[i];
+        match (p.owner_uuid, p.owner) {
+            (Some(uuid), _) => Some(uuid),
+            (None, Some(Who::Mob(id))) => Some(self.uuid_for(id)),
+            _ => None,
+        }
     }
     pub(super) fn save_projectile(
         &mut self,
@@ -2194,6 +2285,8 @@ impl Game<'_> {
         if !keys.contains(&chunk_of(p.position)) || !entity_nbt::saved_with_chunk(p) {
             return None;
         }
+        let owner = self.projectile_owner_uuid(i);
+        let p = &self.creatures.projectiles[i];
         // `ShulkerBullet`'s target, over the UUID bridge: a mob the level has
         // no UUID for writes no `Target` rather than a made-up one.
         let target = match &p.kind {
@@ -2203,7 +2296,6 @@ impl Game<'_> {
             } => self.save_who_uuid(*who),
             _ => None,
         };
-        let owner = p.owner_uuid;
         let raw = anon_raw(&self.persist, p.kind.id(), p.position);
         let uuid = saved_uuid(&self.persist, p.id);
         let in_block = p
@@ -2339,7 +2431,8 @@ impl Game<'_> {
         let a = &self.armor_stands[i];
         keys.contains(&chunk_of(a.position)).then(|| {
             let uuid = self.saved_uuid_or_random(a.id);
-            let tag = entity_nbt::armor_stand_to_nbt(a, uuid, self.persist.raw.get(&a.id));
+            let mut tag = entity_nbt::armor_stand_to_nbt(a, uuid, self.persist.raw.get(&a.id));
+            self.save_portal_cooldown(a.id, &mut tag);
             (chunk_of(a.position), tag)
         })
     }
@@ -5028,102 +5121,6 @@ mod camel_pose_saved_tests {
             }
             game.tick_server(false).unwrap();
         }
-    }
-}
-
-#[cfg(test)]
-mod mob_hurt_cooldown_tests {
-    use super::*;
-    use horizon_client::motion::PlayerMotion;
-
-    fn with_game(test: impl FnOnce(&mut Game<'_>)) {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            game.options.game_dir = Some(
-                std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
-                    .join(format!("h248-{:?}", std::thread::current().id())),
-            );
-            game.build_registries();
-            game.set_allow_commands(true);
-            game.world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            game.block_ticks
-                .add_empty_chunk(ChunkPos::new(0, 0))
-                .unwrap();
-            assert!(game.run_command("forceload add 0 0"));
-            assert!(game.run_command("difficulty normal"));
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)).unwrap());
-            game.load_ticking_neighbourhood(0, 0);
-            game.creative = true;
-            test(game);
-        });
-    }
-    /// The pig with `[I;0,248,0,n]`: its health and its hurt cooldown state
-    /// (`invulnerableTime`, `lastHurt`).
-    fn pig(game: &Game<'_>, n: i32) -> (f32, i32, f32) {
-        let m = game
-            .mobs
-            .iter()
-            .find(|m| game.persist.uuid_of(m.id) == Some([0, 248, 0, n]))
-            .unwrap();
-        (m.health, m.invulnerable, m.last_hurt)
-    }
-    fn summon(game: &mut Game<'_>, n: i32, x: i32) -> String {
-        assert!(game.run_command(&format!(
-            "summon minecraft:pig {x}.5 200 4.5 {{UUID:[I;0,248,0,{n}],NoAI:1b,NoGravity:1b,Silent:1b,PersistenceRequired:1b,attributes:[{{id:\"minecraft:max_health\",base:40.0d}}],Health:40f}}"
-        )));
-        format!("@e[type=minecraft:pig,nbt={{UUID:[I;0,248,0,{n}]}},limit=1]")
-    }
-
-    /// Expected values from the official 26.3 server (LivingEntity.hurtServer):
-    /// inside the cooldown a hit is compared, and lastHurt kept, by its amount
-    /// before armor and Resistance; actuallyHurt reduces only the difference.
-    #[test]
-    #[ignore = "daily"]
-    fn the_hurt_cooldown_compares_the_incoming_damage_before_its_reductions() {
-        with_game(|game| {
-            let full = summon(game, 1, 2);
-            assert!(game.run_command(&format!(
-                "effect give {full} minecraft:resistance 30 4 true"
-            )));
-            let armored = summon(game, 2, 8);
-            assert!(game.run_command(&format!("attribute {armored} minecraft:armor base set 10")));
-            let mut failures = Vec::new();
-            let check = |failures: &mut Vec<String>,
-                         label: &str,
-                         got: (f32, i32, f32),
-                         want: (f32, i32, f32)| {
-                if (got.0 - want.0).abs() >= 1e-4 || got.1 != want.1 || got.2 != want.2 {
-                    failures.push(format!(
-                        "{label}: (health, invulnerable, last_hurt) {got:?}, expected {want:?}"
-                    ));
-                }
-            };
-            // Full Resistance: every hit loses no health.
-            let accepted = game.run_command(&format!("damage {full} 1 minecraft:generic"));
-            check(
-                &mut failures,
-                &format!("full 1 accepted {accepted}"),
-                pig(game, 1),
-                (40.0, 20, 1.0),
-            );
-            let accepted = game.run_command(&format!("damage {full} 2 minecraft:generic"));
-            if !accepted {
-                failures.push("full: the stronger hit 2 was refused".into());
-            }
-            check(&mut failures, "full 2", pig(game, 1), (40.0, 20, 2.0));
-            let accepted = game.run_command(&format!("damage {full} 2 minecraft:generic"));
-            if accepted {
-                failures.push("full: the equal hit 2 was taken".into());
-            }
-            check(&mut failures, "full equal 2", pig(game, 1), (40.0, 20, 2.0));
-            // Armor 10 (cactus is not #bypasses_armor): 4 then 8 deal 2.72 each.
-            assert!(game.run_command(&format!("damage {armored} 4 minecraft:cactus")));
-            check(&mut failures, "armor 4", pig(game, 2), (37.28, 20, 4.0));
-            assert!(game.run_command(&format!("damage {armored} 8 minecraft:cactus")));
-            check(&mut failures, "armor 8", pig(game, 2), (34.56, 20, 8.0));
-            assert!(failures.is_empty(), "hurt cooldown: {failures:#?}");
-        });
     }
 }
 

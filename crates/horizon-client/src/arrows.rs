@@ -121,6 +121,9 @@ pub enum ArrowEvent {
         reaction: BlockReaction,
         /// The arrow's owner (`Projectile.getOwner`), who owns a TNT it primes.
         owner: Option<Who>,
+        /// On a server, the guest (by connection) a `Who::Player` owner means:
+        /// the side that applies the reaction asks their `mayInteract`.
+        guest: Option<u32>,
     },
     /// The SPLASH and PROJECTILE_SHOOT game events.
     SplashEvent,
@@ -190,6 +193,10 @@ pub struct ArrowState {
     /// `piercingIgnoreEntityIds`: the entities a piercing arrow has gone
     /// through (cleared when it sticks in a block).
     pub pierced: Vec<Who>,
+    /// `piercedAndKilledEntities`: what a piercing arrow has killed so far, as
+    /// `KILLED_BY_ARROW` sees it. Made on its first piercing hit, emptied (not
+    /// dropped) when it sticks in a block.
+    pub pierced_and_killed: Option<Vec<crate::advancements::EntityView>>,
     /// `Entity.remainingFireTicks`.
     pub fire_ticks: i32,
     /// The server's shared fire flag, independent of the client-local fire timer.
@@ -289,6 +296,7 @@ impl ArrowState {
             effect_color: -1,
             pierce: 0,
             pierced: Vec::new(),
+            pierced_and_killed: None,
             fire_ticks: 0,
             synced_fire: false,
             fall_distance: 0.0,
@@ -393,6 +401,11 @@ pub struct ArrowScene<'a, 'r> {
     /// The mod hooks a mob-owned arrow asks (`MobWorld::mob_hooks`).
     pub mob_hooks: Option<&'a dyn crate::mobs::MobHooks>,
     pub owners: &'a dyn OwnerLookup,
+    /// `AbstractArrow.canHitEntity`'s `Player.canHarmPlayer` rule.
+    pub can_harm_player: &'a dyn CanHarmPlayer,
+    /// The world border's [minX, minZ, maxX, maxZ], which stops the arrow's
+    /// ray (`clipIncludingBorder`); None: no border.
+    pub border: Option<[f64; 4]>,
 }
 /// `EntityReference.getEntity` for an owner the arrow only knows by UUID.
 pub trait OwnerLookup {
@@ -402,6 +415,18 @@ pub trait OwnerLookup {
 impl OwnerLookup for () {
     fn non_player_entity(&self, _: [i32; 4]) -> bool {
         false
+    }
+}
+/// `AbstractArrow.canHitEntity`'s `Player.canHarmPlayer`: whether an arrow
+/// whose owner and target are both players may strike `who`. Every other
+/// owner/target pair is allowed. `()` allows everyone, as a world with no
+/// teams does.
+pub trait CanHarmPlayer {
+    fn can_harm_player(&self, owner: Option<Who>, who: Who) -> bool;
+}
+impl CanHarmPlayer for () {
+    fn can_harm_player(&self, _: Option<Who>, _: Who) -> bool {
+        true
     }
 }
 impl ArrowScene<'_, '_> {
@@ -472,6 +497,25 @@ impl ArrowScene<'_, '_> {
         });
         let hit = hit.ok().flatten()?;
         Some((hit.location, hit.block, hit.direction.normal()))
+    }
+    /// The arrow's clip with the world border (`CollisionGetter.clipIncludingBorder`
+    /// over [`Self::clip`]): the block hit, or the stop on the border, and
+    /// whether it is the border's (`BlockHitResult.isWorldBorderHit`).
+    fn clip_including_border(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        ignored: Option<BlockPos>,
+    ) -> (Option<(Vec3, BlockPos, [i32; 3])>, bool) {
+        let hit = self.clip(from, to, ignored);
+        let end = hit.map_or(to, |h| h.0);
+        match self
+            .border
+            .and_then(|bounds| crate::projectiles::border_stop(from, end, bounds))
+        {
+            Some(stop) => (Some((stop.at, stop.block, stop.face.normal())), true),
+            None => (hit, false),
+        }
     }
     /// `CollisionGetter.noCollision(null, box)` over blocks.
     pub fn no_block_collision(&self, b: Aabb) -> bool {
@@ -985,7 +1029,7 @@ impl Ticker<'_, '_, '_, '_> {
             .st
             .canceled_impact_inside
             .then(|| self.block_position());
-        let block = self.scene.clip(from, to, ignored);
+        let (block, border_hit) = self.scene.clip_including_border(from, to, ignored);
         let end = block.map_or(to, |b| b.0);
         // findHitEntities: ProjectileUtil.computeMargin and the search box.
         let margin = f64::from(((self.p.age as i32 - 2) as f32 / 20.0).clamp(0.0, 0.3));
@@ -995,8 +1039,13 @@ impl Ticker<'_, '_, '_, '_> {
         let mut best: Option<(Who, Vec3, f64)> = None;
         // ThrownTrident.findHitEntity: none once it has dealt damage.
         let targets = if self.st.dealt_damage { &[] } else { targets };
+        let scene = self.scene;
         for (who, b) in targets {
-            if Some(*who) == self.p.collision_owner() && !self.p.left_owner || !b.intersects(area) {
+            if !b.intersects(area)
+                || !self.p.can_hit_entity(*who, |owner, target| {
+                    scene.can_harm_player.can_harm_player(owner, target)
+                })
+            {
                 continue;
             }
             // canHitEntity: not an entity a piercing arrow has gone through.
@@ -1024,6 +1073,7 @@ impl Ticker<'_, '_, '_, '_> {
             // AbstractArrow.onHitEntity: past pierce level + 1 entities the
             // arrow is discarded before it hurts the next one.
             if (self.st.pierce as i8) > 0 {
+                self.st.pierced_and_killed.get_or_insert_with(Vec::new);
                 if self.st.pierced.len() > usize::from(self.st.pierce) {
                     self.st.removed = true;
                     return Hit::None;
@@ -1036,6 +1086,10 @@ impl Ticker<'_, '_, '_, '_> {
             return Hit::None;
         };
         if self.st.removed {
+            return Hit::None;
+        }
+        if border_hit {
+            self.border_bounce();
             return Hit::None;
         }
         let state = self.scene.block(pos);
@@ -1106,6 +1160,21 @@ impl Ticker<'_, '_, '_, '_> {
         self.p.velocity = Vec3::new(v.x * (-0.02 * 0.5), v.y * (-0.2 * 0.5), v.z * (-0.02 * 0.5));
         self.p.yaw += rotation;
     }
+    /// The world border's branch of `Projectile.hitTargetOrDeflectSelf`
+    /// (`AbstractArrow.shouldBounceOnWorldBorder`): `deflect(REVERSE, 0.2)`
+    /// and no `onHit`, so the arrow neither sticks nor sounds. `deflect` turns
+    /// nothing on a client, which only stops the arrow on the border.
+    fn border_bounce(&mut self) {
+        if self.client {
+            return;
+        }
+        // `this.owner` hands the deflection the same owner back, a vehicle too.
+        let owner = (self.p.owner, self.p.owner_uuid, self.p.guest);
+        let vehicle = self.p.owner_vehicle;
+        self.p
+            .deflect(crate::projectiles::Turn::Reverse, [0.2; 3], owner, false);
+        self.p.owner_vehicle = vehicle;
+    }
     /// `onHitEntity` when the entity took no damage: `deflect(REVERSE, 0.2)`,
     /// a half turn give or take ten degrees at a tenth of the speed; one
     /// left almost still drops its pickup (ALLOWED) and is discarded.
@@ -1132,6 +1201,7 @@ impl Ticker<'_, '_, '_, '_> {
                 pos,
                 reaction,
                 owner: self.p.owner,
+                guest: self.p.guest,
             });
         }
         let v = self.p.velocity;
@@ -1150,9 +1220,14 @@ impl Ticker<'_, '_, '_, '_> {
         self.p.set_critical(false);
         self.st.pierce = 0;
         self.st.pierced.clear();
+        if let Some(killed) = &mut self.st.pierced_and_killed {
+            killed.clear();
+        }
     }
     /// `Projectile.mayInteract`: a mob's arrows need `mob_griefing`, or a
     /// mod's yes for the owner (NeoForge's `canEntityGrief(level, owner)`).
+    /// A player's (`ServerPlayer.mayInteract`: spawn protection and the world
+    /// border) is asked where the event lands, which knows the player.
     fn may_interact(&self) -> bool {
         match self.p.owner {
             Some(Who::Mob(owner)) => match self.scene.mob_hooks {

@@ -40,6 +40,9 @@ pub struct LiveFeatures {
     bone_meal: Vec<Vec<String>>,
     /// Temperature settings per biome (`Biome.getTemperature`).
     temperatures: Vec<super::biome_temperature::BiomeTemperatureSettings>,
+    /// `Biome.shouldFreeze` / `shouldSnow`'s block sets; None when the
+    /// registry lacks water, lava or snow.
+    weather: Option<super::biome_weather::BiomeWeatherBindings>,
 }
 
 fn resource(message: impl Into<String>) -> GeneratorError {
@@ -206,8 +209,10 @@ impl LiveFeatures {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let weather = super::biome_weather::BiomeWeatherBindings::new(&bindings).ok();
         Ok(Some(Self {
             temperatures,
+            weather,
             data: data.clone(),
             catalog,
             bindings,
@@ -440,6 +445,10 @@ impl LiveFeatures {
     ) -> Option<super::biome_temperature::BiomeTemperatureSettings> {
         self.temperatures.get(biome.0 as usize).copied()
     }
+    /// The block sets `Biome.shouldFreeze` and `shouldSnow` test.
+    pub fn biome_weather(&self) -> Option<&super::biome_weather::BiomeWeatherBindings> {
+        self.weather.as_ref()
+    }
     /// Whether the named biome is in a biome tag (`minecraft:...`).
     pub fn biome_in_tag(&self, biome: &str, tag: &str) -> bool {
         self.data
@@ -450,6 +459,13 @@ impl LiveFeatures {
     /// A block tag's members in registry tag order (for `getRandomElementOf`).
     pub fn block_tag_entries(&self, tag: &str) -> &[String] {
         self.data.block_tags.get(tag).map_or(&[], Vec::as_slice)
+    }
+    /// Whether the block named `block` is in the block tag `tag` (`minecraft:...`); a tag
+    /// the world has none of holds nothing.
+    pub fn block_tag_contains(&self, tag: &str, block: &str) -> bool {
+        self.block_tag_entries(tag)
+            .iter()
+            .any(|member| member == block)
     }
     /// `BiomeGenerationSettings.getBoneMealFeatures` of a biome.
     pub fn bone_meal_features(&self, biome: BiomeId) -> &[String] {

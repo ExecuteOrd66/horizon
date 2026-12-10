@@ -88,7 +88,10 @@ impl Game<'_> {
             state.session.reputation = self.villager_reputation_of(id, uuid);
             state.session.update_special_prices();
         }
-        if let Some(mob) = state.mob.and_then(|id| self.mobs.iter_mut().find(|m| m.id == id)) {
+        if let Some(mob) = state
+            .mob
+            .and_then(|id| self.mobs.iter_mut().find(|m| m.id == id))
+        {
             mob.extra.trade.get_or_insert_default().offers = state.session.offers.clone();
         }
         let title = self.merchant_display_name(&state);
@@ -307,6 +310,7 @@ impl Game<'_> {
             brewing: &self.stations().brewing,
             banners: &self.stations().banners,
             station_recipes: &self.stations().recipes,
+            stonecutting: None,
             enchantments: &self.stations().enchantments,
             names: &self.pack.names,
             trade: Some(&trade_env),
@@ -363,11 +367,7 @@ impl Game<'_> {
         let opaque = gm
             .merchant
             .mob
-            .and_then(|id| self.mobs.iter().find(|m| m.id == id))
-            .is_some_and(|m| {
-                m.species() == horizon_client::mobs::Species::Villager
-                    && m.extra.profession.index().is_none()
-            });
+            .is_some_and(|id| self.lan_merchant_opaque(id));
         let offers_refreshed = session
             .events
             .iter()
@@ -403,6 +403,19 @@ impl Game<'_> {
             host.play.entry(conn).or_default().merchant = Some(gm);
         }
         true
+    }
+    /// A villager whose profession doesn't resolve in the world's table (a saved
+    /// id no loaded mod provides): its trades aren't applied, as the host's own
+    /// `merchant_apply` path refuses them. A mod-registered profession resolves.
+    pub(super) fn lan_merchant_opaque(&self, id: u32) -> bool {
+        self.mobs.iter().find(|m| m.id == id).is_some_and(|m| {
+            m.species() == horizon_client::mobs::Species::Villager
+                && self
+                    .stations()
+                    .professions
+                    .state_index(&m.extra.profession)
+                    .is_none()
+        })
     }
     /// Close an open merchant whose profession became unresolved, returning inputs.
     pub(super) fn close_opaque_merchant(&mut self, id: u32) {
@@ -497,7 +510,9 @@ impl Game<'_> {
         true
     }
     /// `Merchant.stillValid` for a trader: it is alive and the guest is within
-    /// the entity interaction range plus 4 of its box.
+    /// the entity interaction range plus 4 of its box. A villager's profession
+    /// must resolve in the world's table: vanilla's, none, or one a mod
+    /// registered (an unknown saved id closes the screen).
     pub(super) fn lan_merchant_valid(
         &self,
         g: &horizon_client::lan::guest::Guest,
@@ -506,7 +521,11 @@ impl Game<'_> {
         self.mobs.iter().find(|m| m.id == id).is_some_and(|m| {
             m.alive()
                 && (m.species() != horizon_client::mobs::Species::Villager
-                    || m.extra.profession.index().is_some())
+                    || self
+                        .stations()
+                        .professions
+                        .state_index(&m.extra.profession)
+                        .is_some())
                 && guest_within_entity_range(g, &m.bounds(), 4.0)
         })
     }
@@ -571,7 +590,12 @@ impl Game<'_> {
                         .iter()
                         .find(|g| g.conn == conn && host.hub.here(g))
                 })
-                .map(|g| (uuid_words(g.uuid), g.effects.amplifier("hero_of_the_village")))
+                .map(|g| {
+                    (
+                        uuid_words(g.uuid),
+                        g.effects.amplifier("hero_of_the_village"),
+                    )
+                })
             else {
                 continue;
             };

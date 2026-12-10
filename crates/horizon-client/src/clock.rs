@@ -408,10 +408,24 @@ impl FixedStep {
         let ticks = self.timer.advance_game_time(now_ms, |_| target_millis);
         ticks.clamp(0, 10) as u32
     }
+    /// Install the fixed clock's interpolation phase without re-quantizing its time or
+    /// capping the number of ticks. Keep the wall-clock timer's baseline current too.
+    pub fn advance_set(&mut self, sim: std::time::Duration, ticks: u32, partial: f32) -> u32 {
+        self.now += sim;
+        self.timer.last_ms = self.now_ms();
+        self.timer.delta_ticks = ticks as f32 + partial - self.timer.delta_tick_residual;
+        self.timer.delta_tick_residual = partial;
+        self.timer.paused_delta_tick_residual = partial;
+        ticks
+    }
     /// Restart pacing from now (after loading, so no backlog replays).
     pub fn reset(&mut self) {
         self.timer = Timer::new(20.0, self.now_ms());
         self.timer.update_pause_state(self.pause);
+    }
+    /// `DeltaTracker.getGameTimeDeltaTicks` for the frame the game is drawing.
+    pub fn game_time_delta_ticks(&self) -> f32 {
+        self.timer.game_time_delta_ticks()
     }
     /// The partial tick for interpolation (`getGameTimeDeltaPartialTick(false)`).
     pub fn fraction(&self) -> f64 {
@@ -644,6 +658,18 @@ mod tests {
     }
 
     #[test]
+    fn a_fixed_frame_sets_exact_time_and_interpolation_past_the_wall_clock_cap() {
+        let mut clock = FixedStep::client();
+        let elapsed = std::time::Duration::from_nanos(625_000_321);
+        let partial = 0.500_006_44;
+        assert_eq!(clock.advance_set(elapsed, 12, partial), 12);
+        assert_eq!(clock.now, elapsed);
+        assert_eq!(clock.window_fraction(), partial);
+        assert_eq!(clock.advance(std::time::Duration::ZERO, 50.0), 0);
+        assert_eq!(clock.window_fraction(), partial);
+    }
+
+    #[test]
     fn a_finished_sprint_restores_freeze_before_the_next_world_tick() {
         for was_frozen in [false, true] {
             let mut clock = FixedStep::default();
@@ -764,5 +790,24 @@ mod tests {
             10,
             "the integrated loop runs at the rate"
         );
+    }
+
+    /// While a window is hidden, the loop's own frames keep coming at the
+    /// limiter's pace (`FramerateLimitTracker`'s 10 when minimised): the ticks
+    /// stay even, and returning to the window has no backlog to burst into one
+    /// frame's move packets (#16735's kick for running too fast).
+    #[test]
+    fn paced_frames_while_hidden_keep_the_tick_stream_even() {
+        let mut clock = FixedStep::default();
+        let mut total = 0u32;
+        let mut widest = 0u32;
+        // Five seconds of minimised play: a 10 FPS frame every 100 ms.
+        for _ in 0..50 {
+            let got = clock.advance(std::time::Duration::from_millis(100), 50.0);
+            widest = widest.max(got);
+            total += got;
+        }
+        assert_eq!(total, 100, "five seconds at 20 ticks a second");
+        assert_eq!(widest, 2, "a paced frame never bursts the backlog");
     }
 }

@@ -253,6 +253,7 @@ pub(super) fn emit<'a>(
                 name == "cancel" && ty.to_token_stream().to_string() == "& mut bool"
             });
         let cancel_out = if collect_cancel { Some("cancel") } else { out };
+        let sticky_cancel = name == "registered_player_command";
         let result = if collect_cancel {
             " -> Flow".to_owned()
         } else if let Some((_, ty)) = &output {
@@ -516,7 +517,13 @@ pub(super) fn emit<'a>(
                     "{name}: a cancel hook's event has its own `cancelled` field"
                 ));
             }
-            fields.push_str("/// Whether the event is cancelled: by the game or an earlier listener, or by this one\n/// setting it. Only a listener that receives cancelled events (`#[listener(receive_cancelled)]`)\n/// sees `true`, and setting it back to `false` lets the game's behaviour run.\npub cancelled: bool,\n");
+            fields.push_str("/// Whether the event is cancelled: by the game or an earlier listener, or by this one\n/// setting it. Only a listener that receives cancelled events (`#[listener(receive_cancelled)]`)\n");
+            fields.push_str(if sticky_cancel {
+                "/// sees `true`. Once handled, the command skips ordinary parsing even if a later listener clears this field.\n"
+            } else {
+                "/// sees `true`, and setting it back to `false` lets the game's behaviour run.\n"
+            });
+            fields.push_str("pub cancelled: bool,\n");
             inits.push(format!("cancelled: *{}", cancel_out.unwrap()));
         }
         if let Some((name, ty)) = output.as_ref().filter(|_| contract != Contract::Collect) {
@@ -925,6 +932,14 @@ pub(super) fn emit<'a>(
             let cancel = format!(
                 "if matches!({mod_item}.{name}({invoke}), Flow::Cancel) {{ {event}.cancelled = true; }}"
             );
+            // The raw player-command hook can already have executed the command.
+            let cancel = if sticky_cancel {
+                format!(
+                    "let __was_cancelled = {event}.cancelled; {cancel} {event}.cancelled |= __was_cancelled;"
+                )
+            } else {
+                cancel
+            };
             if stack_after.is_empty() {
                 cancel
             } else {
@@ -938,10 +953,19 @@ pub(super) fn emit<'a>(
                     "for (mod_id, {mod_item}) in super::entered_with_id(HookId::{hook_id}, \"{name}\") {{ let mut local = Vec::new(); {{ let mut {event} = {event_type} {{ {name}: &mut local }}; {mod_item}.{name}(context, &mut {event}); }} for declaration in &mut local {{ if let Err(reason) = super::parts::own_declaration(mod_id, declaration) {{ context.refuse_declaration(reason); }} }} {event}.{name}.extend(local); }}"
                 ),
             ),
-            None if name == "setting_changed" => (
+            // The one mod the hook names (its `owner` argument) is the only one told.
+            None if matches!(name, "setting_changed" | "http_response") => (
                 String::new(),
                 format!(
-                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.mod_id {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
+                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.{field} {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
+                    call(&mod_item, "break"),
+                    field = hook.owner.as_deref().unwrap_or("mod_id"),
+                ),
+            ),
+            None if name == "apply_effect_tick" => (
+                String::new(),
+                format!(
+                    "{{ let __owner = super::effect_owner({event}.effect); let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if let Some(expected) = __owner && owner.id != expected {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
                     call(&mod_item, "break"),
                 ),
             ),
@@ -961,7 +985,10 @@ pub(super) fn emit<'a>(
             ),
             None => (
                 String::new(),
-                format!("for {binding} in {each} {{ {} }}", call(&mod_item, "break")),
+                format!(
+                    "for {binding} in {each} {{ if super::contain_listener_refusal(|| {{ {} false }}) {{ break; }} }}",
+                    call(&mod_item, "return true")
+                ),
             ),
             Some((_, lookup)) => (
                 // The parts are looked up first: the key may be moved into the event. A worldgen
@@ -2267,6 +2294,7 @@ fn main() {{ game::run(std::env::args_os().nth(1).unwrap().into()); }}
 struct Gatherer {{ pushes: &'static [u32] }}
 static MODS: [(&str, Gatherer); 3] = [("a", Gatherer {{ pushes: &[1, 2] }}), ("quiet", Gatherer {{ pushes: &[] }}), ("b", Gatherer {{ pushes: &[3] }})];
 fn listened(_: generated::HookId) -> bool {{ true }}
+fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {{ f() }}
 fn entered_with_id(_: generated::HookId, _: &str) -> impl Iterator<Item = (&'static str, &'static Gatherer)> {{ MODS.iter().map(|(id, m)| (*id, m)) }}
 impl Gatherer {{ fn gather(&self, _: &mut dyn generated::ServerHost, event: &mut generated::GatherEvent<'_>) {{ assert!(event.entries.is_empty()); event.entries.extend(self.pushes); }} }}
 mod generated {{

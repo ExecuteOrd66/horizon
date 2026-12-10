@@ -1541,6 +1541,7 @@ impl Def {
             climber: matches!(s, S::Spider | S::CaveSpider),
             lava_walker: s == S::Strider,
             powder_snow_walkable: false,
+            no_anger_from_wind_charge: false,
             omnidirectional: matches!(s, S::Bee | S::Parrot),
             fire_immune: fire_immune
                 || matches!(
@@ -1554,22 +1555,10 @@ impl Def {
                         | S::Zoglin
                         | S::Wither
                 ),
-            // The `burn_in_daylight` entity type tag.
-            burns_in_day: matches!(
-                s,
-                S::Zombie
-                    | S::ZombieHorse
-                    | S::Drowned
-                    | S::ZombieVillager
-                    | S::Skeleton
-                    | S::Stray
-                    | S::Bogged
-                    | S::WitherSkeleton
-                    | S::Phantom
-                    | S::ZombieNautilus
-            ),
             undead,
-            // `#can_breathe_under_water`. Not the dolphin: it holds its breath
+            // `#can_breathe_under_water` as the game ships it, for resources
+            // without the tag file: the loaded tag decides
+            // (`ai::type_breathes_under_water`). Not the dolphin: it holds its breath
             // (4800 ticks) and surfaces for air; nor the iron golem, which keeps
             // its air through its own `decreaseAirSupply` (`ai.rs`).
             breathes_water: (aquatic && s != S::Dolphin)
@@ -1653,6 +1642,9 @@ impl Def {
             S::Chicken => "chicken_food",
             S::Rabbit => "rabbit_food",
             S::Horse | S::Donkey | S::Mule => "horse_food",
+            // ZombieHorse.isFood: the red mushroom alone, which is also what
+            // tempts it (`ZombieHorse.addBehaviourGoals`).
+            S::ZombieHorse => "zombie_horse_food",
             S::Llama | S::TraderLlama => "llama_food",
             S::Goat => "goat_food",
             S::Sniffer => "sniffer_food",

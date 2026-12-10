@@ -169,7 +169,7 @@ impl Game<'_> {
     /// A non-mob kind's saved invulnerability (arismoko/horizon#916), the one parse of its
     /// entity data: the `Invulnerable` flag and the `invulnerable_time`
     /// window. `(false, 0)` where its data has neither.
-    fn saved_invulnerability(&self, id: u32) -> (bool, i32) {
+    pub(in crate::game) fn saved_invulnerability(&self, id: u32) -> (bool, i32) {
         use horizon_core::nbt::{JavaString, Tag};
         use std::sync::LazyLock;
         // The two keys, built once: a `JavaString` is UTF-16 in a `Vec`, and building one per
@@ -318,7 +318,15 @@ impl Game<'_> {
             &self.health_resources.damage,
             damage_type,
         ));
-        let vanilla = mob.refuses_damage(&source);
+        // LivingEntity.isInvulnerableTo's EnchantmentHelper.isImmuneToDamage. A query only
+        // reads the level, so a requirement's draw comes from a copy of its random.
+        let vanilla = mob.refuses_damage(&source)
+            || mob.immune_by_enchantment(
+                world_items!(self),
+                &source,
+                &horizon_client::health::NO_ATTACK,
+                &mut self.world.random.clone(),
+            );
         horizon_client::health::query_invulnerability(
             &self.world,
             self.pack.assets.registry,
@@ -956,9 +964,23 @@ mod tests {
         use horizon_core::nbt::Tag;
         super::super::native_entity_refs::tests::with_game(|game| {
             let shapes: Vec<Option<Tag>> = {
-                let mut v = vec![None, Some(Tag::Int(3)), Some(Tag::Compound(Default::default()))];
-                for flag in [None, Some(Tag::Byte(1)), Some(Tag::Byte(0)), Some(Tag::Int(1))] {
-                    for window in [None, Some(Tag::Int(7)), Some(Tag::Int(-2)), Some(Tag::Byte(5))] {
+                let mut v = vec![
+                    None,
+                    Some(Tag::Int(3)),
+                    Some(Tag::Compound(Default::default())),
+                ];
+                for flag in [
+                    None,
+                    Some(Tag::Byte(1)),
+                    Some(Tag::Byte(0)),
+                    Some(Tag::Int(1)),
+                ] {
+                    for window in [
+                        None,
+                        Some(Tag::Int(7)),
+                        Some(Tag::Int(-2)),
+                        Some(Tag::Byte(5)),
+                    ] {
                         let mut map = std::collections::BTreeMap::new();
                         if let Some(f) = &flag {
                             map.insert("Invulnerable".into(), f.clone());
@@ -1153,6 +1175,22 @@ mod tests {
             game.creative = true;
             assert!(game.punch_armor_stand(0));
             assert_eq!(game.armor_stands.len(), 0);
+        });
+    }
+
+    /// `ArmorStand.hurtServer` refuses an invisible stand's hit outright: even
+    /// a creative player's punch, which would break a visible one, leaves it.
+    #[test]
+    #[ignore = "daily"]
+    fn an_invisible_stand_refuses_even_a_creative_punch() {
+        use horizon_client::entities::ArmorStand;
+        with_game(|game| {
+            let mut stand = ArmorStand::new(15, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            stand.invisible = true;
+            game.armor_stands.push(stand);
+            game.creative = true;
+            assert!(!game.punch_armor_stand(0));
+            assert_eq!(game.armor_stands.len(), 1, "still standing");
         });
     }
 

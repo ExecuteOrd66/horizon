@@ -1,6 +1,7 @@
 //! The block phases of a level's tick (`ServerLevel.tick`): scheduled ticks, random ticks in the
 //! chunks the tickets simulate, block events and moving pistons (`tick_blocks`).
 use super::*;
+use horizon_core::jmath::Floor;
 
 impl Game<'_> {
     /// ServerLevel.tick block phases: scheduled ticks, random ticks in the
@@ -26,8 +27,6 @@ impl Game<'_> {
         self.sync_tick_chunks();
         self.start_ticking_chunks();
         laps.lap("tb_tickets");
-        self.random_tick_chunks(&mut scratch.ticking);
-        laps.lap("tb_chunks");
         // Entity.checkInsideBlocks for the plates, tripwires, detector rails and
         // buttons under the players (the host and the LAN guests), the minecarts
         // and the arrows (the mobs and other entities are added in `with_level`
@@ -55,9 +54,9 @@ impl Game<'_> {
             }))
             .chain(guests);
         for (lo, hi) in boxes {
-            for x in (lo[0] + 1e-7).floor() as i32..=(hi[0] - 1e-7).floor() as i32 {
-                for y in (lo[1] + 1e-7).floor() as i32..=(hi[1] - 1e-7).floor() as i32 {
-                    for z in (lo[2] + 1e-7).floor() as i32..=(hi[2] - 1e-7).floor() as i32 {
+            for x in (lo[0] + 1e-7).floor_i32()..=(hi[0] - 1e-7).floor_i32() {
+                for y in (lo[1] + 1e-7).floor_i32()..=(hi[1] - 1e-7).floor_i32() {
+                    for z in (lo[2] + 1e-7).floor_i32()..=(hi[2] - 1e-7).floor_i32() {
                         scratch.inside.push(BlockPos::new(x, y, z));
                     }
                 }
@@ -112,7 +111,7 @@ impl Game<'_> {
                 if !e.is_removed()
                     && e.is_alive()
                     && e.sweeps_blocks_inside()
-                    && entity_ticking(at.x.floor() as i32, at.z.floor() as i32)
+                    && entity_ticking(at.x.floor_i32(), at.z.floor_i32())
                 {
                     let b = e.bounds();
                     standing_feet(
@@ -130,7 +129,7 @@ impl Game<'_> {
                 let at = t.position;
                 if !t.is_removed()
                     && t.is_alive()
-                    && entity_ticking(at.x.floor() as i32, at.z.floor() as i32)
+                    && entity_ticking(at.x.floor_i32(), at.z.floor_i32())
                 {
                     let b = t.bounds();
                     standing_feet(
@@ -144,7 +143,7 @@ impl Game<'_> {
         }
         for c in &self.carts {
             let at = c.position;
-            if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
+            if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
                 standing_feet(&mut scratch.standing, [at.x, at.y, at.z], c.on_ground, 0.49);
             }
         }
@@ -154,9 +153,9 @@ impl Game<'_> {
             scratch.boat_cells.clear();
             for bounds in level.boat_trigger_boxes() {
                 let (lo, hi) = (bounds.min_position(), bounds.max_position());
-                for x in (lo.x + 1e-7).floor() as i32..=(hi.x - 1e-7).floor() as i32 {
-                    for y in (lo.y + 1e-7).floor() as i32..=(hi.y - 1e-7).floor() as i32 {
-                        for z in (lo.z + 1e-7).floor() as i32..=(hi.z - 1e-7).floor() as i32 {
+                for x in (lo.x + 1e-7).floor_i32()..=(hi.x - 1e-7).floor_i32() {
+                    for y in (lo.y + 1e-7).floor_i32()..=(hi.y - 1e-7).floor_i32() {
+                        for z in (lo.z + 1e-7).floor_i32()..=(hi.z - 1e-7).floor_i32() {
                             scratch.boat_cells.push(BlockPos::new(x, y, z));
                         }
                     }
@@ -170,9 +169,9 @@ impl Game<'_> {
             use entity::{Entity as _, for_each_entity};
             let mut touch = |bounds: Aabb| {
                 let (lo, hi) = (bounds.min_position(), bounds.max_position());
-                for x in (lo.x + 1e-7).floor() as i32..=(hi.x - 1e-7).floor() as i32 {
-                    for y in (lo.y + 1e-7).floor() as i32..=(hi.y - 1e-7).floor() as i32 {
-                        for z in (lo.z + 1e-7).floor() as i32..=(hi.z - 1e-7).floor() as i32 {
+                for x in (lo.x + 1e-7).floor_i32()..=(hi.x - 1e-7).floor_i32() {
+                    for y in (lo.y + 1e-7).floor_i32()..=(hi.y - 1e-7).floor_i32() {
+                        for z in (lo.z + 1e-7).floor_i32()..=(hi.z - 1e-7).floor_i32() {
                             scratch.touched.push(BlockPos::new(x, y, z));
                         }
                     }
@@ -181,7 +180,7 @@ impl Game<'_> {
             for_each_entity!(level.entities(), entity => {
                 if entity.triggers_blocks() && entity.sweeps_blocks_inside() {
                     let at = entity.position();
-                    if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
+                    if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
                         touch(entity.bounds());
                     }
                 }
@@ -287,62 +286,81 @@ impl Game<'_> {
             }
         }
         horizon_threads::work::clear_work();
-        self.with_level(|b, level, ticks| {
-            // The masks the random ticks will read, built on helper threads first while the
-            // parallel tick is on (`HORIZON_PARALLEL_TICK`): the draws and ticks don't depend on them.
-            if !debug && horizon_client::parallel::lanes() > 1 {
-                horizon_client::spans::time("random_tick_masks", || {
-                    let chunks = &level.world.chunks;
-                    level.random_tick_sections.prepare_masks(
-                        &scratch.ticking,
-                        |key| chunks.get(&key).cloned(),
-                        level.facts,
-                        &|id| b.random_tick_candidate(BlockStateId(id)),
-                    );
-                });
-            }
-            horizon_client::spans::time("random_ticks", || {
-                for (x, z) in scratch.ticking.drain(..).filter(|_| !debug) {
-                    // The last answer, asked from Y `from` at a world revision:
-                    // the next ticking section. It stands for a later Y up to
-                    // that section's until a block changes; the mask itself is
-                    // retained by tick_chunk_random_masked between callback asks.
-                    let mut last: Option<(u64, i32, Option<i32>)> = None;
-                    let pos = horizon_core::position::ChunkPos::new(x, z);
-                    b.tick_chunk_random_masked(level, ticks, pos, |level, from| {
-                        let revision = level.world.revision;
-                        let stands = last.as_ref().is_some_and(|(r, f, next_y)| {
-                            *r == revision && *f <= from && next_y.is_none_or(|y| from <= y)
-                        });
-                        if stands {
-                            return last.as_ref().and_then(|(_, _, next_y)| {
-                                next_y.map(|y| (y, RandomTickMaskUpdate::Keep))
-                            });
-                        }
-                        let next = level.world.chunks.get(&(x, z)).and_then(|chunk| {
-                            level.random_tick_sections.next_masked(
-                                (x, z),
-                                chunk,
-                                level.facts,
-                                |id| b.random_tick_candidate(BlockStateId(id)),
-                                from,
-                            )
-                        });
-                        let next_y = next.as_ref().map(|(y, _)| *y);
-                        last = Some((revision, from, next_y));
-                        next.map(|(y, mask)| (y, RandomTickMaskUpdate::Replace(Some(mask))))
+        // Read `RANDOM_TICK_SPEED` after scheduled ticks so any callback fired during
+        // `tick_scheduled()` (e.g. a sniffer egg hatch listener) that raises it from 0
+        // still takes effect on this tick.
+        let random_ticks_on = !debug
+            && self
+                .ui
+                .rules
+                .int_at(horizon_client::gamerules::vanilla::RANDOM_TICK_SPEED)
+                > 0;
+        if random_ticks_on {
+            self.random_tick_chunks(&mut scratch.ticking);
+        } else {
+            scratch.ticking.clear();
+        }
+        laps.lap("tb_chunks");
+        if random_ticks_on && !scratch.ticking.is_empty() {
+            self.with_level(|b, level, ticks| {
+                // The masks the random ticks will read, built on helper threads first while the
+                // parallel tick is on (`HORIZON_PARALLEL_TICK`): the draws and ticks don't depend on them.
+                if horizon_client::parallel::lanes() > 1 {
+                    horizon_client::spans::time("random_tick_masks", || {
+                        let chunks = &level.world.chunks;
+                        level.random_tick_sections.prepare_masks(
+                            &scratch.ticking,
+                            |key| chunks.get(&key).cloned(),
+                            level.facts,
+                            &|id| b.random_tick_candidate(BlockStateId(id)),
+                        );
                     });
                 }
+                horizon_client::spans::time("random_ticks", || {
+                    for (x, z) in scratch.ticking.drain(..) {
+                        // The last answer, asked from Y `from` at a world revision:
+                        // the next ticking section. It stands for a later Y up to
+                        // that section's until a block changes; the mask itself is
+                        // retained by tick_chunk_random_masked between callback asks.
+                        let mut last: Option<(u64, i32, Option<i32>)> = None;
+                        let pos = horizon_core::position::ChunkPos::new(x, z);
+                        b.tick_chunk_random_masked(level, ticks, pos, |level, from| {
+                            let revision = level.world.revision;
+                            let stands = last.as_ref().is_some_and(|(r, f, next_y)| {
+                                *r == revision && *f <= from && next_y.is_none_or(|y| from <= y)
+                            });
+                            if stands {
+                                return last.as_ref().and_then(|(_, _, next_y)| {
+                                    next_y.map(|y| (y, RandomTickMaskUpdate::Keep))
+                                });
+                            }
+                            let next = level.world.chunks.get(&(x, z)).and_then(|chunk| {
+                                level.random_tick_sections.next_masked(
+                                    (x, z),
+                                    chunk,
+                                    level.facts,
+                                    |id| b.random_tick_candidate(BlockStateId(id)),
+                                    from,
+                                )
+                            });
+                            let next_y = next.as_ref().map(|(y, _)| *y);
+                            last = Some((revision, from, next_y));
+                            next.map(|(y, mask)| (y, RandomTickMaskUpdate::Replace(Some(mask))))
+                        });
+                    }
+                });
             });
-        });
+        }
         horizon_threads::work::clear_work();
         laps = horizon_client::spans::laps();
         let sent = self.lan_broadcast_changes();
         laps.lap("tb_broadcast");
         self.save_chunks_eagerly();
-        self.with_level(|b, level, ticks| {
-            b.run_block_events(level, ticks);
-        });
+        if !self.block_ticks.block_events.is_empty() {
+            self.with_level(|b, level, ticks| {
+                b.run_block_events(level, ticks);
+            });
+        }
         laps.lap("tb_block_events");
         // `ServerLevel`: `handlingTick = false` right after `runBlockEvents`
         // (:412), before the entities and the block entities.
@@ -414,7 +432,24 @@ impl Game<'_> {
 
     /// `ServerLevel.tick`: moving block entities push after entity travel.
     pub(super) fn tick_moving_pistons(&mut self) -> Result<()> {
+        // With no moving piston the level pass ticks nothing, and building the level would only list every
+        // player again: do what `with_level` does around the pass and no more.
+        if self.block_ticks.moving_pistons.is_empty() {
+            self.skip_level_call();
+        } else {
+            self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
+        }
+        self.finish_moving_pistons()
+    }
+
+    /// [`Self::tick_moving_pistons`] with the level pass always built: what the skip is compared with.
+    #[cfg(test)]
+    pub(super) fn tick_moving_pistons_full(&mut self) -> Result<()> {
         self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
+        self.finish_moving_pistons()
+    }
+
+    fn finish_moving_pistons(&mut self) -> Result<()> {
         let pushes = std::mem::take(&mut self.block_ticks.piston_pushes);
         self.push_piston_entities(pushes);
         self.process_level_events()?;
@@ -472,10 +507,79 @@ pub(in crate::game) fn standing_feet(
     w: f64,
 ) {
     let epsilon = f64::from(1.0e-5_f32);
-    let y = (at[1] + epsilon).floor() as i32;
-    for x in (at[0] - w + epsilon).floor() as i32..=(at[0] + w - epsilon).floor() as i32 {
-        for z in (at[2] - w + epsilon).floor() as i32..=(at[2] + w - epsilon).floor() as i32 {
+    let y = (at[1] + epsilon).floor_i32();
+    for x in (at[0] - w + epsilon).floor_i32()..=(at[0] + w - epsilon).floor_i32() {
+        for z in (at[2] - w + epsilon).floor_i32()..=(at[2] + w - epsilon).floor_i32() {
             out.push((BlockPos::new(x, y, z), on_ground, at[1]));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "daily"]
+    fn random_tick_speed_zero_and_empty_block_events_skip_without_breaking_active_ticks() {
+        use horizon_client::{chunk::Chunk, motion::PlayerMotion};
+        use horizon_core::{geometry::Vec3, position::ChunkPos};
+        use std::sync::Arc;
+
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.build_registries();
+            game.set_allow_commands(true);
+            for cx in -1..=1 {
+                for cz in -1..=1 {
+                    let mut chunk = Chunk::empty(cx, cz);
+                    chunk.lit = true;
+                    game.world.chunks.insert((cx, cz), Arc::new(chunk));
+                    let _ = game.block_ticks.add_empty_chunk(ChunkPos::new(cx, cz));
+                }
+            }
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 65.0, 8.5)).unwrap());
+            game.update_chunk_tickets();
+            game.world.random = horizon_core::random::LevelRandom::for_level(
+                horizon_core::random::LegacyRandom::new(12345),
+            );
+
+            assert!(game.run_command("gamerule random_tick_speed 0"));
+            assert!(game.run_command("setblock 5 64 5 minecraft:farmland[moisture=7]"));
+            let before = game.world.block(5, 64, 5);
+
+            // Sentinel proves the fast path clears `tick_scratch.ticking` and skips random ticks.
+            game.tick_scratch.ticking.push((99, 99));
+            assert!(game.block_ticks.block_events.is_empty());
+            game.tick_blocks().unwrap();
+            assert!(game.tick_scratch.ticking.is_empty());
+            for _ in 0..9 {
+                game.tick_blocks().unwrap();
+            }
+            assert_eq!(game.world.block(5, 64, 5), before);
+
+            // Re-enabling random_tick_speed still random-ticks farmland moisture.
+            assert!(game.run_command("gamerule random_tick_speed 4096"));
+            for _ in 0..8 {
+                game.tick_blocks().unwrap();
+                if game.world.block(5, 64, 5) != before {
+                    break;
+                }
+            }
+            assert_ne!(
+                game.world.block(5, 64, 5),
+                before,
+                "active random_tick_speed must still tick blocks"
+            );
+
+            // Non-empty block_events still run cleanly (piston extension triggers moving_pistons).
+            assert!(game.run_command("setblock 2 65 4 minecraft:piston[facing=east]"));
+            assert!(game.run_command("setblock 1 65 4 minecraft:redstone_block"));
+            assert!(!game.block_ticks.block_events.is_empty());
+            game.tick_blocks().unwrap();
+            assert!(game.block_ticks.block_events.is_empty());
+            assert!(
+                !game.block_ticks.moving_pistons.is_empty(),
+                "queued piston block event must still execute"
+            );
+        });
     }
 }

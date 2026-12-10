@@ -231,7 +231,7 @@ fn a_tree_with_bees_fills_its_nest() {
         "minecraft:fancy_oak_bees",
         origin,
     );
-    assert_eq!(placed, Some(true));
+    assert_eq!(placed.map(|p| p.0), Some(true));
     assert_eq!(w.count("bee_nest"), 1);
     let [(at, nbt)] = &w.level.block_entities[..] else {
         panic!("one block entity: {:?}", w.level.block_entities);
@@ -723,6 +723,138 @@ fn snowy_biomes_freeze_and_snow() {
     assert_eq!(rain.kind, PrecipitationKind::Rain);
 }
 
+/// `/place feature` on a live level reaches the hooks `ServerLevel` gives a
+/// feature: a bonus chest's loot table, an End spike's crystals, an End
+/// gateway's exit and a snowy biome's freezing (#20861).
+#[test]
+fn place_feature_fills_the_bonus_chest() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 5);
+    w.floor("grass_block", 16);
+    let (placed, _) = f
+        .behaviours
+        .place_feature(
+            &mut w.level,
+            &mut w.ticks,
+            "minecraft:bonus_chest",
+            BlockPos::new(0, 64, 0),
+        )
+        .expect("bonus_chest is a feature");
+    assert!(placed);
+    let chests: Vec<_> = w
+        .level
+        .block_entities
+        .iter()
+        .filter(|(at, _)| w.name(*at) == "minecraft:chest")
+        .collect();
+    let [(_, nbt)] = &chests[..] else {
+        panic!("one chest: {:?}", w.level.block_entities);
+    };
+    use horizon_core::nbt::Tag;
+    assert_eq!(
+        nbt.get(&"LootTable".into()),
+        Some(&Tag::String("minecraft:chests/spawn_bonus_chest".into()))
+    );
+    assert!(matches!(
+        nbt.get(&"LootTableSeed".into()),
+        Some(Tag::Long(_))
+    ));
+}
+/// `EndSpikeFeature.place` builds the spike whose centre is in the origin's
+/// chunk, and `placeSpike` adds its crystal.
+#[test]
+fn place_feature_puts_a_crystal_on_the_end_spike() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 5);
+    // The level's seed is 0; its spikes sit on a circle of radius 42.
+    let spike = crate::worldgen::end_spike::spikes_for_seed(0)[0];
+    let (placed, entities) = f
+        .behaviours
+        .place_feature(
+            &mut w.level,
+            &mut w.ticks,
+            "minecraft:end_spike",
+            BlockPos::new(spike.center_x, 64, spike.center_z),
+        )
+        .expect("end_spike is a feature");
+    assert!(placed);
+    assert_eq!(entities.len(), 1, "the spike's crystal");
+    use horizon_core::nbt::Tag;
+    for crystal in &entities {
+        assert_eq!(
+            crystal.get(&"id".into()),
+            Some(&Tag::String("minecraft:end_crystal".into()))
+        );
+        let Some(Tag::List(p)) = crystal.get(&"Pos".into()) else {
+            panic!("Pos: {crystal:?}");
+        };
+        let [Tag::Double(x), Tag::Double(y), Tag::Double(z)] = p[..] else {
+            panic!("Pos: {p:?}");
+        };
+        let [x, y, z] = [x, y, z].map(f64::from_bits);
+        let at = BlockPos::new(x.floor() as i32, y as i32, z.floor() as i32);
+        assert_eq!(w.name(at), "minecraft:fire", "the crystal stands in fire");
+        assert_eq!(w.name(at.offset(0, -1, 0)), "minecraft:bedrock");
+    }
+}
+#[test]
+fn place_feature_end_gateway_return_leads_to_its_exit() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 5);
+    let origin = BlockPos::new(0, 80, 0);
+    let (placed, _) = f
+        .behaviours
+        .place_feature(
+            &mut w.level,
+            &mut w.ticks,
+            "minecraft:end_gateway_return",
+            origin,
+        )
+        .expect("end_gateway_return is a feature");
+    assert!(placed, "vanilla reports success");
+    assert_eq!(w.name(origin), "minecraft:end_gateway");
+    let Some((_, nbt)) = w
+        .level
+        .block_entities
+        .iter()
+        .rev()
+        .find(|(at, _)| *at == origin)
+    else {
+        panic!("a gateway block entity: {:?}", w.level.block_entities);
+    };
+    use horizon_core::nbt::Tag;
+    assert_eq!(
+        nbt.get(&"exit_portal".into()),
+        Some(&Tag::IntArray(vec![100, 50, 0]))
+    );
+    assert_eq!(nbt.get(&"ExactTeleport".into()), Some(&Tag::Byte(1)));
+}
+#[test]
+fn place_feature_freeze_top_layer_freezes_and_snows() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 5);
+    w.level.biome = "minecraft:snowy_plains";
+    w.floor("grass_block", 16);
+    let water = w.id("water", &[]);
+    w.put(BlockPos::new(1, 63, 0), water);
+    let (placed, _) = f
+        .behaviours
+        .place_feature(
+            &mut w.level,
+            &mut w.ticks,
+            "minecraft:freeze_top_layer",
+            BlockPos::new(0, 64, 0),
+        )
+        .expect("freeze_top_layer is a feature");
+    assert!(placed);
+    assert_eq!(w.name(BlockPos::new(1, 63, 0)), "minecraft:ice");
+    assert_eq!(w.name(BlockPos::new(0, 64, 0)), "minecraft:snow");
+    assert_eq!(
+        w.level.block_state(BlockPos::new(0, 63, 0)),
+        w.id("grass_block", &[("snowy", "true")])
+    );
+}
+
 #[test]
 fn a_template_with_entities_and_no_blocks_places_them() {
     use {
@@ -820,6 +952,77 @@ fn eyeblossoms_open_at_night_and_wake_neighbours() {
     );
     assert!(w.level.events.iter().any(|e| matches!(e, LevelEvent::Sound { sound, .. } if &**sound == "minecraft:block.eyeblossom.open_long")));
 }
+/// `EyeblossomBlock.Type.spawnTransformParticle` (and the same call in
+/// `FlowerPotBlock.randomTick`): a state change draws a lifetime and a
+/// velocity from the level random and sends one trail particle from the
+/// block's centre, coloured by the type the block becomes.
+#[test]
+fn eyeblossom_state_changes_send_one_trail_particle_of_the_new_colour() {
+    let Some(f) = fixture() else { return };
+    // `EyeblossomBlock.Type.OPEN` and `CLOSED`'s `particleColor`.
+    let (open_color, closed_color) = (16_545_810_u32, 6_250_335_u32);
+    // The target and duration `EyeblossomBlock.Type.spawnTransformParticle`
+    // sends for these level seeds: taken from the pinned 26.3 jar, its own
+    // `RandomSource.create(seed)` and `Vec3` at the block's centre, not from
+    // the formulas under test.
+    let (open_target, open_duration) = (
+        [
+            0.806_652_791_887_043_2,
+            66.159_363_459_920_83,
+            0.988_928_599_005_058_9,
+        ],
+        24,
+    );
+    let (closed_target, closed_duration) = (
+        [
+            1.827_759_314_454_496,
+            66.677_501_862_415_44,
+            1.611_892_263_437_135_8,
+        ],
+        24,
+    );
+    fn trails(w: &World) -> Vec<(BlockPos, [f64; 3], u32, i32)> {
+        w.level
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                LevelEvent::TrailParticle {
+                    pos,
+                    target,
+                    color,
+                    duration,
+                } => Some((*pos, *target, *color, *duration)),
+                _ => None,
+            })
+            .collect()
+    }
+    // A planted closed flower at night opens: the OPEN type's colour.
+    let mut w = World::new(f, 7);
+    w.floor("grass_block", 4);
+    let pos = BlockPos::new(0, 64, 0);
+    w.put(pos, w.id("closed_eyeblossom", &[]));
+    w.level.day = 13000;
+    f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(w.name(pos), "minecraft:open_eyeblossom");
+    assert_eq!(
+        trails(&w),
+        vec![(pos, open_target, open_color, open_duration)],
+        "the opening flower sends the open type's trail"
+    );
+    // A potted open flower by day closes: the CLOSED type's colour.
+    let mut w = World::new(f, 9);
+    w.floor("grass_block", 4);
+    let pot = BlockPos::new(1, 64, 1);
+    w.put(pot, w.id("potted_open_eyeblossom", &[]));
+    w.level.day = 6000;
+    f.behaviours.random_tick(&mut w.level, &mut w.ticks, pot);
+    assert_eq!(w.name(pot), "minecraft:potted_closed_eyeblossom");
+    assert_eq!(
+        trails(&w),
+        vec![(pot, closed_target, closed_color, closed_duration)],
+        "the closing pot sends the closed type's trail"
+    );
+}
 #[test]
 fn turtle_eggs_crack_at_dawn_on_sand() {
     let Some(f) = fixture() else { return };
@@ -870,6 +1073,51 @@ fn sniffer_eggs_crack_twice_then_hatch_a_snifflet() {
             ..
         }
     )));
+}
+/// `SnifferEggBlock.hatchBoost`: the ground under a placed egg is tested
+/// against the world's `#sniffer_egg_hatch_boost`, so a data pack that replaces
+/// it with pale moss makes pale moss boost (level event 3009) and moss not.
+#[test]
+#[ignore = "daily"]
+fn a_data_pack_s_hatch_boost_tag_picks_the_ground_that_hatches_sooner() {
+    use crate::worldgen::overrides::WorldgenOverrides;
+    let Some(base) = fixture() else { return };
+    let root = std::env::var_os("HORIZON_RESOURCES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.local/horizon-client")
+                .join(horizon_core::VANILLA_VERSION)
+        });
+    let mut overrides = WorldgenOverrides::default();
+    overrides.add_tag(
+        "block_tags",
+        "minecraft:sniffer_egg_hatch_boost",
+        "file/pale",
+        r#"{"replace":true,"values":["minecraft:pale_moss_block"]}"#.into(),
+    );
+    let data = GeneratorData::load_with(&root.join("worldgen"), base.registry, &overrides)
+        .expect("worldgen data");
+    let behaviours = Behaviours::load(base.registry, &root).expect("behaviours");
+    let features = LiveFeatures::new(&data).expect("features").expect("bundle");
+    behaviours.set_live_features(Arc::new(features));
+    let f: &'static Fixture = Box::leak(Box::new(Fixture {
+        registry: base.registry,
+        behaviours,
+    }));
+    for (ground, boosted) in [("pale_moss_block", true), ("moss_block", false)] {
+        let mut w = World::new(f, 5);
+        w.floor(ground, 1);
+        let pos = BlockPos::new(0, 64, 0);
+        let egg = w.id("sniffer_egg", &[]);
+        f.behaviours
+            .set_block(&mut w.level, &mut w.ticks, pos, egg, flags::UPDATE_ALL);
+        let particles =
+            w.level.events.iter().any(
+                |e| matches!(e, LevelEvent::LevelEvent { id: 3009, pos: at, .. } if *at == pos),
+            );
+        assert_eq!(particles, boosted, "{ground}");
+    }
 }
 #[test]
 fn a_non_strict_template_updates_its_shapes_and_neighbours() {

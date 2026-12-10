@@ -1,5 +1,5 @@
-//! The item modifiers of the live attribute maps of mobs, armor stands and the
-//! dragon (`LivingEntity.collectEquipmentChanges`). The map and the NBT are in
+//! The item and enchantment modifiers of the live attribute maps of mobs, armor
+//! stands and the dragon (`LivingEntity.collectEquipmentChanges`). The map and the NBT are in
 //! `horizon_client::living_attributes`.
 use super::Game;
 use super::commands::Target;
@@ -7,7 +7,7 @@ use horizon_client::mobs::{
     Mob,
     finalize::{self, Attr, Op},
 };
-use horizon_items::items::Items;
+use horizon_items::{enchant::Enchantments, items::Items};
 use horizon_world::attributes::{
     AttributeError, Instance, Modifier, Observer, Operation,
     entity::{AttributeId, Catalog},
@@ -19,8 +19,15 @@ use std::sync::Arc;
 /// the map holds swaps the old stack's attribute modifiers for the new one's,
 /// full stacks with their components compared, as the tick's pass and a write
 /// both run it. The map is taken out so the seed can read the mob.
-pub(in crate::game) fn collect_equipment(catalog: &Arc<Catalog>, items: &Items, m: &mut Mob) {
+pub(in crate::game) fn collect_equipment(
+    catalog: &Arc<Catalog>,
+    items: &Items,
+    enchantments: &Enchantments,
+    m: &mut Mob,
+) {
     horizon_client::mobs::armor::prepare(m, catalog);
+    // A loot-equipped piece's enchantments are in the gear store only.
+    let worn = finalize::worn_equipment(m);
     let mut live = std::mem::take(&mut m.extra.live);
     let seed = || {
         horizon_client::entity_nbt::attribute_entries(m)
@@ -28,10 +35,125 @@ pub(in crate::game) fn collect_equipment(catalog: &Arc<Catalog>, items: &Items, 
             .map(|(_, entry)| entry)
             .collect()
     };
-    let changed =
-        live.collect_equipment_changes(catalog, &m.kind.id, &m.extra.equipment, items, seed);
+    let changed = live.collect_equipment_changes(
+        catalog,
+        &m.kind.id,
+        worn.as_ref().unwrap_or(&m.extra.equipment),
+        items,
+        enchantments,
+        seed,
+    );
     warn_failed(m.id, &m.kind.id, changed);
     m.extra.live = live;
+}
+
+/// What a read of a mob's attribute with its gear needs from the level.
+pub(in crate::game) struct AttributeReads<'a> {
+    pub catalog: &'a Arc<Catalog>,
+    pub items: &'a Items,
+    pub enchantments: &'a horizon_client::enchant::Enchantments,
+}
+
+impl Game<'_> {
+    pub(in crate::game) fn attribute_reads(&self) -> AttributeReads<'_> {
+        AttributeReads {
+            catalog: &self.motion.attributes,
+            items: world_items!(self),
+            enchantments: &self.stations().enchantments,
+        }
+    }
+}
+
+/// A scratch instance's edits: nothing watches them.
+struct Scratch;
+impl Observer for Scratch {
+    type Error = Infallible;
+    fn dirty(&mut self, _: &mut Instance) -> Result<(), Infallible> {
+        Ok(())
+    }
+}
+
+/// `getAttributeValue(EXPLOSION_KNOCKBACK_RESISTANCE)` of a mob, as
+/// `ServerExplosion.hurtEntities` reads it to take that share off the push.
+///
+/// The mob's own instance answers first: a sulfur cube's body map (its
+/// archetype's modifiers and `/attribute`'s writes, `SulfurCube.collectEquipmentChanges`),
+/// else the live map (the type's base, the save or summon's `attributes`,
+/// `/attribute`, a mod's modifiers and the gear's own `attribute_modifiers`).
+/// The gear's enchantment `minecraft:attributes` effects (Blast Protection,
+/// +0.15 a level on each armor piece) go in as `collectEquipmentChanges`
+/// puts them, one modifier per slot, each replacing one of its id. A mob
+/// whose live map is not built and holds nothing of it costs no map.
+pub(in crate::game) fn explosion_knockback_resistance(cx: &AttributeReads<'_>, m: &Mob) -> f64 {
+    const NAME: &str = "minecraft:explosion_knockback_resistance";
+    let Some(key) = cx.catalog.id(NAME) else {
+        return 0.0;
+    };
+    let definition = cx.catalog.attribute(key).definition;
+    let default = || {
+        let base = cx
+            .catalog
+            .default_base(&m.kind.id, key)
+            .unwrap_or(definition.default_value());
+        let mut instance = Instance::new(definition);
+        let _ = instance.set_base_value(base, &mut Scratch);
+        instance
+    };
+    let sulfur_cube = m.species() == horizon_client::mobs::Species::SulfurCube;
+    let own = if sulfur_cube {
+        m.extra
+            .armor_attributes
+            .as_deref()
+            .and_then(|map| map.instance(key))
+    } else {
+        let live = &m.extra.live;
+        if live.built().is_none() && live.unbuilt_names(NAME) {
+            // Builds the map the read keeps, from the entries that name it.
+            let _ = live.read(
+                cx.catalog,
+                &m.kind.id,
+                NAME,
+                horizon_world::attribute_map::ValueKind::Computed,
+                || {
+                    horizon_client::entity_nbt::attribute_entries(m)
+                        .into_iter()
+                        .map(|(_, e)| e)
+                        .collect()
+                },
+            );
+        }
+        live.built().and_then(|map| {
+            let handle = map.lookup(Some(&map.key(NAME)?))?;
+            map.instance(&handle).ok()
+        })
+    };
+    // The live map's modifiers from the gear it last collected: the current
+    // gear's replace them below, so a stack a setter changed since counts once.
+    let stale = if sulfur_cube {
+        Vec::new()
+    } else {
+        m.extra.live.worn_modifier_ids(NAME, cx.items)
+    };
+    let gear = finalize::equipment_modifiers(m, NAME, cx.items, cx.enchantments);
+    if gear.is_empty() && stale.is_empty() {
+        return own.map_or_else(|| default().value(), Instance::value);
+    }
+    let mut worn = own.cloned().unwrap_or_else(default);
+    for id in &stale {
+        let _ = worn.remove(id, &mut Scratch);
+    }
+    for (id, amount, op) in gear {
+        let operation = match op {
+            Op::AddValue => Operation::AddValue,
+            Op::AddMultipliedBase => Operation::AddMultipliedBase,
+            Op::AddMultipliedTotal => Operation::AddMultipliedTotal,
+        };
+        let _ = worn.remove(&id, &mut Scratch);
+        if let Ok(modifier) = Modifier::new(&id, amount, operation) {
+            let _ = worn.add_transient(modifier, &mut Scratch);
+        }
+    }
+    worn.value()
 }
 
 /// The attribute `name` when it is one a mob keeps itself: `finalize`'s store,
@@ -56,12 +178,13 @@ fn write_own_attribute(m: &mut Mob, a: Attr, write: AttributeWrite) -> bool {
 pub(in crate::game) fn write_unspawned_attribute(
     catalog: &Arc<Catalog>,
     items: &Items,
+    enchantments: &Enchantments,
     m: &mut Mob,
     name: &str,
     write: AttributeWrite,
 ) -> Option<bool> {
     let done = write_own_attribute(m, own_attribute(m, name)?, write);
-    collect_equipment(catalog, items, m);
+    collect_equipment(catalog, items, enchantments, m);
     Some(done)
 }
 
@@ -77,21 +200,27 @@ impl Game<'_> {
         }
         let catalog = self.motion.attributes.clone();
         let items = world_items!(self);
+        let enchantments = &*world_stations!(self).enchantments;
         for m in self.mobs.iter_mut().filter(|m| !m.removed) {
             if m.extra.equipment.is_empty() && !m.extra.live.has_worn() {
                 continue;
             }
-            collect_equipment(&catalog, items, m);
+            collect_equipment(&catalog, items, enchantments, m);
         }
-        for a in self.armor_stands.iter_mut() {
-            if a.equipment.is_empty() && !a.live.has_worn() {
+        for i in 0..self.armor_stands.len() {
+            // Looked at without a `&mut`, which the list counts as a touch: most stands wear
+            // nothing and never did.
+            let stand = &self.armor_stands[i];
+            if stand.equipment.is_empty() && !stand.live.has_worn() {
                 continue;
             }
+            let a = &mut self.armor_stands[i];
             let changed = a.live.collect_equipment_changes(
                 &catalog,
                 "minecraft:armor_stand",
                 &a.equipment,
                 items,
+                enchantments,
                 Vec::new,
             );
             warn_failed(a.id, "minecraft:armor_stand", changed);
@@ -104,6 +233,7 @@ impl Game<'_> {
                 "minecraft:ender_dragon",
                 &d.equipment,
                 items,
+                enchantments,
                 Vec::new,
             );
             warn_failed(d.id, "minecraft:ender_dragon", changed);
@@ -120,10 +250,11 @@ impl Game<'_> {
         }
         let catalog = self.motion.attributes.clone();
         let items = world_items!(self);
+        let enchantments = &*world_stations!(self).enchantments;
         let Some(m) = self.mobs.iter_mut().find(|m| m.id == id && !m.removed) else {
             return;
         };
-        collect_equipment(&catalog, items, m);
+        collect_equipment(&catalog, items, enchantments, m);
     }
 }
 
@@ -1226,6 +1357,40 @@ mod tests {
                 // Netherite's 8 armor still counts, on the zombie's own 2.
                 assert_eq!(read(game, 12, "minecraft:armor"), (Some(10.0), Some(2.0)));
             });
+        });
+    }
+
+    /// `LivingEntity.maxUpStep` is the step_height attribute: the write
+    /// `/attribute … base set` makes reaches the mob's step, MoveControl's jump
+    /// and its pathfinder, and so does the value a save left, before anything
+    /// builds the loaded mob's map (horizon-rust/horizon#20733).
+    #[test]
+    #[ignore = "daily"]
+    fn a_mobs_step_height_attribute_is_its_max_up_step() {
+        with_game(|game| {
+            spawn(game);
+            let catalog = game.motion.attributes.clone();
+            assert_eq!(game.mobs[0].max_up_step(&catalog), 0.6);
+            assert_eq!(
+                game.write_attribute(
+                    Target::Mob(12),
+                    "minecraft:step_height",
+                    AttributeWrite::Base(2.5)
+                ),
+                Some(true)
+            );
+            assert_eq!(game.mobs[0].max_up_step(&catalog), 2.5);
+            assert_eq!(game.mobs[0].path_mob(&catalog, 2).max_up_step, 2.5);
+            let mut saved = Vec::new();
+            game.mobs[0].extra.live.save_into(&mut saved);
+            let mut loaded = game.mobs[0].clone();
+            loaded.extra.live = Default::default();
+            loaded
+                .extra
+                .live
+                .load(Some(&horizon_core::nbt::Tag::List(saved)), |_| true);
+            assert!(loaded.extra.live.built().is_none());
+            assert_eq!(loaded.max_up_step(&catalog), 2.5);
         });
     }
 }

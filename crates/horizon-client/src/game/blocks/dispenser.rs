@@ -3,8 +3,8 @@
 //! entities for. A behaviour returns what is left in the slot and the level
 //! event it plays (`DefaultDispenseItemBehavior.dispense` then plays that
 //! event and the smoke animation, event 2000).
-use super::level_sounds::LevelSound;
 use super::{Game, item_abilities::ability};
+use super::{entity_sections::section_order, level_sounds::LevelSound};
 use horizon_client::{
     Result,
     collisions::SceneCollisions,
@@ -23,7 +23,7 @@ use horizon_core::{
 };
 use horizon_world::{
     fluid::FluidKind,
-    level::{PlaceContext, PlaceOutcome},
+    level::{ItemKind, PlaceContext, PlaceOutcome},
     registry::BlockStateId,
 };
 use std::sync::Arc;
@@ -84,14 +84,6 @@ fn block_box(p: Pos) -> Aabb {
         Vec3::new(f64::from(p.0), f64::from(p.1), f64::from(p.2)),
         Vec3::new(f64::from(p.0 + 1), f64::from(p.1 + 1), f64::from(p.2 + 1)),
     )
-}
-/// `EntitySectionStorage.forEachAccessibleNonEmptySection`: x ascending, then
-/// the packed key (`SectionPos.asLong`: z as 22 unsigned bits, then y as 20);
-/// within a section the entities go in the order they joined, which ids follow.
-fn section_order(at: Vec3) -> (i32, u32, u32) {
-    let s = |v: f64| (v.floor() as i32) >> 4;
-    let (x, y, z) = (s(at.x), s(at.y), s(at.z));
-    (x, z as u32 & 0x3F_FFFF, y as u32 & 0xF_FFFF)
 }
 fn overlaps(a: Aabb, b: Aabb) -> bool {
     let (a0, a1, b0, b1) = (
@@ -377,15 +369,21 @@ impl Game<'_> {
             // LevelEventHandler runs on the client: its pitch draws come from
             // the client level's random, never the server stream.
             1018 => {
-                let r = self.particles.random();
+                let r = self.particles.level_random();
                 let pitch = (r.next_float() - r.next_float()) * 0.2 + 1.0;
                 self.audio
                     .play("minecraft:entity.blaze.shoot", Some(c), 2.0, pitch);
             }
+            // SoundSource.BLOCKS, not the wind charge's own NEUTRAL.
             1051 => {
-                let pitch = 0.4 / (self.particles.random().next_float() * 0.4 + 0.8);
-                self.audio
-                    .play("minecraft:entity.wind_charge.throw", Some(c), 0.5, pitch);
+                let pitch = 0.4 / (self.particles.level_random().next_float() * 0.4 + 0.8);
+                self.audio.play_on(
+                    horizon_client::sound_engine::BLOCKS,
+                    "minecraft:entity.wind_charge.throw",
+                    Some(c),
+                    0.5,
+                    pitch,
+                );
             }
             1049 => self
                 .audio
@@ -401,7 +399,8 @@ impl Game<'_> {
                 } else {
                     ParticleType::Smoke
                 };
-                let s = match data {
+                // `Direction.from3DDataValue`: `abs(data % 6)`.
+                let s = match (data % 6).abs() {
                     0 => [0, -1, 0],
                     1 => [0, 1, 0],
                     2 => [0, 0, -1],
@@ -410,7 +409,7 @@ impl Game<'_> {
                     _ => [1, 0, 0],
                 };
                 for _ in 0..10 {
-                    let r = self.particles.random();
+                    let r = self.particles.level_random();
                     let pow = r.next_double() * 0.2 + 0.01;
                     let (sx, sy, sz) = (f64::from(s[0]), f64::from(s[1]), f64::from(s[2]));
                     let p = [
@@ -702,7 +701,22 @@ impl Game<'_> {
             "minecraft:brush" => self.dispense_brush(pos, facing, stack),
             "minecraft:honeycomb" => self.dispense_honeycomb(pos, facing, stack)?,
             "minecraft:potion" => self.dispense_potion(pos, facing, stack)?,
-            _ if item.ends_with("shulker_box") => self.dispense_shulker_box(pos, facing, stack)?,
+            // A declared standing/wall item has no built-in placement behavior,
+            // even if its id happens to end with the shulker-box suffix.
+            _ if item.ends_with("shulker_box")
+                && !self
+                    .res
+                    .behaviours()
+                    .item_binding(&item)
+                    .is_some_and(|binding| {
+                        matches!(
+                            binding.kind,
+                            ItemKind::StandingAndWall | ItemKind::HangingSign
+                        )
+                    }) =>
+            {
+                self.dispense_shulker_box(pos, facing, stack)?
+            }
             _ if self.dispenses_as_filled_bucket(&item) => {
                 self.dispense_filled_bucket(pos, facing, stack)?
             }
@@ -1090,7 +1104,7 @@ impl Game<'_> {
         }
         // setItemSlot: onEquipItem plays the equip sound and the equip event.
         let hook_stack = one.clone();
-        let (at, sound) = match target {
+        let (at, sound, source) = match target {
             Target::Guest(conn) => {
                 // The guest's own turn: their state in place, so the slot, the
                 // sound, the game event and the equipment sync run as for the host.
@@ -1127,27 +1141,34 @@ impl Game<'_> {
                 if let Some(s) = slot.stand_index() {
                     stand.equipment[s] = Some(one);
                 }
-                (Some(stand.position), sound)
+                // An armor stand's `getSoundSource()`: Entity's NEUTRAL.
+                (Some(stand.position), sound, SoundSource::Neutral)
             }
             Target::Mob(i) => {
                 let m = &mut self.mobs[i];
                 mob_set_slot(m, slot, one);
-                // setGuaranteedDrop / setPersistenceRequired.
+                // `Mob.setGuaranteedDrop` (the slot's chance becomes 2.0: it always drops, intact,
+                // whatever kills the mob), then `setPersistenceRequired`.
+                horizon_client::mobs::finalize::set_drop_chance(m, slot as usize, 2.0);
                 m.persistent = true;
                 let silent = m.silent;
                 let at = m.position;
+                let source = m.sound_source();
                 let sound = if silent {
                     None
                 } else {
                     equip_sound(m, slot, sound)
                 };
                 let sound = self.mod_equip_sound(&hook_stack, slot.name(), sound);
-                (Some(at), sound)
+                (Some(at), sound, source)
             }
         };
         if let Some(at) = at {
+            // `onEquipItem` plays the equip sound on the wearer's own source:
+            // HOSTILE for a zombie or skeleton, NEUTRAL for a stand.
             if let Some(sound) = sound {
-                self.audio.play(&sound, Some([at.x, at.y, at.z]), 1.0, 1.0);
+                self.audio
+                    .play_on(source.index(), &sound, Some([at.x, at.y, at.z]), 1.0, 1.0);
             }
             let who = match target {
                 Target::Mob(i) => Some(horizon_client::mobs::Who::Mob(self.mobs[i].id)),
@@ -1228,7 +1249,10 @@ impl Game<'_> {
         facing: Direction,
         stack: ItemStack,
     ) -> Result<Dispensed> {
-        let (kind, _) = horizon_client::block_entity_item::spawn_egg_on_spawner(&stack, false);
+        // `SpawnEggItem.getType` null (`[!entity_data]`): the stack stays.
+        let Some(kind) = horizon_client::block_entity_item::spawn_egg_type(&stack) else {
+            return Ok((Some(stack), CLICK));
+        };
         let front = offset(pos, facing);
         let Some(id) = self.spawn_mob_at(&kind, front, facing != Direction::Up) else {
             return Ok((Some(stack), CLICK));
@@ -1321,6 +1345,11 @@ impl Game<'_> {
             });
             return;
         }
+        // `TridentItem.asProjectile`: a thrown trident, not a snowball.
+        if item == "minecraft:trident" {
+            self.shoot_trident_item(at, dir, stack, power, uncertainty, None);
+            return;
+        }
         // Projectile.shoot spreads the shot with the projectile's own random.
         match item.as_str() {
             "minecraft:experience_bottle"
@@ -1368,7 +1397,7 @@ impl Game<'_> {
                     _ => ProjectileKind::Snowball,
                 };
                 let mut shot = Projectile::new(kind, at, None);
-                shot.set_egg_item(&one);
+                shot.set_thrown_stack(&one);
                 // ArrowItem/SpectralArrowItem.asProjectile: dispensed arrows
                 // may be picked up.
                 if let Some(a) = shot.arrow.as_mut() {
@@ -1895,9 +1924,7 @@ impl Game<'_> {
         {
             self.world.block_entities.insert(target, entity);
         }
-        if self.world.block_entities.get(&target).is_some() {
-            self.apply_placed_item([target.0, target.1, target.2], &stack, false);
-        }
+        self.apply_placed_item([target.0, target.1, target.2], &stack, false);
         self.block_item_placed(&stack, None, placed, &ctx);
         self.process_level_events()?;
         Ok((shrink(stack), CLICK))
@@ -2060,7 +2087,7 @@ impl Game<'_> {
         at: Vec3,
         y_offset: f64,
         stack: ItemStack,
-    ) -> [f64; 3] {
+    ) -> Option<(u32, [f64; 3])> {
         self.spawn_item_own(stack, [at.x, at.y + y_offset, at.z], 10)
     }
     /// `MushroomCow.shear`: `player` is who sheared it, none for a dispenser.
@@ -2134,127 +2161,9 @@ impl Game<'_> {
                 return Ok(true);
             }
             let Target::Mob(i) = t else { continue };
-            let part = self.part_shearable(i, None, &shears);
-            let m = &self.mobs[i];
-            if !m.alive() || part.is_some_and(|(_, shearable)| !shearable) {
+            let (entity_id, kind) = (self.mobs[i].id, self.mobs[i].kind.id.clone());
+            if !self.shear_mob(i, &shears) {
                 continue;
-            }
-            let (at, entity_id, kind) = (m.position, m.id, m.kind.id.clone());
-            let sound_at = Some([at.x, at.y, at.z]);
-            // shear(level, BLOCKS, tool): level.playSound(null, this, sound, BLOCKS, 1, 1).
-            let shear_sound = |name: &'static str| {
-                LevelSound::new(name, [at.x, at.y, at.z], 1.0, 1.0).in_source(SoundSource::Blocks)
-            };
-            match m.species() {
-                _ if let Some((part, _)) = part => self.part_shear(i, part, None, &shears),
-                Species::SulfurCube if sulfur_cube::has_body(m) => {
-                    // SulfurCube.shear: the swallowed block comes out at the
-                    // passenger attachment, and nothing is swallowed for 5 s.
-                    let height = f64::from(m.height());
-                    let id = m.id;
-                    if let Some(body) = self.mobs[i].take_body_equipment() {
-                        self.spawn_at_location(at, height, body);
-                    }
-                    // setItemSlot(BODY, EMPTY): an unequip.
-                    let ctx = self.who_context(Some(horizon_client::mobs::Who::Mob(id)), None);
-                    self.post_game_event("minecraft:unequip", [at.x, at.y, at.z], ctx);
-                    self.mobs[i].extra.ints[3] = sulfur_cube::PICKUP_TIMER;
-                    self.audio
-                        .play("minecraft:entity.sulfur_cube.eject", sound_at, 1.0, 1.0);
-                }
-                Species::Sheep if !m.extra.sheared && !m.is_baby() => {
-                    let color =
-                        horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
-                    self.play_bound_sound(
-                        shear_sound("minecraft:entity.sheep.shear"),
-                        entity_id,
-                        None,
-                    );
-                    let drops = self.sequence_loot(
-                        "minecraft:shearing/sheep",
-                        &format!("minecraft:shearing/sheep/{color}"),
-                        Some(&shears),
-                    );
-                    for stack in drops {
-                        for _ in 0..stack.count {
-                            let one = ItemStack {
-                                count: 1,
-                                ..stack.clone()
-                            };
-                            self.spawn_at_location(at, 1.0, one);
-                            // Sheep.shear nudges each item with the sheep's own random.
-                            let r = &mut self.mobs[i].random;
-                            let push = [
-                                f64::from((r.next_float() - r.next_float()) * 0.1),
-                                f64::from(r.next_float() * 0.05),
-                                f64::from((r.next_float() - r.next_float()) * 0.1),
-                            ];
-                            if let Some(item) = self.just_spawned_item() {
-                                item.velocity = Vec3::new(
-                                    item.velocity.x + push[0],
-                                    item.velocity.y + push[1],
-                                    item.velocity.z + push[2],
-                                );
-                            }
-                        }
-                    }
-                    self.mobs[i].extra.sheared = true;
-                }
-                Species::Bogged if !m.extra.sheared => {
-                    let height = f64::from(m.height());
-                    self.play_bound_sound(
-                        shear_sound("minecraft:entity.bogged.shear"),
-                        entity_id,
-                        None,
-                    );
-                    let drops = self.sequence_loot(
-                        "minecraft:shearing/bogged",
-                        "minecraft:shearing/bogged",
-                        Some(&shears),
-                    );
-                    for stack in drops {
-                        self.spawn_at_location(at, height, stack);
-                    }
-                    self.mobs[i].extra.sheared = true;
-                }
-                Species::SnowGolem if !m.extra.sheared => {
-                    let eye = m.eye_height();
-                    self.play_bound_sound(
-                        shear_sound("minecraft:entity.snow_golem.shear"),
-                        entity_id,
-                        None,
-                    );
-                    self.mobs[i].extra.sheared = true;
-                    let drops = self.sequence_loot(
-                        "minecraft:shearing/snow_golem",
-                        "minecraft:shearing/snow_golem",
-                        Some(&shears),
-                    );
-                    for stack in drops {
-                        self.spawn_at_location(at, eye, stack);
-                    }
-                }
-                // CopperGolem.shear: the antenna's flower drops 1.5 up.
-                Species::CopperGolem if self.golem_shearable(i) => {
-                    self.play_bound_sound(
-                        shear_sound("minecraft:entity.copper_golem.shear"),
-                        entity_id,
-                        None,
-                    );
-                    let antenna = self.mobs[i].saddle_item();
-                    let id = self.mobs[i].id;
-                    // setItemSlot(EQUIPMENT_SLOT_ANTENNA, EMPTY): an unequip.
-                    self.mobs[i].set_saddle(None);
-                    let ctx = self.who_context(Some(horizon_client::mobs::Who::Mob(id)), None);
-                    self.post_game_event("minecraft:unequip", [at.x, at.y, at.z], ctx);
-                    if let Some(antenna) = antenna {
-                        self.spawn_at_location(at, 1.5, antenna);
-                    }
-                }
-                Species::Mooshroom if !m.is_baby() => {
-                    self.shear_mooshroom(i, None, &shears);
-                }
-                _ => continue,
             }
             self.native_block_shear_entity(
                 self.dim.id(),
@@ -2272,6 +2181,131 @@ impl Game<'_> {
         }
         Ok(false)
     }
+    /// `ShearsDispenseItemBehavior.tryShearEntity` for one mob: the shearing of mob `i` with `shears`
+    /// (`Shearable.shear`, its sounds, drops and state). False when the mob cannot be sheared now: not alive,
+    /// a part that refuses, or a species or state that does not match.
+    pub(in crate::game) fn shear_mob(&mut self, i: usize, shears: &ItemStack) -> bool {
+        let part = self.part_shearable(i, None, shears);
+        let m = &self.mobs[i];
+        if !m.alive() || part.is_some_and(|(_, shearable)| !shearable) {
+            return false;
+        }
+        let (at, entity_id) = (m.position, m.id);
+        let sound_at = Some([at.x, at.y, at.z]);
+        // shear(level, BLOCKS, tool): level.playSound(null, this, sound, BLOCKS, 1, 1).
+        let shear_sound = |name: &'static str| {
+            LevelSound::new(name, [at.x, at.y, at.z], 1.0, 1.0).in_source(SoundSource::Blocks)
+        };
+        match m.species() {
+            _ if let Some((part, _)) = part => self.part_shear(i, part, None, shears),
+            Species::SulfurCube if sulfur_cube::has_body(m) => {
+                // SulfurCube.shear: the swallowed block comes out at the
+                // passenger attachment, and nothing is swallowed for 5 s.
+                let height = f64::from(m.height());
+                let id = m.id;
+                if let Some(body) = self.mobs[i].take_body_equipment() {
+                    self.spawn_at_location(at, height, body);
+                }
+                // setItemSlot(BODY, EMPTY): an unequip.
+                let ctx = self.who_context(Some(horizon_client::mobs::Who::Mob(id)), None);
+                self.post_game_event("minecraft:unequip", [at.x, at.y, at.z], ctx);
+                self.mobs[i].extra.ints[3] = sulfur_cube::PICKUP_TIMER;
+                self.audio
+                    .play("minecraft:entity.sulfur_cube.eject", sound_at, 1.0, 1.0);
+            }
+            Species::Sheep if !m.extra.sheared && !m.is_baby() => {
+                let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
+                self.play_bound_sound(shear_sound("minecraft:entity.sheep.shear"), entity_id, None);
+                let drops = self.sequence_loot(
+                    "minecraft:shearing/sheep",
+                    &format!("minecraft:shearing/sheep/{color}"),
+                    Some(shears),
+                );
+                for stack in drops {
+                    for _ in 0..stack.count {
+                        let one = ItemStack {
+                            count: 1,
+                            ..stack.clone()
+                        };
+                        if let Some((id, _)) = self.spawn_at_location(at, 1.0, one) {
+                            // Sheep.shear nudges each item with the sheep's own random.
+                            let r = &mut self.mobs[i].random;
+                            let push = [
+                                f64::from((r.next_float() - r.next_float()) * 0.1),
+                                f64::from(r.next_float() * 0.05),
+                                f64::from((r.next_float() - r.next_float()) * 0.1),
+                            ];
+                            if let Some(item) = self.dropped_item_mut(id) {
+                                item.velocity = Vec3::new(
+                                    item.velocity.x + push[0],
+                                    item.velocity.y + push[1],
+                                    item.velocity.z + push[2],
+                                );
+                            }
+                        }
+                    }
+                }
+                self.mobs[i].extra.sheared = true;
+            }
+            Species::Bogged if !m.extra.sheared => {
+                let height = f64::from(m.height());
+                self.play_bound_sound(
+                    shear_sound("minecraft:entity.bogged.shear"),
+                    entity_id,
+                    None,
+                );
+                let drops = self.sequence_loot(
+                    "minecraft:shearing/bogged",
+                    "minecraft:shearing/bogged",
+                    Some(shears),
+                );
+                for stack in drops {
+                    self.spawn_at_location(at, height, stack);
+                }
+                self.mobs[i].extra.sheared = true;
+            }
+            Species::SnowGolem if !m.extra.sheared => {
+                let eye = m.eye_height();
+                self.play_bound_sound(
+                    shear_sound("minecraft:entity.snow_golem.shear"),
+                    entity_id,
+                    None,
+                );
+                self.mobs[i].extra.sheared = true;
+                let drops = self.sequence_loot(
+                    "minecraft:shearing/snow_golem",
+                    "minecraft:shearing/snow_golem",
+                    Some(shears),
+                );
+                for stack in drops {
+                    self.spawn_at_location(at, eye, stack);
+                }
+            }
+            // CopperGolem.shear: the antenna's flower drops 1.5 up.
+            Species::CopperGolem if self.golem_shearable(i) => {
+                self.play_bound_sound(
+                    shear_sound("minecraft:entity.copper_golem.shear"),
+                    entity_id,
+                    None,
+                );
+                let antenna = self.mobs[i].saddle_item();
+                let id = self.mobs[i].id;
+                // setItemSlot(EQUIPMENT_SLOT_ANTENNA, EMPTY): an unequip.
+                self.mobs[i].set_saddle(None);
+                let ctx = self.who_context(Some(horizon_client::mobs::Who::Mob(id)), None);
+                self.post_game_event("minecraft:unequip", [at.x, at.y, at.z], ctx);
+                if let Some(antenna) = antenna {
+                    self.spawn_at_location(at, 1.5, antenna);
+                }
+            }
+            Species::Mooshroom if !m.is_baby() => {
+                self.shear_mooshroom(i, None, shears);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// `Entity.shearOffAllLeashConnections(null)`: the entity's own lead and
     /// every lead held by it (within a 32 block box around its centre) drop;
     /// a shear game event at the entity and a snip at its block follow.
@@ -2289,7 +2323,30 @@ impl Game<'_> {
                 };
                 (Holder::Player, v.bounds.center(), None)
             }
-            Target::Guest(_) | Target::Stand(_) => return false,
+            // A server's player holds leads but wears none (`Player` is not
+            // `Leashable`). Their own turn drops the mobs and boats on their
+            // lead and posts the shear game event without a source
+            // (`dropAllLeashConnections(null)`); the snip, PLAYERS for a
+            // player, plays at their block after it.
+            Target::Guest(conn) => {
+                let Some(at) = (self.lan.as_ref())
+                    .and_then(|h| h.hub.guest(conn))
+                    .map(|g| g.position)
+                else {
+                    return false;
+                };
+                let dropped = self.for_player(super::commands::Target::Guest(conn), |g| {
+                    g.drop_all_leash_connections()
+                });
+                if dropped != Some(true) {
+                    return false;
+                }
+                let block = at.map(|v| v.floor() + 0.5);
+                self.audio
+                    .play("minecraft:item.shears.snip", Some(block), 1.0, 1.0);
+                return true;
+            }
+            Target::Stand(_) => return false,
         };
         let area = Aabb::new(centre, centre).inflate(Vec3::new(16.0, 16.0, 16.0));
         let mut leashed: Vec<(u32, usize)> = self
@@ -2864,6 +2921,33 @@ mod tests {
         });
     }
 
+    /// `EquipmentDispenseItemBehavior.dispenseEquipment` calls `Mob.setGuaranteedDrop`: the
+    /// helmet a dispenser puts on a zombie gets the chance 2.0 (saved as `drop_chances`
+    /// `{head: 2.0f}`), so it drops with no player kill, at full durability.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dispensed_helmet_is_a_guaranteed_drop() {
+        use horizon_client::mobs::drops;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let (done, worn, _, _) = dress(game, 0, ItemStack::new("minecraft:iron_helmet", 1));
+            assert_eq!((done, worn), (true, Some(Slot::Head)));
+            let zombie = game.mobs.iter_mut().find(|m| m.id == 10).unwrap();
+            assert!(zombie.persistent);
+            assert_eq!(drops::drop_chance(zombie, "head"), 2.0);
+            assert_eq!(
+                drops::drop_chance(zombie, "mainhand"),
+                drops::DEFAULT_DROP_CHANCE
+            );
+            let kept = drops::drop_preserved_equipment(zombie);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(
+                (kept[0].item.as_ref(), kept[0].damage),
+                ("minecraft:iron_helmet", 0)
+            );
+        });
+    }
+
     /// The LAN guest in front of a dispenser: a part that accepts only players lets the helmet
     /// on, asked for the guest's own entity at its position; one that accepts only armour stands
     /// keeps it off; and with no part, a stack whose `allowed_entities` leaves the player out is
@@ -3163,6 +3247,54 @@ mod tests {
         assert!(guest.armor[3].is_some() && guest.armor[1].is_none());
     }
 
+    /// `ShearsDispenseItemBehavior.tryShearEntity`: a server's player in front
+    /// has the leads they hold cut (`shearOffAllLeashConnections(null)`), each
+    /// falling as a lead at its mob; a lead another player holds stays.
+    #[test]
+    #[ignore = "daily"]
+    fn dispensed_shears_cut_the_leads_a_server_player_holds() {
+        use horizon_client::{lan::playerdata::uuid_ints, mobs::leash::Holder};
+        let mut resources = None;
+        let mut game = server_with_guest(&mut resources);
+        let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        // Cow 40 on the guest's lead, cow 41 on someone else's, both out of
+        // the block in front.
+        for (id, x, holder) in [(40, 12.5, 208), (41, 4.5, 999)] {
+            let mut cow = Mob::new(id, kind.clone(), Vec3::new(x, 200.0, 8.5), 0.0);
+            cow.extra.leash = Some(Holder::Player);
+            cow.extra.leash_player = Some(uuid_ints(holder));
+            game.mobs.push(cow);
+        }
+        let leash = |game: &Game<'_>, id: u32| {
+            let cow = game.mobs.iter().find(|m| m.id == id).unwrap();
+            cow.extra.leash
+        };
+        game.audio.capture = Some(Vec::new());
+        crate::game::sculk::TEST_POSTED_EVENTS.with(|e| *e.borrow_mut() = Some(Vec::new()));
+        // The guest's feet are in block (8, 200, 8), the only entity there.
+        assert!(game.shear_entity((8, 200, 8)).unwrap());
+        assert_eq!(leash(&game, 40), None);
+        assert_eq!(leash(&game, 41), Some(Holder::Player));
+        let drops: Vec<_> = (game.dropped.iter())
+            .map(|i| (&*i.stack.item, i.stack.count, i.position))
+            .collect();
+        assert_eq!(drops, [("minecraft:lead", 1, Vec3::new(12.5, 200.0, 8.5))]);
+        // The shear game event at the player, without a source, and the snip
+        // at their block.
+        let shear = ("minecraft:shear", [8.5, 200.0, 8.5], None);
+        crate::game::sculk::TEST_POSTED_EVENTS.with(|e| {
+            assert!(e.borrow_mut().take().unwrap().contains(&shear));
+        });
+        let snips = game.audio.capture.take().unwrap();
+        assert!(
+            snips
+                .iter()
+                .any(|s| s.event == "minecraft:item.shears.snip" && s.position == [8.5, 200.5, 8.5])
+        );
+        // Nothing is left to cut: the next shears find nothing to do.
+        assert!(!game.shear_entity((8, 200, 8)).unwrap());
+    }
+
     /// A spectator is not a target (`canEquipWithDispenser`: `!isSpectator()`).
     #[test]
     #[ignore = "daily"]
@@ -3303,8 +3435,41 @@ mod tests {
         assert!(at(-1.0, 0.0, 0.0) < at(0.0, 0.0, 0.0));
         assert!(at(15.9, 0.0, 0.0) < at(16.0, 0.0, 0.0));
     }
-}
 
+    /// `LivingEntity.onEquipItem` plays a dispensed piece's equip sound on the wearer's own
+    /// `getSoundSource()`: HOSTILE for the zombie in front, NEUTRAL for an armour stand (a
+    /// helmet that allows only stands skips the zombie), never the PLAYERS its `item.` name
+    /// would pick.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dispensed_equip_sound_plays_on_the_wearers_source() {
+        use horizon_core::nbt::Tag;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let equips = |game: &mut Game<'_>| -> Vec<usize> {
+                game.audio
+                    .capture
+                    .replace(Vec::new())
+                    .unwrap()
+                    .into_iter()
+                    .filter(|s| s.event.contains("equip"))
+                    .map(|s| s.source)
+                    .collect()
+            };
+            game.audio.capture = Some(Vec::new());
+            let chestplate = ItemStack::new("minecraft:iron_chestplate", 1);
+            assert_eq!(dress(game, 0, chestplate).1, Some(Slot::Chest));
+            assert_eq!(equips(game), [SoundSource::Hostile as usize]);
+            let stands = vec![Tag::String("armor_stand".into())];
+            let helmet = helmet_with(Some(vec![
+                ("slot", Tag::String("head".into())),
+                ("allowed_entities", Tag::List(stands)),
+            ]));
+            assert!(dress(game, 1, helmet).2, "the stand wears it");
+            assert_eq!(equips(game), [SoundSource::Neutral as usize]);
+        });
+    }
+}
 #[cfg(test)]
 #[path = "dispenser/decision_tests.rs"]
 mod decision_tests;

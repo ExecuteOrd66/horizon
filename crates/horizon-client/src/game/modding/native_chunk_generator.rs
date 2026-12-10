@@ -10,6 +10,8 @@ use std::sync::Arc;
 /// A mod's generator with the vanilla stages it asked for at registration.
 struct Adapter {
     stages: VanillaStages,
+    /// `ChunkGenerator::declines_chunks`, asked once.
+    declines: bool,
     generator: Arc<dyn ChunkGenerator>,
 }
 impl ModChunkGenerator for Adapter {
@@ -25,6 +27,29 @@ impl ModChunkGenerator for Adapter {
     }
     fn vanilla_stages(&self) -> VanillaStages {
         self.stages
+    }
+    fn declines_chunks(&self) -> bool {
+        self.declines
+    }
+    fn stages_at(&self, level: &str, seed: i64, pos: ChunkPos) -> VanillaStages {
+        let mod_api::VanillaStages {
+            surface,
+            carvers,
+            structures,
+            features,
+        } = self.generator.stages_at(level, seed, pos);
+        VanillaStages {
+            surface,
+            carvers,
+            structures,
+            features,
+        }
+    }
+    fn owns_chunk(&self, level: &str, seed: i64, pos: ChunkPos) -> bool {
+        self.generator.owns_chunk(level, seed, pos)
+    }
+    fn mobs_at(&self, level: &str, seed: i64, pos: ChunkPos) -> bool {
+        self.generator.vanilla_mobs_at(level, seed, pos)
     }
 }
 
@@ -64,6 +89,9 @@ impl ChunkAccess for Converting<'_> {
             .to_engine(state)
             .is_ok_and(|state| self.inner.set_block(pos, state))
     }
+    fn biome_at(&self, pos: [i32; 3]) -> Option<String> {
+        self.inner.biome_at(pos)
+    }
 }
 
 pub(in crate::game) fn installed_chunk_generators() -> ModChunkGenerators {
@@ -84,16 +112,33 @@ pub(in crate::game) fn installed_chunk_generators() -> ModChunkGenerators {
             };
             (
                 id,
-                Arc::new(Adapter { stages, generator }) as Arc<dyn ModChunkGenerator>,
+                Arc::new(Adapter {
+                    stages,
+                    declines: generator.declines_chunks(),
+                    generator,
+                }) as Arc<dyn ModChunkGenerator>,
             )
         })
         .collect()
 }
 
-/// Hand the chunk generators the mods registered to the engine, before any world opens.
+/// Hand the chunk generators the mods registered to the engine, before any world opens, and the
+/// vanilla levels they own.
 pub(in crate::game) fn install() {
     if install_mod_chunk_generators(installed_chunk_generators()).is_err() {
         log::warn!("Mod chunk generators already installed; keeping the first table");
+    }
+    let replacements: horizon_world::worldgen::mod_generators::LevelGeneratorReplacements =
+        mod_api::__private::level_generator_replacements()
+            .into_iter()
+            .collect();
+    for (level, generator) in &replacements {
+        log::info!("Horizon: the generator {generator} owns the level {level}");
+    }
+    if horizon_world::worldgen::mod_generators::install_level_generator_replacements(replacements)
+        .is_err()
+    {
+        log::warn!("Level generator replacements already installed; keeping the first table");
     }
 }
 

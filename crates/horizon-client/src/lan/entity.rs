@@ -107,6 +107,9 @@ pub struct EntityState {
     /// A player a native mod hid (`native_hide_player`): only clients whose
     /// player has at least this permission level track it.
     pub hidden: Option<u8>,
+    /// A tracking range in blocks a mod gave the entity, in place of its type's
+    /// (`entity_set_tracking_range`). None: the type's.
+    pub tracking_range: Option<f64>,
 }
 
 impl EntityState {
@@ -142,6 +145,7 @@ impl EntityState {
         self.spectator = false;
         self.watching = false;
         self.hidden = None;
+        self.tracking_range = None;
     }
 }
 
@@ -265,6 +269,8 @@ struct ServerEntity {
     /// whether velocity is tracked, whether it is an `AbstractArrow` and its
     /// `AbstractHurtingProjectile.accelerationPower`.
     range: i32,
+    /// A range in blocks a mod gave the entity (`EntityState::tracking_range`), whole blocks up.
+    range_override: Option<i32>,
     interval: u32,
     track_deltas: bool,
     arrow: bool,
@@ -378,7 +384,19 @@ fn full_precision_required(e: &EntityState, delta: [i64; 3]) -> bool {
     e.vertical_collision && vertical || e.horizontal_collision && horizontal
 }
 
+/// A mod's tracking range in whole blocks, rounded up; a range that is not finite or is negative
+/// counts as none.
+fn override_blocks(blocks: Option<f64>) -> Option<i32> {
+    blocks
+        .filter(|b| b.is_finite() && *b >= 0.0)
+        .map(|b| b.min(1_000_000.0).ceil() as i32)
+}
+
 impl ServerEntity {
+    /// The tracking range in blocks: a mod's, or the type's chunks.
+    fn range_blocks(&self) -> i32 {
+        self.range_override.unwrap_or(self.range * 16)
+    }
     /// `new ServerEntity`: the entity as it is when it joins the level.
     fn new(e: &EntityState, kind: Option<i32>, riding: &Riding) -> Self {
         let (range, interval, track_deltas) = tracking::settings(&e.kind);
@@ -389,6 +407,7 @@ impl ServerEntity {
             }),
             kind,
             range: i32::from(range),
+            range_override: override_blocks(e.tracking_range),
             interval,
             track_deltas,
             arrow: is_arrow(&e.kind),
@@ -852,9 +871,89 @@ pub struct Tracker {
     events: Vec<TrackEvent>,
     /// The cells this client tracks whole (`cells`).
     verified: crate::fast_hash::FxHashMap<(i32, i32), cells::Verified>,
+    /// Entities (by UUID) a native mod hid from this client alone
+    /// (`entity_set_visible_to`): never paired with it, whatever the other rules say.
+    hidden: crate::fast_hash::FxHashSet<u128>,
+    /// Entity data (by entity UUID) a native mod keeps for this client alone
+    /// (`player_watch_entity_data`): put over what the game sends it for that entity.
+    watches: crate::fast_hash::FxHashMap<u128, Vec<(u8, i32, Value)>>,
+    /// The fake entities a native mod showed this client alone (`player_spawn_client_entity`).
+    client_entities: crate::fast_hash::FxHashSet<i32>,
+    /// How many ids `player_spawn_client_entity` has handed out, for the next one.
+    client_entity_next: u32,
+    /// The entities (by UUID) hidden from this client since its last sweep: the cells that hold one are
+    /// dropped from `verified` at the start of the next sweep (`cells::drop_hidden`).
+    hide_added: Vec<u128>,
 }
 
+/// Where the ids of a client's fake entities start: far above any id the level hands out.
+pub const CLIENT_ENTITY_BASE: i32 = 1 << 30;
+/// The most fake entities one client may hold.
+pub const CLIENT_ENTITY_MAX: usize = 4096;
+/// The most entities hidden from one client between two of its sweeps that drop only their own cells
+/// (`Tracker::hide_added`); past it every cell is dropped.
+const HIDE_ADDED_MAX: usize = 1024;
+
 impl Tracker {
+    /// Keeps `values` over the data the game sends this client for the entity `uuid`, or lets go
+    /// of them (`None`). Whether this client had values kept for it.
+    pub fn watch_entity_data(&mut self, uuid: u128, values: Option<Vec<(u8, i32, Value)>>) -> bool {
+        match values {
+            Some(values) => self.watches.insert(uuid, values).is_some(),
+            None => self.watches.remove(&uuid).is_some(),
+        }
+    }
+    /// A new id for a fake entity of this client, or none while it holds the most it may.
+    pub fn client_entity_add(&mut self) -> Option<i32> {
+        if self.client_entities.len() >= CLIENT_ENTITY_MAX {
+            return None;
+        }
+        loop {
+            let id = CLIENT_ENTITY_BASE + (self.client_entity_next & ((1 << 29) - 1)) as i32;
+            self.client_entity_next = self.client_entity_next.wrapping_add(1);
+            if self.client_entities.insert(id) {
+                return Some(id);
+            }
+        }
+    }
+    /// Whether this client holds the fake entity `id`.
+    pub fn client_entity_held(&self, id: i32) -> bool {
+        self.client_entities.contains(&id)
+    }
+    /// Forgets the fake entity `id`; whether this client held it.
+    pub fn client_entity_drop(&mut self, id: i32) -> bool {
+        self.client_entities.remove(&id)
+    }
+    /// Hides the entity `uuid` from this client (`false`: it already was), or shows it
+    /// again (`false`: it was not hidden). The next sweep pairs or unpairs it.
+    pub fn set_entity_hidden(&mut self, uuid: u128, hidden: bool) -> bool {
+        if hidden {
+            let added = self.hidden.insert(uuid);
+            if added {
+                self.note_hidden(uuid);
+            }
+            added
+        } else {
+            self.hidden.remove(&uuid)
+        }
+    }
+    /// Notes `uuid` as hidden since the last sweep; past [`HIDE_ADDED_MAX`] of them
+    /// (a cap that hides thousands at once, a client that is not swept) every cell is dropped instead.
+    fn note_hidden(&mut self, uuid: u128) {
+        if self.verified.is_empty() {
+            return;
+        }
+        if self.hide_added.len() >= HIDE_ADDED_MAX {
+            self.verified.clear();
+            self.hide_added.clear();
+        } else {
+            self.hide_added.push(uuid);
+        }
+    }
+    /// Whether a native mod hid the entity `uuid` from this client.
+    pub fn entity_hidden(&self, uuid: u128) -> bool {
+        self.hidden.contains(&uuid)
+    }
     /// The bytes of its tables, from their capacities.
     pub fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
@@ -871,6 +970,7 @@ impl Tracker {
     /// from the client.
     pub fn clear(&mut self) {
         self.verified.clear();
+        self.hide_added.clear();
         let events = &mut self.events;
         events.extend(self.seen.drain().map(|(entity, tracked)| TrackEvent {
             start: false,
@@ -942,6 +1042,7 @@ struct Probe {
     x: f64,
     z: f64,
     id: i32,
+    uuid: u128,
     range: i32,
     chunk: u32,
     spectator: bool,
@@ -1038,6 +1139,70 @@ fn vanilla_body(packet: &play::Clientbound) -> Vec<u8> {
     .encode()
 }
 
+/// Puts the data a native mod keeps for this client (`Tracker::watches`) over what the tick
+/// sent it from `from` on: each `SetEntityData` of a watched entity gets the kept entries
+/// (replacing the same index), and a pairing that sent none gets one after its `AddEntity`.
+fn apply_watches(v: &mut Viewer, from: usize) {
+    use horizon_protocol::{buf::Reader, ids::play::clientbound as ids};
+    let tail: Vec<super::Body> = v.out.split_off(from.min(v.out.len()));
+    let mut pending: Option<(i32, u128)> = None;
+    let flush = |v: &mut Viewer, pending: &mut Option<(i32, u128)>| {
+        if let Some((id, uuid)) = pending.take() {
+            let values = v.tracker.watches[&uuid].clone();
+            let packet = play::Clientbound::SetEntityData(SetEntityData { id, values });
+            v.out.push(super::Body::from(packet.encode()));
+        }
+    };
+    for body in tail {
+        let mut r = Reader::new(&body);
+        let Ok(packet_id) = r.varint() else {
+            flush(v, &mut pending);
+            v.out.push(body);
+            continue;
+        };
+        let watched = |v: &Viewer, id: i32| {
+            v.tracker
+                .seen
+                .get(&id)
+                .map(|t| t.uuid)
+                .filter(|u| v.tracker.watches.contains_key(u))
+        };
+        if packet_id == ids::SET_ENTITY_DATA {
+            if let Ok(play::Clientbound::SetEntityData(mut data)) =
+                play::Clientbound::decode(packet_id, &body[r.position()..])
+                && let Some(uuid) = watched(v, data.id)
+            {
+                for kept in &v.tracker.watches[&uuid] {
+                    match data.values.iter_mut().find(|m| m.0 == kept.0) {
+                        Some(slot) => *slot = kept.clone(),
+                        None => data.values.push(kept.clone()),
+                    }
+                }
+                if pending.is_some_and(|p| p.0 == data.id) {
+                    pending = None;
+                }
+                flush(v, &mut pending);
+                v.out.push(super::Body::from(
+                    play::Clientbound::SetEntityData(data).encode(),
+                ));
+                continue;
+            }
+        } else if packet_id == ids::ADD_ENTITY
+            && let Ok(play::Clientbound::AddEntity(add)) =
+                play::Clientbound::decode(packet_id, &body[r.position()..])
+        {
+            flush(v, &mut pending);
+            let uuid = watched(v, add.id);
+            v.out.push(body);
+            pending = uuid.map(|u| (add.id, u));
+            continue;
+        }
+        flush(v, &mut pending);
+        v.out.push(body);
+    }
+    flush(v, &mut pending);
+}
+
 /// One entity's packets, encoded once for all the clients they go to.
 #[derive(Default)]
 struct Bodies {
@@ -1092,13 +1257,16 @@ impl Entities {
             s.seen = self.tick;
             // Pairing has already happened by the time the next pass runs.
             s.added = false;
-            let mut range = s.range;
+            let mut range = s.range_blocks();
             let mut pending = riding.passengers(e.id).to_vec();
             while let Some(id) = pending.pop() {
                 if let Some(passenger) = self.states.get(&id) {
-                    range = range.max(passenger.range);
+                    range = range.max(passenger.range_blocks());
                 } else if let Some(passenger) = entities.iter().find(|p| p.id == id) {
-                    range = range.max(i32::from(tracking::settings(&passenger.kind).0));
+                    range = range.max(
+                        override_blocks(passenger.tracking_range)
+                            .unwrap_or(i32::from(tracking::settings(&passenger.kind).0) * 16),
+                    );
                 }
                 pending.extend_from_slice(riding.passengers(id));
             }
@@ -1106,9 +1274,8 @@ impl Entities {
                 x: e.position[0],
                 z: e.position[2],
                 id: e.id,
-                range: self
-                    .range_percent
-                    .map_or(range * 16, |p| p * (range * 16) / 100),
+                uuid: e.uuid,
+                range: self.range_percent.map_or(range, |p| p * range / 100),
                 chunk: 0,
                 spectator: e.spectator,
                 watching: e.watching,
@@ -1221,6 +1388,32 @@ impl Entities {
         entities: &[&EntityState],
         riding: &Riding,
         viewers: &mut [Viewer],
+        kind: impl FnMut(&str) -> Option<i32>,
+    ) {
+        // Where each client's output stood, for the ones with data a mod keeps (almost none).
+        let marks: Vec<usize> = viewers
+            .iter()
+            .map(|v| {
+                if v.tracker.watches.is_empty() {
+                    usize::MAX
+                } else {
+                    v.out.len()
+                }
+            })
+            .collect();
+        self.track(entities, riding, viewers, kind);
+        for (v, mark) in viewers.iter_mut().zip(marks) {
+            if mark != usize::MAX {
+                apply_watches(v, mark);
+            }
+        }
+    }
+
+    fn track(
+        &mut self,
+        entities: &[&EntityState],
+        riding: &Riding,
+        viewers: &mut [Viewer],
         mut kind: impl FnMut(&str) -> Option<i32>,
     ) {
         self.tick = self.tick.wrapping_add(1);
@@ -1276,7 +1469,9 @@ impl Entities {
                 || e.spectator != s.spectator
                 || e.watching != s.watching
                 || e.hidden != s.hidden
+                || override_blocks(e.tracking_range) != s.range_override
             {
+                s.range_override = override_blocks(e.tracking_range);
                 s.section = section;
                 s.spectator = e.spectator;
                 s.watching = e.watching;
@@ -1303,9 +1498,10 @@ impl Entities {
                 x: e.position[0],
                 z: e.position[2],
                 id: e.id,
+                uuid: e.uuid,
                 range: self
                     .range_percent
-                    .map_or(s.range * 16, |p| p * (s.range * 16) / 100),
+                    .map_or(s.range_blocks(), |p| p * s.range_blocks() / 100),
                 chunk,
                 spectator: e.spectator,
                 watching: e.watching,
@@ -1319,17 +1515,15 @@ impl Entities {
             let Some(own) = self.states.get(&vehicle).filter(|s| s.seen == now) else {
                 continue;
             };
-            let (index, mut range) = (own.index, own.range);
+            let (index, mut range) = (own.index, own.range_blocks());
             let mut pending = passengers.clone();
             while let Some(id) = pending.pop() {
                 if let Some(s) = self.states.get(&id).filter(|s| s.seen == now) {
-                    range = range.max(s.range);
+                    range = range.max(s.range_blocks());
                 }
                 pending.extend_from_slice(riding.passengers(id));
             }
-            self.probes[index].range = self
-                .range_percent
-                .map_or(range * 16, |p| p * (range * 16) / 100);
+            self.probes[index].range = self.range_percent.map_or(range, |p| p * range / 100);
         }
         self.cells.update(
             now,
@@ -1368,6 +1562,11 @@ impl Entities {
             crate::parallel::par_chunks_mut(&mut players, 16, |players| {
                 for (v, flags, starts) in players {
                     flags.clear();
+                    // A cell that holds an entity hidden from it since its last
+                    // sweep is no longer one this client tracks whole.
+                    if !v.tracker.hide_added.is_empty() {
+                        cells::drop_hidden(v, probes, chunks);
+                    }
                     let mut held = vec![0; chunks.len()];
                     let (chunks, held) = (&**chunks, &mut held);
                     let mut kept = 0;
@@ -1667,7 +1866,8 @@ impl Entities {
             })
             .collect();
         let (pairs, is_moved, synced_ranges) = (&*pairs, &*is_moved, &*synced_ranges);
-        horizon_threads::par_chunks_mut(&mut made, 64, |part| {
+        let lanes = crate::parallel::worker_lanes();
+        crate::parallel::par_chunks_mut_on(&mut made, 64, lanes, |part| {
             let mut packets = Vec::new();
             for m in part {
                 let (s, e) = (&mut *m.state, entities[m.index]);
@@ -1703,7 +1903,7 @@ impl Entities {
         made.retain(|m| !m.changes.all.is_empty() || m.pairing.is_some());
         let made = &made;
         let mut clients: Vec<(&mut Viewer, &Vec<u8>)> = viewers.iter_mut().zip(&*flags).collect();
-        horizon_threads::par_chunks_mut(&mut clients, 4, |part| {
+        crate::parallel::par_chunks_mut_on(&mut clients, 4, lanes, |part| {
             for (v, flags) in part {
                 for m in made {
                     let f = flags[m.index];
@@ -1788,6 +1988,7 @@ mod tests {
             spectator: false,
             watching: false,
             hidden: None,
+            tracking_range: None,
         }
     }
 
@@ -2934,6 +3135,51 @@ mod tests {
         assert_eq!(level.len(), 1);
     }
 
+    /// A tracking range a mod gave an entity (`EntityState::tracking_range`, in blocks) replaces
+    /// its type's 8 chunks, and a change is met on the next tick though nothing moved: a zombie
+    /// 50 blocks away is lost at 20, tracked again at 60 and at the type's own range.
+    #[test]
+    fn a_range_a_mod_gave_replaces_the_types_and_a_change_is_met_at_once() {
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let mut me = state(0.0);
+        me.id = 1;
+        me.kind = "minecraft:player".into();
+        let mut e = state(50.0);
+        c.tick(&mut level, &[&me, &e]);
+        assert!(c.trackers[0].is_tracking(7), "the type's range");
+        e.tracking_range = Some(20.0);
+        c.tick(&mut level, &[&me, &e]);
+        assert!(!c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
+        e.tracking_range = Some(60.0);
+        c.tick(&mut level, &[&me, &e]);
+        assert!(c.trackers[0].is_tracking(7) && c.trackers[1].is_tracking(7));
+        e.tracking_range = Some(f64::NAN);
+        c.tick(&mut level, &[&me, &e]);
+        assert!(
+            c.trackers[0].is_tracking(7),
+            "a range that is no number counts as none"
+        );
+        e.tracking_range = Some(20.0);
+        c.tick(&mut level, &[&me, &e]);
+        assert!(!c.trackers[0].is_tracking(7));
+        e.tracking_range = None;
+        c.tick(&mut level, &[&me, &e]);
+        assert!(c.trackers[0].is_tracking(7), "the type's range again");
+    }
+
+    /// The blocks a range rounds to: up, none for a range that cannot be used, capped.
+    #[test]
+    fn a_tracking_range_rounds_up_and_a_bad_one_is_none() {
+        assert_eq!(override_blocks(None), None);
+        assert_eq!(override_blocks(Some(0.0)), Some(0));
+        assert_eq!(override_blocks(Some(20.2)), Some(21));
+        assert_eq!(override_blocks(Some(-1.0)), None);
+        assert_eq!(override_blocks(Some(f64::NAN)), None);
+        assert_eq!(override_blocks(Some(f64::INFINITY)), None);
+        assert_eq!(override_blocks(Some(1e30)), Some(1_000_000));
+    }
+
     #[test]
     fn entities_in_chunks_a_client_lacks_wait_for_them() {
         let mut level = Entities::default();
@@ -3067,6 +3313,118 @@ mod tests {
         c.moved = [true, false];
         c.tick(&mut level, &[&op]);
         assert!(c.trackers[0].is_tracking(9) && !c.trackers[1].is_tracking(9));
+    }
+
+    /// `entity_set_visible_to`: an entity hidden from one client is tracked by the other and
+    /// by that client again once shown, whether it was hidden before or after being paired, and
+    /// whether the sweep skips whole cells or not.
+    #[test]
+    fn an_entity_hidden_from_one_client_is_tracked_by_the_others() {
+        for cells in [false, true] {
+            let mut level = Entities::default();
+            let mut c = Clients::new();
+            level.cells.off = !cells;
+            let zombie = state(0.0);
+            // Hidden before the first pass: only the second client is paired with it.
+            assert!(c.trackers[0].set_entity_hidden(1, true));
+            assert!(!c.trackers[0].set_entity_hidden(1, true), "already hidden");
+            c.moved = [true, true];
+            c.tick(&mut level, &[&zombie]);
+            c.tick(&mut level, &[&zombie]);
+            assert!(!c.trackers[0].is_tracking(7), "cells: {cells}");
+            assert!(c.trackers[1].is_tracking(7));
+            // Shown: the first client pairs with it on its next check.
+            assert!(c.trackers[0].set_entity_hidden(1, false));
+            c.moved = [true, false];
+            c.tick(&mut level, &[&zombie]);
+            assert!(c.trackers[0].is_tracking(7) && c.trackers[1].is_tracking(7));
+            // Hidden while tracked: removed from that client alone.
+            assert!(c.trackers[1].set_entity_hidden(1, true));
+            c.moved = [false, true];
+            c.tick(&mut level, &[&zombie]);
+            assert!(c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
+            assert!(c.trackers[1].entity_hidden(1) && !c.trackers[0].entity_hidden(1));
+            // Another entity is not affected.
+            let mut pig = state(0.0);
+            (pig.id, pig.uuid) = (8, 2);
+            c.tick(&mut level, &[&zombie, &pig]);
+            assert!(c.trackers[1].is_tracking(8));
+        }
+    }
+
+    /// `player_watch_entity_data`: the data kept for one client is put over what the game sends
+    /// that client (its pairing, which sent no data, and a later change), while the other
+    /// client gets the real values; letting go gives them back at the next change.
+    #[test]
+    fn data_kept_for_one_client_is_put_over_the_games_own() {
+        let data = |out: &[Vec<u8>]| -> Vec<Vec<(u8, i32, Value)>> {
+            out.iter()
+                .filter_map(|b| {
+                    let mut r = horizon_protocol::buf::Reader::new(b);
+                    let id = r.varint().ok()?;
+                    match play::Clientbound::decode(id, &b[r.position()..]).ok()? {
+                        play::Clientbound::SetEntityData(d) => Some(d.values),
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        let kept = (0, serializer::BYTE, Value::Byte(0x40));
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let mut zombie = state(0.0);
+        assert!(!c.trackers[0].watch_entity_data(1, Some(vec![kept.clone()])));
+        c.moved = [true, true];
+        c.tick(&mut level, &[&zombie]);
+        assert_eq!(data(&c.out[0]), vec![vec![kept.clone()]], "pairing");
+        assert!(data(&c.out[1]).is_empty());
+        c.moved = [false; 2];
+        c.tick(&mut level, &[&zombie]);
+        // A change of the flags byte and another entry: the kept byte stays, the rest is real.
+        zombie.meta = vec![
+            (0, serializer::BYTE, Value::Byte(2)),
+            (9, serializer::FLOAT, Value::Float(3.0)),
+        ];
+        c.tick(&mut level, &[&zombie]);
+        assert_eq!(
+            data(&c.out[0]),
+            vec![vec![
+                kept.clone(),
+                (9, serializer::FLOAT, Value::Float(3.0))
+            ]]
+        );
+        assert_eq!(
+            data(&c.out[1]),
+            vec![vec![
+                (0, serializer::BYTE, Value::Byte(2)),
+                (9, serializer::FLOAT, Value::Float(3.0))
+            ]]
+        );
+        // Let go: the next change is the real one again.
+        assert!(c.trackers[0].watch_entity_data(1, None));
+        assert!(!c.trackers[0].watch_entity_data(1, None));
+        zombie.meta[0].2 = Value::Byte(0);
+        c.tick(&mut level, &[&zombie]);
+        assert_eq!(
+            data(&c.out[0]),
+            vec![vec![(0, serializer::BYTE, Value::Byte(0))]]
+        );
+    }
+
+    /// A client's fake entity ids are far above the level's, each one is its own, the client
+    /// holds a limited number, and a dropped one can be told apart from one never held.
+    #[test]
+    fn fake_entity_ids_are_apart_and_limited() {
+        let mut t = Tracker::default();
+        let first = t.client_entity_add().unwrap();
+        let second = t.client_entity_add().unwrap();
+        assert!(first >= CLIENT_ENTITY_BASE && second != first);
+        assert!(t.client_entity_held(first) && !t.client_entity_held(first + 100));
+        assert!(t.client_entity_drop(first) && !t.client_entity_drop(first));
+        while t.client_entity_add().is_some() {}
+        assert_eq!(t.client_entities.len(), CLIENT_ENTITY_MAX);
+        assert!(t.client_entity_drop(second));
+        assert!(t.client_entity_add().is_some());
     }
 
     #[test]

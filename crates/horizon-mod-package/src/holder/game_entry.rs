@@ -30,7 +30,11 @@ pub fn acquire(selection: &LaunchArguments) -> Option<Capture> {
             Ok(())
         })();
         if let Err(error) = result {
-            eprintln!("Horizon: cannot acquire launcher cache leases: {error}");
+            if is_refusal(&error) {
+                eprintln!("Horizon: {error}");
+            } else {
+                eprintln!("Horizon: cannot acquire launcher cache leases: {error}");
+            }
             std::process::exit(78);
         }
         return None;
@@ -103,7 +107,7 @@ fn acquire_standalone(
         .iter()
         .map(|(path, complete)| Snapshot::capture(path, *complete))
         .collect::<io::Result<Vec<_>>>()?;
-    let claims = acquire_snapshots(&registry, &snapshots)?;
+    let claims = acquire_snapshots(&registry, &data, &snapshots)?;
     Ok(Some(Acquired {
         _record: None,
         _capture: None,
@@ -258,6 +262,7 @@ mod tests {
                 command.arg("--help");
             }
             let selection = LaunchArguments::for_command(&command).unwrap();
+            set_launcher_download("https://playhorizon.dev/download");
             acquire(&selection);
             return;
         }
@@ -315,11 +320,27 @@ mod tests {
         let output = run("game");
         assert_eq!(output.status.code(), Some(78));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("unregistered"), "{stderr}");
+        let line = stderr
+            .lines()
+            .find(|line| line.starts_with("Horizon: "))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        // The registry it read, and the fix for the usual cause: a launcher too old to
+        // register the folder it starts the game from (#21353). A current launcher can meet
+        // the refusal too, so the update is conditional.
+        let read = shown(&data.canonicalize().unwrap().join("run-leases"));
         assert!(
-            stderr.contains("this managed installation has unregistered cache directories; use Horizon Launcher Play from the same launcher data directory with the intended instance and installed version (horizon-launcher play --instance <instance> --version <tag>)"),
+            line.contains(&format!(" isn't registered in {read}. ")),
             "{stderr}"
         );
+        assert!(
+            line.ends_with(
+                "If your launcher isn't the newest, install it from \
+                 https://playhorizon.dev/download, then start Horizon with its Play button."
+            ),
+            "{stderr}"
+        );
+        assert!(line.contains("fast") && !line.contains(r"\\?\"), "{stderr}");
+        assert!(!stderr.contains("cannot acquire"), "{stderr}");
         assert!(!stderr.contains("start the launcher once"), "{stderr}");
     }
 
@@ -490,12 +511,14 @@ mod tests {
         ));
         drop(ownership);
         let cleanup = registry.lock(&directory, LockMode::Exclusive).unwrap();
-        assert_eq!(
-            acquire_standalone(&executable, &selection)
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::WouldBlock
+        let error = acquire_standalone(&executable, &selection).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(is_refusal(&error));
+        assert!(
+            error.to_string().ends_with(
+                "game is being cleaned up by the launcher. Wait for it to finish, then start Horizon again."
+            ),
+            "{error}"
         );
         std::fs::remove_file(install.join(".installed")).unwrap();
         drop(cleanup);
@@ -665,21 +688,51 @@ mod tests {
         );
         std::fs::rename(install.join(".installed"), install.join("old-marker")).unwrap();
         std::fs::write(install.join(".installed"), b"").unwrap();
-        assert!(acquire_snapshots(&registry, &[snapshot]).is_err());
+        assert!(acquire_snapshots(&registry, root.path(), &[snapshot]).is_err());
         let snapshot = Snapshot::capture(&install, true).unwrap();
         #[cfg(windows)]
         {
             // Retained Windows directory handles exclude replacement itself.
             assert!(std::fs::rename(&install, root.path().join("old-install")).is_err());
-            assert!(acquire_snapshots(&registry, &[snapshot]).is_ok());
+            assert!(acquire_snapshots(&registry, root.path(), &[snapshot]).is_ok());
         }
         #[cfg(unix)]
         {
             std::fs::rename(&install, root.path().join("old-install")).unwrap();
             std::fs::create_dir(&install).unwrap();
             std::fs::write(install.join(".installed"), b"").unwrap();
-            assert!(acquire_snapshots(&registry, &[snapshot]).is_err());
+            assert!(acquire_snapshots(&registry, root.path(), &[snapshot]).is_err());
         }
+    }
+
+    #[test]
+    fn refusals_name_the_folder_as_the_player_knows_it() {
+        let folder = Path::new(r"\\?\C:\Horizon\versions\nightly");
+        assert_eq!(
+            unregistered(
+                folder,
+                Path::new(r"\\?\C:\Horizon"),
+                Some("https://playhorizon.dev/download")
+            ),
+            format!(
+                r"C:\Horizon\versions\nightly isn't registered in C:\Horizon{}run-leases. If your launcher isn't the newest, install it from https://playhorizon.dev/download, then start Horizon with its Play button.",
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        // A build that gives no page names no site.
+        assert_eq!(
+            unregistered(folder, Path::new(r"\\?\C:\Horizon"), None),
+            format!(
+                r"C:\Horizon\versions\nightly isn't registered in C:\Horizon{}run-leases. If your launcher isn't the newest, update it, then start Horizon with its Play button.",
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        assert_eq!(
+            busy(Some(Path::new(r"\\?\UNC\server\share\game"))),
+            r"\\server\share\game is being cleaned up by the launcher. Wait for it to finish, then start Horizon again."
+        );
+        assert!(is_refusal(&lease_error(crate::runtime_leases::Error::Busy)));
+        assert!(!is_refusal(&io::ErrorKind::NotFound.into()));
     }
 
     #[test]

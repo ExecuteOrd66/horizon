@@ -3,8 +3,12 @@
 //! does, answers keep-alives and pings, accepts teleports, acknowledges chunk batches, and moves at 20 Hz.
 //!
 //! Bots fly a little above the ground, so the server must give them creative mode (`gamemode=creative`
-//! and `force-gamemode=true`): they never touch blocks, so they need no world of their own, and no server
-//! can refuse their moves for walking into terrain. Every behaviour is deterministic from `--seed`.
+//! and `force-gamemode=true`): they need no world of their own, and no server can refuse their moves for
+//! walking into terrain. Every behaviour is deterministic from `--seed`.
+//!
+//! `--behaviour build` changes the world, for a block log's and chat moderation's load (src/build.rs): the bots
+//! place and break blocks in the air, use a chest, chat and send `/msg`. The report counts the block changes the
+//! server told each bot of (`block_changes`), the chests opened, and the chat lines and `/msg` sent.
 //!
 //! `--behaviour fight` is the exception: the bots play in survival (`gamemode=survival`, `force-gamemode=true`,
 //! and `allow-flight=true` because they hold their spawn height instead of standing on terrain they cannot
@@ -21,6 +25,9 @@
 //! Each bot also keeps the chunks it holds, as a client's chunk cache does, so the report tells chunks that
 //! entered the view apart from chunks sent again while the bot still held them (`resent`), and counts the
 //! times the server pulled a bot back (`pulled_back`: a teleport after the first, as for "moved too quickly").
+//! A teleport that lands more than 64 blocks from both the bot and the spot its walk centres on isn't a pull-back:
+//! the server moved the bot (a /tp, as `tools/server_bench.py --spread` sends), and it walks around where it
+//! landed from then on.
 
 //! The report also has wire bytes in and out (`bytes_in`, `bytes_out`, per bot and in total, after
 //! compression) and join-time percentiles (`join_time`: p50, p99 and max in milliseconds).
@@ -40,6 +47,7 @@ use horizon_protocol::{
     },
 };
 use serde_json::json;
+mod build;
 mod far;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -57,7 +65,10 @@ horizon-bots: load-test bots for a Minecraft Java Edition 26.3 server (offline m
 
   --server HOST:PORT     default 127.0.0.1:25565
   --bots N               default 10
-  --behaviour B          idle, hotbar, walk, explore, fight or mixed (60 % walk, 20 % explore, 20 % idle); default mixed.
+  --behaviour B          idle, hotbar, walk, explore, fight, build or mixed (60 % walk, 20 % explore, 20 % idle);
+                         default mixed.
+                         build: each at its own spot over the spawn, places and breaks blocks, moves a stack
+                         into or out of a chest, chats and sends /msg to another bot (--build-rate...).
                          fight needs gamemode=survival, force-gamemode=true and allow-flight=true.
                          stand: stays on the ground where the server puts it (/tp), for a survival test.
                          One abusive client, to test a server's limits (run it beside a normal crowd):
@@ -94,6 +105,10 @@ horizon-bots: load-test bots for a Minecraft Java Edition 26.3 server (offline m
   --seed N               default 12345
   --explore-speed B      blocks a second an explore bot flies; default 22 (as fast as chunks come)
   --explore-distance B   stop exploring after B blocks, then hold position; default unlimited
+  --build-rate N         build bots: blocks placed or broken a second, 20 at most; default 2
+  --chest-every S        build bots: seconds between chest visits; default 20
+  --chat-every S         build bots: seconds between chat lines; default 10
+  --msg-every S          build bots: seconds between /msg; default 30 (each of these four: 0 for none)
   --pvp B                fight bots also attack each other (true or false); default true
   --crits                fight bots swing at a sword's full strength (every 13 ticks) and jump into every
                          other swing, landing it while falling: a critical hit, then a sweep from the
@@ -106,6 +121,7 @@ horizon-bots: load-test bots for a Minecraft Java Edition 26.3 server (offline m
                          bot's tiles, bytes and seconds (src/far.rs), and each second's line how many bots
                          finished their pass (far_done)
   --far-after S          start asking S seconds after joining (after a /tp to spread the bots); default 3
+  --far-exit             stop (and write the report) once every bot has finished its far pass, instead of at --seconds
   --far-dump DIR         keep every tile each bot got in DIR/<name>.tiles, to compare servers byte for byte
   --height H             blocks above spawn the bots fly at (walk, explore, idle); default 24
   --ground               claim the ground in every move (with --height 0 on a flat world: walking
@@ -130,6 +146,7 @@ enum Behaviour {
     Walk,
     Explore,
     Fight,
+    Build,
     FloodMove,
     FloodAcks,
     FloodPackets,
@@ -151,6 +168,7 @@ impl Behaviour {
             Self::Walk => "walk",
             Self::Explore => "explore",
             Self::Fight => "fight",
+            Self::Build => "build",
             Self::FloodMove => "flood-move",
             Self::FloodAcks => "flood-acks",
             Self::FloodPackets => "flood-packets",
@@ -177,6 +195,8 @@ struct Options {
     explore_speed: f64,
     explore_distance: f64,
     pvp: bool,
+    /// --build-rate, --chest-every, --chat-every, --msg-every.
+    build: build::Rates,
     /// The players or entity UUIDs to attack, how long after joining to start,
     /// and how many rounds.
     attack: Option<String>,
@@ -209,6 +229,7 @@ struct Options {
     /// --far: far terrain out to this many chunks (0: none), from this long after joining.
     far: u32,
     far_after: f64,
+    far_exit: bool,
     far_dump: Option<String>,
 }
 
@@ -225,6 +246,7 @@ fn options() -> Result<Options, String> {
         explore_speed: 22.0,
         explore_distance: f64::INFINITY,
         pvp: true,
+        build: build::Rates::default(),
         attack: None,
         attack_after: 5.0,
         attack_rounds: u32::MAX,
@@ -246,6 +268,7 @@ fn options() -> Result<Options, String> {
         timer: 1.0,
         far: 0,
         far_after: 3.0,
+        far_exit: false,
         far_dump: None,
     };
     let mut args = std::env::args().skip(1);
@@ -274,6 +297,10 @@ fn options() -> Result<Options, String> {
             o.ground = true;
             continue;
         }
+        if arg == "--far-exit" {
+            o.far_exit = true;
+            continue;
+        }
         let value = args.next().ok_or(format!("{arg} needs a value"))?;
         let number = |what: &str| format!("{arg} needs {what}, not {value:?}");
         match arg.as_str() {
@@ -295,6 +322,24 @@ fn options() -> Result<Options, String> {
                 o.explore_distance = value.parse().map_err(|_| number("positive blocks"))?;
                 if !o.explore_distance.is_finite() || o.explore_distance <= 0.0 {
                     return Err(number("positive finite blocks"));
+                }
+            }
+            "--build-rate" => {
+                o.build.blocks_per_second =
+                    value.parse().map_err(|_| number("changes a second"))?;
+                if !(0.0..=20.0).contains(&o.build.blocks_per_second) {
+                    return Err(number("0 to 20 changes a second"));
+                }
+            }
+            "--chest-every" | "--chat-every" | "--msg-every" => {
+                let seconds: f64 = value.parse().map_err(|_| number("seconds"))?;
+                if !(seconds == 0.0 || (1.0..=86_400.0).contains(&seconds)) {
+                    return Err(number("0, or 1 to 86400 seconds"));
+                }
+                match arg.as_str() {
+                    "--chest-every" => o.build.chest_every = seconds,
+                    "--chat-every" => o.build.chat_every = seconds,
+                    _ => o.build.msg_every = seconds,
                 }
             }
             "--pvp" => o.pvp = value.parse().map_err(|_| number("true or false"))?,
@@ -380,11 +425,12 @@ fn options() -> Result<Options, String> {
             _ => return Err(format!("unknown option {arg}; --help lists them")),
         }
     }
-    const BEHAVIOURS: [&str; 17] = [
+    const BEHAVIOURS: [&str; 18] = [
         "idle",
         "walk",
         "explore",
         "fight",
+        "build",
         "mixed",
         "stand",
         "hotbar",
@@ -401,7 +447,7 @@ fn options() -> Result<Options, String> {
     ];
     if !BEHAVIOURS.contains(&o.behaviour.as_str()) {
         return Err(format!(
-            "--behaviour {}: use idle, walk, explore, fight, mixed or a flood behaviour (--help lists them)",
+            "--behaviour {}: use idle, walk, explore, fight, build, mixed or a flood behaviour (--help lists them)",
             o.behaviour
         ));
     }
@@ -420,7 +466,7 @@ struct Bot {
     /// Different chunks received over the run.
     unique: AtomicU64,
     forgotten: AtomicU64,
-    /// Teleports after the spawn one: the server refused a move.
+    /// Teleports after the spawn one that land near the bot or its anchor: the server refused a move.
     pulled_back: AtomicU64,
     /// Ticks the bot couldn't move because it didn't hold its chunk yet.
     waited: AtomicU64,
@@ -432,6 +478,10 @@ struct Bot {
     held: Mutex<HashSet<(i32, i32)>>,
     /// Where the server last put the bot (a teleport), to start from.
     teleport: Mutex<Option<[f64; 3]>>,
+    /// Where a teleport that moved the bot far put it (`re_anchor`): its walk's new anchor. Set with `teleport`.
+    moved: Mutex<Option<[f64; 3]>>,
+    /// Where the bot last told the server it is (its last move).
+    sent: Mutex<Option<[f64; 3]>>,
     error: Mutex<Option<String>>,
     joined_after_ms: AtomicU64,
     /// The connection's byte counters (wire bytes, after compression and encryption), set once it is open.
@@ -444,6 +494,8 @@ struct Bot {
     health: Mutex<Option<f32>>,
     /// --far: the far terrain it asks for.
     far: far::Far,
+    /// What a build bot did, and what the server told it of it.
+    build: build::Seen,
 }
 
 impl Bot {
@@ -709,6 +761,19 @@ fn walk_step(
         pos[0] += dx / distance * step;
         pos[2] += dz / distance * step;
     }
+}
+
+/// How far a teleport lands from the bot for vanilla's client to take it as a jump rather than a correction
+/// (`ClientPacketListener.setValuesFromPositionPacket`: a distance squared over 4096). It is also past the
+/// farthest a walking bot gets from its anchor (`walk_step`: 8 + 40 blocks).
+const FAR_TELEPORT: f64 = 64.0;
+
+/// The anchor a teleport to `to` gives the bot when it lands more than FAR_TELEPORT from both where the bot is
+/// (`at`) and its `anchor`: the server moved it (a /tp), so its walk centres there and it wasn't pulled back.
+/// A pull-back lands where the server last accepted the bot: near where it is, or at its anchor when the
+/// server refused every move (flood-move, whose moves are each 64 to 256 blocks).
+fn re_anchor(anchor: [f64; 3], at: [f64; 3], to: [f64; 3]) -> Option<[f64; 3]> {
+    (distance(at, to) > FAR_TELEPORT && distance(anchor, to) > FAR_TELEPORT).then_some(to)
 }
 
 /// One bot thread that panics poisons the locks it held; the others and the report go on.
@@ -1040,7 +1105,8 @@ fn read(
     let send = |body: Vec<u8>| lock(&writer).send(&body);
     let mut seen = HashSet::new();
     let mut batch = BatchSize::new();
-    let mut teleports = 0u64;
+    // The spot the bot's walk centres on, as the teleports tell it: the spawn (the first), then the last far one.
+    let mut anchor: Option<[f64; 3]> = None;
     loop {
         if bot.deaf.load(Ordering::Relaxed) {
             while bot.online.load(Ordering::SeqCst) {
@@ -1060,6 +1126,7 @@ fn read(
         if let Some(c) = &mut capture {
             c.record(id, &body);
         }
+        bot.build.packet(id, &body);
         let mut r = Reader::new(&body);
         let sent = match id {
             cb::SET_TIME => {
@@ -1147,9 +1214,18 @@ fn read(
                         }
                     });
                     *at = Some(pos);
-                    teleports += 1;
-                    if teleports > 1 {
-                        bot.pulled_back.fetch_add(1, Ordering::Relaxed);
+                    match anchor {
+                        None => anchor = Some(pos),
+                        Some(old) => {
+                            let last = lock(&bot.sent).unwrap_or(old);
+                            if let Some(new) = re_anchor(old, last, pos) {
+                                // Under the `teleport` lock, so the bot takes both together.
+                                anchor = Some(new);
+                                *lock(&bot.moved) = Some(new);
+                            } else {
+                                bot.pulled_back.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                     send(
                         play::Serverbound::AcceptTeleportation(play::AcceptTeleportation {
@@ -1237,8 +1313,8 @@ fn run_bot(
         thread::spawn(move || read(reader, writer, bot, track, ack_rate, capture));
     }
     use ids::play::serverbound as sb;
-    // Wait for the spawn position.
-    let spawn = loop {
+    // Wait for the spawn position. The walk centres on it, until a teleport moves the bot far (`re_anchor`).
+    let mut spawn = loop {
         if let Some(at) = *lock(&bot.teleport) {
             break at;
         }
@@ -1298,6 +1374,8 @@ fn run_bot(
     };
     let mut since_attack = ATTACK_COOLDOWN_TICKS;
     let mut crits = Crits::default();
+    let mut builder = (behaviour == Behaviour::Build)
+        .then(|| build::Builder::new(o.build, o.seed, index, o.bots, &name));
     let heading = random.unit() * std::f64::consts::TAU;
     let mut explored = 0.0_f64;
     let mut target = pos;
@@ -1308,9 +1386,14 @@ fn run_bot(
         if lock(&until).is_some_and(|u| Instant::now() >= u) || !bot.online.load(Ordering::SeqCst) {
             break;
         }
-        // A teleport from the server wins over where the bot thought it was.
+        // A teleport from the server wins over where the bot thought it was. One that moved it far makes where
+        // it landed the walk's centre, and its target, so the bot walks around there.
         if let Some(at) = lock(&bot.teleport).take() {
             pos = at;
+            if let Some(moved) = lock(&bot.moved).take() {
+                spawn = moved;
+                target = moved;
+            }
         }
         let here = ((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
         // The abusive client doesn't wait for its chunk, as a real client must.
@@ -1368,6 +1451,14 @@ fn run_bot(
         } else {
             match behaviour {
                 Behaviour::Idle | Behaviour::Stand | Behaviour::Hotbar => {}
+                Behaviour::Build => {
+                    if let Some(builder) = &mut builder {
+                        for body in builder.tick(&mut pos, spawn, cruise, &mut sequence, &bot.build)
+                        {
+                            send(body);
+                        }
+                    }
+                }
                 Behaviour::Walk => walk_step(&mut pos, &mut target, spawn, cruise, &mut random),
                 Behaviour::Fight => {
                     let near = lock(&bot.entities).nearest(pos, o.pvp, &bots);
@@ -1508,6 +1599,7 @@ fn run_bot(
                 );
             }
         }
+        *lock(&bot.sent) = Some(pos);
         let ok = send(
             play::Serverbound::MovePlayerPos(play::MovePlayerPos {
                 x: pos[0],
@@ -1546,6 +1638,7 @@ fn behaviour_of(mode: &str, index: usize) -> Behaviour {
         "walk" => Behaviour::Walk,
         "explore" => Behaviour::Explore,
         "fight" => Behaviour::Fight,
+        "build" => Behaviour::Build,
         "flood-move" => Behaviour::FloodMove,
         "flood-acks" => Behaviour::FloodAcks,
         "flood-packets" => Behaviour::FloodPackets,
@@ -1616,6 +1709,7 @@ fn main() {
             first = Some(Instant::now());
             *lock(&until) = Some(Instant::now() + Duration::from_secs(o.seconds));
         }
+        let far_done = bots.iter().filter(|b| b.far.is_finished()).count();
         println!(
             "{}",
             json!({
@@ -1630,12 +1724,14 @@ fn main() {
                 "pulled_back": total(|b| &b.pulled_back),
                 "waited_ticks": total(|b| &b.waited),
                 "attacks": total(|b| &b.attacks),
+                "block_changes": total(|b| &b.build.block_changes),
                 // Bots whose far plan is done: every tile asked for and answered.
-                "far_done": bots.iter().filter(|b| b.far.is_finished()).count(),
+                "far_done": far_done,
             })
         );
         previous_chunks = chunks;
-        let over = lock(&until).is_some_and(|u| Instant::now() >= u);
+        let far_over = o.far_exit && o.far > 0 && far_done == o.bots;
+        let over = far_over || lock(&until).is_some_and(|u| Instant::now() >= u);
         let all_failed = failed == o.bots;
         if over || all_failed || (first.is_none() && start.elapsed() > Duration::from_secs(120)) {
             *lock(&until) = Some(Instant::now());
@@ -1661,6 +1757,10 @@ fn main() {
         "pulled_back": bots.iter().map(|b| b.pulled_back.load(Ordering::Relaxed)).sum::<u64>(),
         "waited_ticks": bots.iter().map(|b| b.waited.load(Ordering::Relaxed)).sum::<u64>(),
         "attacks": bots.iter().map(|b| b.attacks.load(Ordering::Relaxed)).sum::<u64>(),
+        "block_changes": bots.iter().map(|b| b.build.block_changes.load(Ordering::Relaxed)).sum::<u64>(),
+        "chests_opened": bots.iter().map(|b| b.build.chests_opened.load(Ordering::Relaxed)).sum::<u64>(),
+        "chat_lines": bots.iter().map(|b| b.build.chat_lines.load(Ordering::Relaxed)).sum::<u64>(),
+        "msgs": bots.iter().map(|b| b.build.msgs.load(Ordering::Relaxed)).sum::<u64>(),
         "bytes_in": bots.iter().map(|b| b.bytes_in()).sum::<u64>(),
         "bytes_out": bots.iter().map(|b| b.bytes_out()).sum::<u64>(),
         "join_time": join_summary(
@@ -1684,6 +1784,7 @@ fn main() {
             "explore_complete": b.explore_complete.load(Ordering::Relaxed),
             "error": *lock(&b.error),
             "attacks": b.attacks.load(Ordering::Relaxed),
+            "block_changes": b.build.block_changes.load(Ordering::Relaxed),
             "health": *lock(&b.health),
             "far": (o.far > 0).then(|| b.far.report()),
         })).collect::<Vec<_>>(),
@@ -1955,6 +2056,34 @@ mod tests {
         assert!(first.is_some_and(|t| t > 30));
         assert!((target.1[0] - pos[0]).abs() <= ATTACK_REACH);
         assert!(pos[0] < 10.0 - CLOSE_IN + 1e-9);
+    }
+
+    #[test]
+    fn a_far_teleport_moves_the_anchor_and_a_pull_back_keeps_it() {
+        // The spawn, on the ground; the bots fly 24 blocks above it.
+        let spawn = [0.5, 64.0, 0.5];
+        // A walking bot pulled back a couple of blocks.
+        assert_eq!(
+            re_anchor(spawn, [20.0, 88.0, 30.0], [18.5, 88.0, 29.0]),
+            None
+        );
+        // An explore bot 2000 blocks out, pulled back 5: far from its anchor, not from where it is.
+        assert_eq!(
+            re_anchor(spawn, [2000.0, 88.0, 0.5], [1995.0, 88.0, 0.5]),
+            None
+        );
+        // flood-move claims a spot 200 blocks away; the server, which took none of its moves, sends it back to
+        // the spawn.
+        assert_eq!(re_anchor(spawn, [200.5, 88.0, 0.5], spawn), None);
+        // A /tp 700 blocks away moves it: its walk centres there from now on.
+        let to = [-600.5, 88.0, 380.5];
+        assert_eq!(re_anchor(spawn, [10.0, 88.0, 5.0], to), Some(to));
+        // Vanilla's cutoff: 64 blocks is still a correction, 64.5 a jump.
+        assert_eq!(re_anchor(spawn, spawn, [64.5, 64.0, 0.5]), None);
+        assert_eq!(
+            re_anchor(spawn, spawn, [65.0, 64.0, 0.5]),
+            Some([65.0, 64.0, 0.5])
+        );
     }
 
     #[test]

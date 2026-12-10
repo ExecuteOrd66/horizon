@@ -88,6 +88,12 @@ pub trait ConfigServerHost {
     #[access(Metadata)]
     fn game_tests_enabled(&self) -> bool;
     /// Side: server.
+    /// The entity broadcast range the server hosts with, in percent of vanilla's range
+    /// (`entity-broadcast-range-percentage` of server.properties, `/serversettings`). 100 when
+    /// no server is hosting a world, as vanilla's default is.
+    #[access(WorldOnly)]
+    fn entity_range_percent(&self) -> i32;
+    /// Side: server.
     /// The server's tick rate (20 unless `/tick rate` changed it) and the
     /// milliseconds its ticks took on average lately, as `/tick query`
     /// reports them. The ticks a second it keeps up is the rate, or
@@ -144,7 +150,7 @@ pub trait ConfigServerHost {
     /// Sets the server's simulation distance live, as `PlayerList.setSimulationDistance`
     /// does: every player is sent `ClientboundSetSimulationDistancePacket`, and the chunks
     /// around the players tick to the new distance from the next tick. `server.properties`
-    /// is not written. False for a distance outside 2 to 32, and off a dedicated server.
+    /// is not written. False for a distance outside 0 to 32, and off a dedicated server.
     #[access(WorldOnly)]
     fn server_set_simulation_distance(&mut self, distance: i32) -> bool;
     /// Side: server.
@@ -166,6 +172,14 @@ pub trait ConfigServerHost {
     /// keeps world data in level attachments.
     #[access(WorldOnly)]
     fn world_dir(&self) -> Option<PathBuf>;
+    /// Side: server.
+    /// The path of the server log being written now (`logs/latest.log` under the game's home).
+    /// Paper has no such call; a plugin builds the path by convention. Whether the file exists
+    /// yet is not checked: it is the place to read, not a promise that it is there.
+    ///
+    /// Not on wasm: a path in the game's file system, which a wasm mod has none of.
+    #[access(WorldOnly)]
+    fn log_file(&self) -> PathBuf;
     /// Side: server. The calling mod's bulk files in the current save's
     /// `horizon-mod-data/<mod id>/`, copied, backed up and deleted with that
     /// save. Paths omit the mod id. Calls refuse with `NoWorld` before a
@@ -184,9 +198,24 @@ pub trait ConfigServerHost {
     #[access(WorldOnly)]
     fn game_rule(&self, id: &str) -> Result<GameRuleValue, GameRuleReadError>;
     /// Side: server.
+    /// The default value of rule `id` in the server-wide store (`GameRule.getDefault`), the value
+    /// the rule has before `/gamerule` or a mod changes it. None for an unknown id, so a rule
+    /// that was never registered reads as absent, not as a default.
+    #[access(WorldOnly)]
+    fn game_rule_default(&self, id: &str) -> Option<GameRuleValue>;
+    /// Side: server.
     /// The retained server reload listeners of the last successful reload.
     #[access(WorldOnly)]
     fn reload_resources(&self) -> &dyn ServerReloadResources;
+    /// Side: server.
+    /// The language template the server has for a translation key (`Language.getOrDefault`'s
+    /// lookup), with its `%s` and `%1$s` placeholders left in: `death.attack.lava` gives
+    /// `%1$s tried to swim in lava`. A dedicated server reads the game's `en_us` strings
+    /// (plus any resource pack's), so the text is the same for every player. `None` when no
+    /// language layer defines the key, or no language is loaded yet. [`Text::render`] fills
+    /// the placeholders.
+    #[access(WorldOnly)]
+    fn translate(&self, key: &str) -> Option<String>;
 }
 /// The client host's methods of the `config` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]

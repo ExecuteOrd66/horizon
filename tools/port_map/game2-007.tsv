@@ -33,7 +33,7 @@ AbstractMinecart.setInitialPos	port	crates/horizon-gameplay/src/minecarts.rs::Mi
 AbstractMinecart.createMinecart	port	crates/horizon-client/src/game/entities/minecarts.rs::Game::place_minecart	placing on a rail: the rail offset for slopes and the item's kind; gap: minor: no rail snap, which only the experimental behaviour does
 AbstractMinecart.defineSynchedData	skip:java		synched display block and offset; Horizon keeps the kind and its display offset on the Minecart struct
 AbstractMinecart.getPassengerAttachmentPoint	missing		minor: a villager or wandering trader in a cart sits at a lowered seat in vanilla; Horizon seats only the player in a cart
-AbstractMinecart.getDismountLocationForPassenger	port	crates/horizon-client/src/game/entities/minecarts.rs::Game::dismount_cart	beside the cart, else on top; gap: minor: the side comes from the yaw, and there is no pose or ceiling check
+AbstractMinecart.getDismountLocationForPassenger	port	crates/horizon-client/src/game/entities/minecarts.rs::Game::cart_player_dismount	pose, height, then side; floor under nonClimbableShape and the pose's box; else on top in the pose that fits under the ceiling
 AbstractMinecart.getBlockSpeedFactor	missing		minor: a cart that has left the rails takes no block speed factor (soul sand, honey); on rails the factor is 1.0 in vanilla and Horizon has no such slowdown
 AbstractMinecart.animateHurt	port	crates/horizon-client/src/game/entities/minecarts.rs::Game::hurt_cart	sets the hurt wobble and time; gap: minor: the damage is the server x10, with no separate client wobble value
 AbstractMinecart.getCurrentBlockPosOrRailBelow	port	crates/horizon-client/src/game/entities/minecarts.rs::Game::rail_block	the rail one block below counts; the experimental y offset is not used
@@ -90,11 +90,11 @@ AbstractContainerMenu.triggerSlotListeners	skip:java		local listener dispatch fo
 AbstractContainerMenu.synchronizeSlotToRemote	port	crates/horizon-client/src/lan/containers.rs::Hub::sync_containers	sends each changed slot with a new state id
 AbstractContainerMenu.synchronizeDataSlotToRemote	port	crates/horizon-client/src/lan/containers.rs::Hub::sync_container_data	sends each changed furnace, brewing or crafter value
 AbstractContainerMenu.synchronizeCarriedToRemote	inline	crates/horizon-client/src/lan/containers.rs::Hub::answer_click	the cursor item is sent after a click when it differs; gap: minor: no sync on other carried changes
-AbstractContainerMenu.setRemoteSlotUnsafe	port	crates/horizon-client/src/game/network/remote/mod.rs::Game::set_menu_slot	the server's slot update is applied; gap: minor: no hashed copy of the remote slot is kept
+AbstractContainerMenu.setRemoteSlotUnsafe	port	crates/horizon-client/src/game/network/remote/menu_slots.rs::Game::set_menu_slot_body	the server's slot update is applied; gap: minor: no hashed copy of the remote slot is kept
 AbstractContainerMenu.doClick	inline	crates/horizon-client/src/menu.rs::Menu::click	the click dispatch for the player's own and a host's station menus; its QUICK_MOVE arm repeats quickMoveStack while the slot keeps the item, and the guest copy in lan/menu.rs::click does it in one pass whose move_to fills every empty slot
 AbstractContainerMenu.getClickAction	inline	crates/horizon-client/src/menu.rs::Menu::click	button 0 is the primary action, 1 the secondary
 AbstractContainerMenu.tryItemClickBehaviourOverride	port	crates/horizon-client/src/menu/bundle.rs::Menu::bundle_click	a bundle takes or puts items on a click on another stack; the NeoForge event is not modelled
-AbstractContainerMenu.initializeContents	port	crates/horizon-client/src/game/network/remote/mod.rs::Game::set_menu_slot	the server's full content is applied to the open menu
+AbstractContainerMenu.initializeContents	port	crates/horizon-client/src/game/network/remote/menu_slots.rs::Game::set_menu_slot_body	the server's full content is applied to the open menu
 AbstractContainerMenu.isContainerClickButton	inline	crates/horizon-client/src/lan/menu.rs::click	a pickup or a quick move on any button but 0 and 1 changes nothing; THROW takes one item for button 0 and the whole stack otherwise
 AbstractContainerMenu.isValidQuickcraftType	inline	crates/horizon-client/src/menu.rs::Menu::click	drag types 0 and 1 always, type 2 only in creative
 AbstractContainerMenu.canItemQuickReplace	port	crates/horizon-client/src/menu.rs::Menu::quick_replace	a slot takes the stack when empty or the same item with room
@@ -131,7 +131,8 @@ EnchantmentMenu.<init>	inline	crates/horizon-client/src/game/blocks/stations.rs:
 EnchantmentMenu.getGoldCount	inline	crates/horizon-client/src/menu.rs::Menu::enchant_click	the lapis count is checked against the enchant cost there
 EnchantmentMenu.removed	inline	crates/horizon-client/src/game/blocks/stations.rs::Game::close_station	the inputs go back when the table closes
 EnchantmentMenu.quickMoveStack	port	crates/horizon-client/src/menu.rs::Menu::quick_move	shift-click for the enchanting slots, with lapis and the item slot
-FurnaceResultSlot.remove	port	crates/horizon-mod-vocab/src/host/item_entities.rs::Game::award_furnace_recipes	the furnace output's experience is awarded from the recorded recipe uses; gap: minor: no per-slot taken count
+FurnaceResultSlot.remove	port	crates/horizon-client/src/menu.rs::Menu::remove	counts what the output slot gave (output_removed) for checkTakeAchievements
+FurnaceResultSlot.checkTakeAchievements	port	crates/horizon-client/src/menu.rs::Menu::furnace_take	onCraftedBy's crafted count and ItemSmeltedEvent; Game awards the furnace's used recipes after the click
 GrindstoneMenu.mergeItems	port	crates/horizon-client/src/stations.rs::grindstone_result	two repairable items merge into one with the summed durability
 GrindstoneMenu.mergeEnchantsFrom	inline	crates/horizon-client/src/stations.rs::grindstone_result	the second item's enchantments merge in, curses only when the target lacks them
 GrindstoneMenu.removed	inline	crates/horizon-client/src/game/blocks/stations.rs::Game::close_station	the repair inputs go back when the grindstone closes

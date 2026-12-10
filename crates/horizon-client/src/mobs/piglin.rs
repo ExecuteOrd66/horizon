@@ -4,10 +4,10 @@
 use super::{
     Mob, MobEvent, MobWorld, Seen, Species, Who,
     anim::{Poses, State},
-    brain::{Ttl, living_near, melee_attack, melee_attack_by_age},
+    brain::{Ttl, living_near, melee_attack_by_age},
     goals::{
-        Cx, Float, Goal, HurtByTarget, LOOK, LookAtPlayer, MOVE, NearestTarget, Prey,
-        RandomLookAround, Stroll, TARGET, TargetState, goal_clone, target_continue,
+        Cx, Goal, HurtByTarget, LOOK, LookAtPlayer, MOVE, NearestTarget, Prey, RandomLookAround,
+        Stroll, TARGET, TargetState, goal_clone, target_continue,
     },
 };
 use horizon_core::geometry::{Vec3, trig::Mth};
@@ -88,6 +88,12 @@ pub struct Memories {
     /// authoritative actor identity and clears stale raw data instead of inventing one.
     /// Its remaining TTL is the existing `Extra::anger` counter.
     pub guarded_angry_at: Option<Option<[i32; 4]>>,
+    /// `UNIVERSAL_ANGER`: the ticks left. `PiglinAi.setAngerTarget` sets it
+    /// for 600 when a piglin is angered at a player under the `universal_anger`
+    /// rule; while it lasts `findNearestValidAttackTarget` takes the nearest
+    /// visible attackable player once the `ANGRY_AT` one is gone, gold or not.
+    /// A brute's brain has no such memory.
+    pub universal_anger: i32,
     /// `Piglin.setCannotHunt`: the piglin will not start hunting hoglins.
     pub cannot_hunt: bool,
     /// `AVOID_TARGET`.
@@ -148,6 +154,17 @@ pub fn set_guarded_anger_target(m: &mut Mob, player: Option<[i32; 4]>) {
     m.extra.anger = 600;
     m.ai.target = Some(Who::Player);
     m.extra.piglin.guarded_angry_at = Some(player);
+}
+
+/// `PiglinAi.setAngerTarget` with a player under the `universal_anger` rule:
+/// `ANGRY_AT` (with the player's UUID, when known) for 600 ticks and, on a
+/// piglin, `UNIVERSAL_ANGER` for as long. The caller sets the target itself.
+pub fn set_universal_anger_target(m: &mut Mob, player: Option<[i32; 4]>) {
+    m.extra.anger = 600;
+    m.extra.piglin.guarded_angry_at = Some(player);
+    if m.species() == Species::Piglin {
+        m.extra.piglin.universal_anger = 600;
+    }
 }
 
 /// `AbstractPiglin.canHunt`: false when the saved `CannotHunt` flag is set.
@@ -942,8 +959,39 @@ fn broadcast_anger(m: &Mob, w: &MobWorld, by: Who, at: Vec3, events: &mut Vec<Mo
         .map(|s| s.id)
         .collect();
     for mob in others {
-        events.push(MobEvent::SetTarget { mob, target: by });
+        events.push(w.route_player_event(MobEvent::SetTarget {
+            mob,
+            target: by,
+            player: None,
+        }));
     }
+}
+/// `PiglinAi.maybeRetaliate` with a player's hit under the `universal_anger`
+/// rule: `setAngerTargetToNearestTargetablePlayerIfFound` for the hit piglin
+/// (its nearest visible attackable player, else the attacker), then
+/// `broadcastUniversalAnger`: every adult piglin and brute around it
+/// (`NEARBY_ADULT_PIGLINS`), with a target or not, takes its own nearest
+/// visible attackable player. Which player is nearest to each needs every
+/// player, so the game answers the event; `player` is the attacker's
+/// connection, which the mob's tick fills in.
+fn broadcast_universal_anger(m: &Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    let piglins = living_near(m, w)
+        .into_iter()
+        .filter_map(|who| match who {
+            Who::Mob(id) => w.seen(id).and_then(|s| {
+                (!s.baby && matches!(s.species, Species::Piglin | Species::PiglinBrute))
+                    .then_some(id)
+            }),
+            Who::Player => None,
+        })
+        .collect();
+    events.push(
+        w.route_initial_player_event(MobEvent::PiglinUniversalAnger {
+            mob: m.id,
+            piglins,
+            player: None,
+        }),
+    );
 }
 /// `PiglinAi.maybeRetaliate`: the tests. Not while retreating, only against
 /// an attacker it can attack and that is not more than 4 blocks further away
@@ -1008,9 +1056,13 @@ fn piglin_hurt(
         broadcast_retreat(m, w, by, at, events);
         m.ai.last_hurt_by = None;
     } else if piglin_retaliates(m, w, by, at) {
-        // `maybeRetaliate`: `broadcastAngerTarget` calls the adult piglins around it
-        // to the attacker, a brute's as a piglin's: the piglins and the brutes.
-        broadcast_anger(m, w, by, at, events);
+        if by == Who::Player && w.universal_anger {
+            broadcast_universal_anger(m, w, events);
+        } else {
+            // `maybeRetaliate`: `broadcastAngerTarget` calls the adult piglins around it
+            // to the attacker, a brute's as a piglin's: the piglins and the brutes.
+            broadcast_anger(m, w, by, at, events);
+        }
     } else {
         m.ai.last_hurt_by = None;
     }
@@ -1274,13 +1326,22 @@ impl<G: Goal + Clone + 'static> Goal for NotRiding<G> {
     }
 }
 
+/// `PiglinAi.findNearestValidAttackTarget` and `PiglinBruteAi.findNearestValidAttackTarget`
+/// for the player: whether `StartAttacking` may take it.
 fn hostile_to_player(m: &Mob, w: &MobWorld) -> bool {
     // `StartAttacking` is in the idle and celebrate activities, not in the retreat.
     if m.is_baby() || m.extra.piglin.activity == Activity::Avoid {
         return false;
     }
     match m.species() {
-        Species::Piglin => m.extra.anger > 0 || w.selected_player().is_some_and(|p| !p.gold_armor),
+        // `findNearestValidAttackTarget`: the `ANGRY_AT` player, then while
+        // `UNIVERSAL_ANGER` lasts the nearest visible attackable player, then
+        // one not wearing gold.
+        Species::Piglin => {
+            m.extra.anger > 0
+                || m.extra.piglin.universal_anger > 0
+                || w.selected_player().is_some_and(|p| !p.gold_armor)
+        }
         _ => true,
     }
 }
@@ -1326,11 +1387,135 @@ impl Goal for BackUpIfTooClose {
         m.yaw = super::control::rotate_if_necessary(m.yaw, m.head_yaw, 0.0);
     }
 }
+
+/// The melee fight activity's walk sink. Unlike `MeleeAttackGoal`, it tries
+/// the next walk after the last one ends even if the target has not moved.
+#[derive(Clone, Debug, Default)]
+struct FightMelee {
+    walk: bool,
+    path_target: [i32; 3],
+    path_end: Option<i64>,
+    retry: i32,
+    next_attack: i64,
+}
+
+impl FightMelee {
+    /// `MoveToTargetSink.tryComputePath`: even a partial path is usable. Only
+    /// a missing path calls for a random step towards the target.
+    fn path_to_target(m: &mut Mob, w: &MobWorld, block: [i32; 3]) -> Option<super::path::Path> {
+        m.create_path_to(w, block, 0).or_else(|| {
+            let toward = [
+                f64::from(block[0]) + 0.5,
+                f64::from(block[1]),
+                f64::from(block[2]) + 0.5,
+            ];
+            let step = m.default_random_pos_towards(w, 10, 7, toward, f64::from(PI / 2.0))?;
+            m.create_path_to(w, block_of(Vec3::new(step[0], step[1], step[2])), 0)
+        })
+    }
+
+    /// `MoveToTargetSink.checkExtraStartConditions`: core tries the walk
+    /// queued by fight last tick, before fight updates that memory again.
+    fn try_start_walk(&mut self, m: &mut Mob, cx: &mut Cx, block: [i32; 3], reached: bool) {
+        if self.path_end.is_some() || !self.walk {
+            return;
+        }
+        if self.retry > 0 {
+            self.retry -= 1;
+        } else if !reached && let Some(path) = Self::path_to_target(m, cx.w, block) {
+            let duration = 150 + cx.level.random().next_int_bound(101).unwrap_or(0);
+            self.path_end = Some(cx.w.game_time + i64::from(duration));
+            self.path_target = block;
+            m.nav_move_to_path(cx.w, Some(path), 1.0);
+        }
+    }
+
+    /// `MoveToTargetSink.tick`: an active path is kept until it ends, the
+    /// walk is erased, or the live target has moved more than two blocks.
+    fn tick_walk(&mut self, m: &mut Mob, cx: &mut Cx, block: [i32; 3], reached: bool) {
+        let Some(end) = self.path_end else { return };
+        if cx.w.game_time > end || m.ai.nav.is_done() || !self.walk || reached {
+            if self.walk && !reached && m.ai.nav.stuck {
+                self.retry = cx.level.random().next_int_bound(40).unwrap_or(0);
+            }
+            self.path_end = None;
+            self.walk = false;
+            m.nav_stop();
+        } else if block
+            .into_iter()
+            .zip(self.path_target)
+            .map(|(a, b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>()
+            > 4.0
+            && let Some(path) = Self::path_to_target(m, cx.w, block)
+        {
+            self.path_target = block;
+            m.nav_move_to_path(cx.w, Some(path), 1.0);
+        }
+    }
+}
+
+impl Goal for FightMelee {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        MOVE | LOOK
+    }
+    fn name(&self) -> &'static str {
+        "MeleeAttack"
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        m.target_info(cx.w).is_some_and(|t| {
+            t.alive && t.can_be_seen_as_enemy && !t.creative && m.within_home_at(t.position)
+        })
+    }
+    fn start(&mut self, m: &mut Mob, _cx: &mut Cx) {
+        m.ai.aggressive = true;
+    }
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        // `StopAttackingIfTargetInvalid`: a creative player is no target.
+        if m.target_info(cx.w)
+            .is_some_and(|t| t.is_player && t.creative)
+        {
+            m.set_ai_target(cx.w, None);
+        }
+        self.path_end = None;
+        self.walk = false;
+        m.ai.aggressive = false;
+        m.nav_stop();
+    }
+    fn every_tick(&self) -> bool {
+        true
+    }
+    /// `SetWalkTargetFromAttackTargetIfTargetOutOfReach.create`: stop walking
+    /// only when the attack target is both visible and within attack range.
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
+        let Some(who) = m.ai.target else { return };
+        let Some(t) = cx.w.target_info(who) else {
+            return;
+        };
+        let block = block_of(t.position);
+        let reached = block == block_of(m.position);
+        self.try_start_walk(m, cx, block, reached);
+
+        m.look_at_speed([t.position.x, t.eye_y, t.position.z], 30.0, 30.0);
+        let can_hit = m.within_melee_range(cx.w, &t) && m.sees(cx.w, who);
+        self.walk = !can_hit;
+        // `MeleeAttack.create(20)`: the memory expires on the 21st tick.
+        let now = i64::from(m.age);
+        if can_hit && now >= self.next_attack {
+            self.next_attack = now + 21;
+            m.swing();
+            super::ai::do_hurt_target(m, who, cx);
+        }
+        self.tick_walk(m, cx, block, reached);
+    }
+}
+
 pub fn register_piglin(m: &mut Mob) {
     // `AbstractPiglin.<init>`: a piglin's navigation opens doors.
     m.ai.nav.can_open_doors = true;
     let g = &mut m.ai.goals;
-    g.add(0, Float);
+    // `PiglinAi` has no `FloatGoal`: a piglin sinks in water.
     // `PiglinAi.initCoreActivity`: `InteractWithDoor.create()`.
     g.add(0, super::doors::InteractWithDoor::default());
     g.add(1, Admire);
@@ -1344,7 +1529,7 @@ pub fn register_piglin(m: &mut Mob) {
     // `PiglinAi.initFightActivity`: the spear behaviours come before the melee
     // one, which is `create(20)`.
     g.add(3, super::spear_use::PiglinSpear::new());
-    g.add(3, super::spear_use::NoMeleeWithSpear(melee_attack(20)));
+    g.add(3, super::spear_use::NoMeleeWithSpear(FightMelee::default()));
     g.add(4, NotRiding(PiglinAvoidRepellent));
     g.add(4, GoToWantedItem);
     g.add(4, Celebrate);
@@ -1463,9 +1648,9 @@ impl Goal for HuntHoglin {
 }
 pub fn register_brute(m: &mut Mob) {
     let g = &mut m.ai.goals;
-    g.add(0, Float);
+    // `PiglinBruteAi` has no `FloatGoal`: a brute sinks in water.
     // `PiglinBruteAi.initFightActivity`: `MeleeAttack.create(20)`.
-    g.add(2, melee_attack(20));
+    g.add(2, FightMelee::default());
     // `PiglinBruteAi.createIdleMovementBehaviors`: `StrollToPoi(HOME, 0.6, 2,
     // 100)` ahead of the plain stroll, so a brute that drifts off walks back to
     // the spot `PiglinBruteAi.initMemories` remembered for it.
@@ -1541,7 +1726,7 @@ impl Goal for BruteStrollHome {
 }
 pub fn register_hoglin(m: &mut Mob) {
     let g = &mut m.ai.goals;
-    g.add(0, Float);
+    // `HoglinAi.initCoreActivity` has only the look and move sinks: no `FloatGoal`.
     // `HoglinAi.initRetreatActivity`: `SetWalkTargetAwayFrom.entity(AVOID_TARGET, 1.3, 15, false)`.
     g.add(1, WalkAway::retreat(1.3, 15.0, false));
     // HoglinAi: MeleeAttack.create(40) for adults, 15 for babies, in the
@@ -1569,7 +1754,7 @@ pub fn register_hoglin(m: &mut Mob) {
 }
 pub fn register_zoglin(m: &mut Mob) {
     let g = &mut m.ai.goals;
-    g.add(0, Float);
+    // `Zoglin` registers no `FloatGoal` either: it sinks in water.
     // `Zoglin.initFightActivity`: `create(40)` for adults, 15 for babies.
     g.add(2, melee_attack_by_age(40, 15));
     g.add(5, Stroll::avoiding_water(0.4));
@@ -1959,6 +2144,18 @@ pub fn ai_step(
     b.walk_off = (b.walk_off - 1).max(0);
     b.seen_admire = (b.seen_admire - 1).max(0);
     b.ate_recently = (b.ate_recently - 1).max(0);
+    let universal_ended = b.universal_anger == 1;
+    b.universal_anger = (b.universal_anger - 1).max(0);
+    // `StopAttackingIfTargetInvalid` once `UNIVERSAL_ANGER` runs out: a player
+    // `findNearestValidAttackTarget` no longer picks (one wearing gold) is dropped,
+    // as the `anger` countdown above does.
+    if universal_ended
+        && m.ai.target == Some(Who::Player)
+        && !hostile_to_player(m, w)
+        && let super::TargetChange::Set(target) = w.change_target(m, true, None)
+    {
+        m.ai.target = target;
+    }
     // The admired item is in the off hand; a spear in use counts up instead.
     if m.extra.using_item > 0 && m.extra.off_hand_id().is_some() {
         m.extra.using_item -= 1;
@@ -1970,24 +2167,7 @@ pub fn ai_step(
     if w.dimension_type.piglins_zombify && !m.extra.flag2 && m.alive() {
         m.extra.counter2 += 1;
         if m.extra.counter2 > CONVERSION {
-            // `Piglin.finishConversion` runs `PiglinAi.cancelAdmiring` first:
-            // the item the piglin is admiring leaves the off hand and lands
-            // where it stands, so the zombified piglin never carries it.
-            if m.species() == Species::Piglin {
-                let admiring = (m.extra.off_hand_id().is_some() && m.extra.using_item > 0)
-                    || m.extra.piglin.seen_admire > 0;
-                if admiring
-                    && let Some(item) = m.extra.take_slot_id(horizon_items::equipment::OFFHAND)
-                {
-                    events.push(MobEvent::DropItem {
-                        mob: m.id,
-                        item,
-                        count: 1,
-                        at: [m.position.x, m.position.y, m.position.z],
-                    });
-                    m.extra.using_item = 0;
-                }
-            }
+            finish_conversion_drops(m, events);
             // `Hoglin.finishConversion` is `ConversionParams.single(this, true,
             // false)`, `AbstractPiglin.finishConversion` `(this, true, true)`;
             // both leave the new mob nauseous (the game adds it).
@@ -2011,17 +2191,10 @@ pub fn ai_step(
                     super::conversion::Params::KEEP_ALL,
                 ),
             };
-            events.push(MobEvent::Sound(sound, m.center(), 1.0, 1.0));
-            // Conversion also drops the piglin's internal inventory.
-            if m.species() == Species::Piglin {
-                for stack in m.extra.inventory.drain(..).filter(|stack| stack.count > 0) {
-                    events.push(MobEvent::DropStack {
-                        mob: m.id,
-                        stack,
-                        at: [m.position.x, m.position.y, m.position.z],
-                    });
-                }
-            }
+            // `Piglin`/`PiglinBrute.playConvertedSound` and
+            // `Hoglin.customServerAiStep` are `Mob.makeSound`: the voice pitch
+            // (1.5 for a baby), nothing for a silent mob, at its feet.
+            m.voice(sound, events);
             // `Hoglin.finishConversion` is `ConversionParams.single(this, true,
             // false)`, `AbstractPiglin.finishConversion` `(this, true, true)`;
             // both leave the new mob nauseous.
@@ -2040,6 +2213,33 @@ pub fn ai_step(
     if m.species() == Species::Piglin && m.alive() && m.age.wrapping_add(m.id).is_multiple_of(20) {
         m.extra.repellent = find_piglin_repellent(m, w);
         piglin_sense(m, w);
+    }
+}
+/// What `Piglin.finishConversion` does before converting: `PiglinAi.cancelAdmiring`
+/// (the item being admired leaves the off hand and lands where the piglin stands)
+/// and dropping every stack of its inventory, so the zombified piglin carries neither.
+pub fn finish_conversion_drops(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    if m.species() != Species::Piglin {
+        return;
+    }
+    let at = [m.position.x, m.position.y, m.position.z];
+    let admiring = (m.extra.off_hand_id().is_some() && m.extra.using_item > 0)
+        || m.extra.piglin.seen_admire > 0;
+    if admiring && let Some(item) = m.extra.take_slot_id(horizon_items::equipment::OFFHAND) {
+        events.push(MobEvent::DropItem {
+            mob: m.id,
+            item,
+            count: 1,
+            at,
+        });
+        m.extra.using_item = 0;
+    }
+    for stack in m.extra.inventory.drain(..).filter(|stack| stack.count > 0) {
+        events.push(MobEvent::DropStack {
+            mob: m.id,
+            stack,
+            at,
+        });
     }
 }
 /// `PiglinSpecificSensor.findNearestRepellent`: the nearest `#piglin_repellents`
@@ -2359,9 +2559,11 @@ pub fn hoglin_anim(m: &Mob, s: &State, p: &mut Poses) {
 /// anger counter supplies its remaining long TTL, not an absolute timestamp.
 pub fn write_guarded_anger(m: &Mob, map: &mut horizon_core::nbt::Compound) {
     use horizon_core::nbt::{Compound, Tag};
-    let Some(actor) = m.extra.piglin.guarded_angry_at else {
+    let actor = m.extra.piglin.guarded_angry_at;
+    let universal = m.extra.piglin.universal_anger;
+    if actor.is_none() && universal <= 0 {
         return;
-    };
+    }
     let brain = map
         .entry("Brain".into())
         .or_insert_with(|| Tag::Compound(Compound::new()));
@@ -2378,6 +2580,19 @@ pub fn write_guarded_anger(m: &Mob, map: &mut horizon_core::nbt::Compound) {
     let Tag::Compound(memories) = memories else {
         return;
     };
+    // `UNIVERSAL_ANGER`: `true` with the ticks left as its TTL.
+    if universal > 0 {
+        memories.insert(
+            "minecraft:universal_anger".into(),
+            Tag::compound([
+                ("value", Tag::Byte(1)),
+                ("ttl", Tag::Long(i64::from(universal))),
+            ]),
+        );
+    } else {
+        memories.remove(&"minecraft:universal_anger".into());
+    }
+    let Some(actor) = actor else { return };
     if let Some(uuid) = actor.filter(|_| m.extra.anger > 0) {
         // ExpirableValue.codec: the UUID value and optional remaining Long TTL.
         memories.insert(
@@ -2400,10 +2615,18 @@ pub fn read_guarded_anger(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
     use horizon_core::nbt::Tag;
     m.extra.piglin.cannot_hunt = matches!(tag.get("CannotHunt"), Some(Tag::Byte(b)) if *b != 0)
         || matches!(tag.get("CannotHunt"), Some(Tag::Int(i)) if *i != 0);
-    let memory = tag
-        .get("Brain")
-        .and_then(|b| b.get("memories"))
-        .and_then(|b| b.get("minecraft:angry_at"));
+    let memories = tag.get("Brain").and_then(|b| b.get("memories"));
+    // `UNIVERSAL_ANGER`: a true value for its TTL (none: as long as it can).
+    if let Some(memory) = memories.and_then(|b| b.get("minecraft:universal_anger"))
+        && matches!(memory.get("value"), Some(Tag::Byte(b)) if *b != 0)
+    {
+        m.extra.piglin.universal_anger = match memory.get("ttl") {
+            Some(Tag::Long(v)) => (*v).clamp(0, i64::from(i32::MAX)) as i32,
+            Some(t) => crate::nbt_path::int_value(t).unwrap_or(i32::MAX).max(0),
+            None => i32::MAX,
+        };
+    }
+    let memory = memories.and_then(|b| b.get("minecraft:angry_at"));
     let Some(memory) = memory else { return };
     let Some(uuid) = crate::save::uuid_from_tag(memory.get("value")) else {
         return;
@@ -2583,11 +2806,90 @@ mod hurt_broadcast_tests {
                 e,
                 MobEvent::SetTarget {
                     mob: 2,
-                    target: Who::Player
+                    target: Who::Player,
+                    player: None,
                 }
             )),
             "the piglin takes the player as its target: {events:?}"
         );
+    }
+
+    /// `PiglinAi.maybeRetaliate` under the `universal_anger` rule (#20657): a player's hit
+    /// on an adult piglin is `broadcastUniversalAnger` to every adult piglin and brute
+    /// around it (`NEARBY_ADULT_PIGLINS`), one already hunting a hoglin too, gold armour
+    /// or not, instead of calling the idle ones to the attacker.
+    #[test]
+    #[ignore = "daily"]
+    fn a_players_hit_under_universal_anger_angers_every_adult_piglin_around() {
+        let mut events = Vec::new();
+        let ran = with_test_world(&[], |w, _| {
+            let mut w = w.clone();
+            w.universal_anger = true;
+            let mut player = test_player(Vec3::new(2.0, 64.0, 0.0));
+            player.gold_armor = true;
+            w.player = Some(player);
+            let mut hit = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            hit.ai.last_hurt_by = Some(Who::Player);
+            hit.ai.last_hurt_by_time = 5;
+            let idle = mob(2, Species::Piglin, Vec3::new(3.0, 64.0, 0.0));
+            let mut hunting = mob(3, Species::Piglin, Vec3::new(0.0, 64.0, 3.0));
+            hunting.ai.target = Some(Who::Mob(9));
+            let brute = mob(4, Species::PiglinBrute, Vec3::new(-3.0, 64.0, 0.0));
+            let items = crate::items::Items::empty();
+            let others = [
+                idle.seen(None, &items),
+                hunting.seen(None, &items),
+                brute.seen(None, &items),
+            ];
+            w.others = &others;
+            let mut lr = crate::mobs::world::level_random(1);
+            before_goals(&mut hit, &w, &mut lr, &mut events);
+        });
+        if !ran {
+            return;
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, MobEvent::SetTarget { .. })),
+            "no piglin is called to the attacker: {events:?}"
+        );
+        let angered: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                MobEvent::PiglinUniversalAnger {
+                    mob: 1, piglins, ..
+                } => {
+                    let mut piglins = piglins.clone();
+                    piglins.sort_unstable();
+                    Some(piglins)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(angered, [vec![2, 3, 4]], "{events:?}");
+    }
+
+    /// `findNearestValidAttackTarget`: while `UNIVERSAL_ANGER` lasts, a piglin whose
+    /// `ANGRY_AT` player is gone goes for the next player it sees, gold armour or not.
+    #[test]
+    #[ignore = "daily"]
+    fn universal_anger_makes_a_piglin_hostile_to_a_gold_wearer() {
+        let mut hostile = Vec::new();
+        let ran = with_test_world(&[], |w, _| {
+            let mut w = w.clone();
+            let mut player = test_player(Vec3::new(2.0, 64.0, 0.0));
+            player.gold_armor = true;
+            w.player = Some(player);
+            let mut piglin = mob(1, Species::Piglin, Vec3::new(0.0, 64.0, 0.0));
+            hostile.push(hostile_to_player(&piglin, &w));
+            piglin.extra.piglin.universal_anger = 600;
+            hostile.push(hostile_to_player(&piglin, &w));
+        });
+        if !ran {
+            return;
+        }
+        assert_eq!(hostile, [false, true]);
     }
 }
 
@@ -2629,6 +2931,7 @@ mod crossbow_tests {
             vehicle: None,
             mob_drops: true,
             world_seed: 0,
+            raid_at: false,
         };
         let mut apple = piglin();
         hold_in_offhand(
@@ -2827,6 +3130,53 @@ mod conversion_tests {
                 None,
                 "the new mob carries nothing"
             );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `Mob.makeSound` for the converted sound: a baby piglin's is pitched at
+    /// 1.5 ± 0.2 and plays at its feet, and a silent hoglin converts without
+    /// one, where Horizon played a fixed 1.0 at the box centre for both.
+    #[test]
+    #[ignore = "daily"]
+    fn the_converted_sound_is_the_mobs_voice() {
+        let ran = with_test_world(&[], |w, types| {
+            let convert = |id: &str, baby: bool, silent: bool| {
+                let mut m = Mob::new(
+                    1,
+                    std::sync::Arc::new(types.types[id].clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                );
+                if baby {
+                    m.extra.age = -24000;
+                }
+                m.silent = silent;
+                m.extra.counter2 = CONVERSION + 1;
+                let mut events = Vec::new();
+                ai_step(&mut m, w, &mut level_random(0), &mut events);
+                assert!(
+                    events.iter().any(|e| matches!(e, MobEvent::Convert { .. })),
+                    "{id} converts"
+                );
+                events
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        MobEvent::Sound(sound, at, _, pitch)
+                            if sound.ends_with("converted_to_zombified") =>
+                        {
+                            Some((at, pitch))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let baby = convert("minecraft:piglin", true, false);
+            assert!(
+                matches!(baby.as_slice(), [(at, pitch)] if *at == [0.5, 64.0, 0.5] && (1.3..=1.7).contains(pitch)),
+                "{baby:?}"
+            );
+            assert!(convert("minecraft:hoglin", false, true).is_empty());
         });
         assert!(ran, "vanilla data is missing");
     }
@@ -3171,5 +3521,80 @@ mod hoglin_pacified_feeding_tests {
             assert_eq!(m.extra.in_love, 600);
         });
         assert!(ran, "vanilla data is missing");
+    }
+}
+
+#[cfg(test)]
+mod fight_pursuit_tests {
+    use super::*;
+    use crate::mobs::world::{test_player, with_built_test_world};
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "daily"]
+    fn melee_piglins_resume_pursuit_when_they_land_against_a_wall() {
+        assert!(
+            with_built_test_world(
+                &[],
+                |world, registry| {
+                    let stone = registry.default_state("minecraft:stone").unwrap();
+                    for x in -1..=0 {
+                        for z in -1..=0 {
+                            world
+                                .chunks
+                                .insert((x, z), Arc::new(crate::chunk::Chunk::empty(x, z)));
+                        }
+                    }
+                    for x in -4..=6 {
+                        for z in -4..=4 {
+                            world.set(x, 63, z, stone).unwrap();
+                        }
+                    }
+                    for y in 64..=66 {
+                        world.set(4, y, 0, stone).unwrap();
+                    }
+                    world.set(1, 64, 0, stone).unwrap();
+                    world.set(0, 64, 0, stone).unwrap();
+                    world.set(0, 65, 0, stone).unwrap();
+                },
+                |w, types| {
+                    let mut w = w.clone();
+                    w.player = Some(test_player(Vec3::new(0.5, 66.0, 0.5)));
+                    for id in ["minecraft:piglin", "minecraft:piglin_brute"] {
+                        let mut m = Mob::new(
+                            1,
+                            Arc::new(types.types[id].clone()),
+                            Vec3::new(3.699_999_9, 64.0, 0.5),
+                            0.0,
+                        );
+                        m.extra.set_main_hand(Some("minecraft:golden_sword".into()));
+                        m.ai.target = Some(Who::Player);
+                        let mut level = crate::health::TestLevel::new(0);
+                        let mut events = Vec::new();
+                        let mut goals = std::mem::take(&mut m.ai.goals);
+                        for on_ground in [false, false, true] {
+                            m.on_ground = on_ground;
+                            w.game_time += 1;
+                            let mut cx = Cx {
+                                w: &w,
+                                level: &mut level.level(),
+                                events: &mut events,
+                            };
+                            goals.tick(&mut m, &mut cx);
+                            if !on_ground {
+                                assert!(m.ai.nav.is_done(), "{id}: no ground path while airborne");
+                            }
+                        }
+                        let path = m.ai.nav.path.as_ref().expect("pursuit resumes on landing");
+                        assert!(
+                            path.reached,
+                            "{id}: the two steps reach the elevated player"
+                        );
+                        assert_eq!(path.target, [0, 66, 0]);
+                    }
+                },
+            ),
+            "vanilla data is missing"
+        );
     }
 }

@@ -81,26 +81,59 @@ pub fn spawn_egg_op_warning(stack: &crate::items::ItemStack) -> bool {
         )
 }
 
-/// `SpawnEggItem.useOn` on a spawner: the type it sets (`getType`: the egg's
-/// entity data id, else the egg's own type) and, for an op
+/// `SpawnEggItem.getType`: the entity type a spawn egg spawns, the id in its
+/// `minecraft:entity_data`. An egg that keeps its item's default (or carries
+/// data without an id) spawns the type its item names; one that removed the
+/// component (`pig_spawn_egg[!entity_data]`) spawns nothing (None), as does
+/// a stack that is no spawn egg: every use of it is behind `instanceof SpawnEggItem`
+/// (`Mob.checkAndHandleImportantInteractions`, the eggs' own use and dispense).
+pub fn spawn_egg_type(stack: &crate::items::ItemStack) -> Option<String> {
+    if !stack.item.ends_with("_spawn_egg") {
+        return None;
+    }
+    entity_data_type(stack)
+}
+
+/// The entity type a stack's `minecraft:entity_data` names (`TypedEntityData.type`), on
+/// any item, else a spawn egg's own; None when the component was removed.
+pub fn entity_data_type(stack: &crate::items::ItemStack) -> Option<String> {
+    let data = stack.data();
+    if data.is_some_and(|d| d.other("!minecraft:entity_data").is_some()) {
+        return None;
+    }
+    match data
+        .and_then(|d| d.other("minecraft:entity_data"))
+        .and_then(|c| c.get("id"))
+    {
+        Some(Tag::String(id)) => Some(namespaced(&id.to_string_lossy())),
+        _ => stack.item.strip_suffix("_spawn_egg").map(namespaced),
+    }
+}
+
+/// An identifier with `minecraft:` added when it names no namespace, as
+/// `Identifier.parse` reads `"creeper"`.
+fn namespaced(id: &str) -> String {
+    if id.contains(':') {
+        id.to_owned()
+    } else {
+        format!("minecraft:{id}")
+    }
+}
+
+/// `SpawnEggItem.useOn` on a spawner: the type it sets (`getType`, None when
+/// the egg has no type and the use fails) and, for an op
 /// (`PlayerList.isOp`), that entity data for `Spawner.setEntityData`; anyone
 /// else sets only the type (`setEntityId`).
 pub fn spawn_egg_on_spawner(
     stack: &crate::items::ItemStack,
     op: bool,
-) -> (String, Option<Compound>) {
+) -> Option<(String, Option<Compound>)> {
+    let id = spawn_egg_type(stack)?;
     let data = match stack.data().and_then(|d| d.other("minecraft:entity_data")) {
         Some(Tag::Compound(c)) => Some(c),
         _ => None,
     };
-    let id = match data.and_then(|c| c.get(&JavaString::from("id"))) {
-        Some(Tag::String(id)) => id.to_string_lossy(),
-        _ => {
-            let kind = stack.item.trim_end_matches("_spawn_egg");
-            format!("minecraft:{}", kind.trim_start_matches("minecraft:"))
-        }
-    };
-    (id, data.filter(|_| op).cloned())
+    Some((id, data.filter(|_| op).cloned()))
 }
 
 /// `EntityType.updateCustomEntityTag`: the `minecraft:entity_data` a spawn egg
@@ -112,7 +145,8 @@ pub fn spawn_egg_entity_data<'a>(
     op: bool,
 ) -> Option<&'a Tag> {
     let data = stack.data()?.other("minecraft:entity_data")?;
-    if matches!(data.get("id"), Some(Tag::String(id)) if id.to_string_lossy() != spawned) {
+    if matches!(data.get("id"), Some(Tag::String(id)) if namespaced(&id.to_string_lossy()) != spawned)
+    {
         return None;
     }
     if egg_op_only(spawned) && !op {
@@ -230,6 +264,13 @@ fn parts(id: &str) -> &'static [Part] {
 /// The component a part reads, and what it holds for `tag` (None: unset).
 fn collect(part: Part, tag: &Tag) -> Option<(&'static str, Option<Tag>)> {
     Some(match part {
+        // BaseContainerBlockEntity only adds its lock when it is locked.
+        Part::Same(key, "minecraft:lock") => {
+            let lock = tag
+                .get(key)
+                .filter(|tag| matches!(tag, Tag::Compound(fields) if !fields.is_empty()))?;
+            ("minecraft:lock", Some(lock.clone()))
+        }
         Part::Same(key, component) => (
             component,
             tag.get(key).cloned().or_else(|| unset(component)),
@@ -573,14 +614,15 @@ mod tests {
     fn a_filled_named_chest_gives_its_items_and_name_as_components() {
         let chest = saved(
             "{id:\"minecraft:chest\",x:1,y:2,z:3,CustomName:\"Loot\",\
-             Items:[{Slot:4b,id:\"minecraft:stone\",count:5}]}",
+             Items:[{Slot:4b,id:\"minecraft:stone\",count:5}],\
+             components:{\"minecraft:custom_data\":{a:1b}}}",
         );
         let patch = pick(&chest);
         assert_eq!(
             canon(&patch),
             crate::item_data::canon_tag(&snbt(
                 "{\"minecraft:container\":[{slot:4,item:{id:\"minecraft:stone\",count:5}}],\
-                 \"minecraft:custom_name\":\"Loot\"}"
+                 \"minecraft:custom_name\":\"Loot\",\"minecraft:custom_data\":{a:1b}}"
             ))
         );
         // Placing it back gives the same chest.
@@ -588,6 +630,43 @@ mod tests {
         assert_eq!(place(&empty, &patch, false), chest);
         // An empty chest has nothing to carry.
         assert!(pick(&empty).is_empty());
+    }
+
+    #[test]
+    fn a_chest_pick_uses_the_live_lock_or_the_explicit_component() {
+        let chest = saved(
+            r#"{id:"minecraft:chest",x:1,y:2,z:3,components:{"minecraft:lock":{items:"minecraft:stick"}}}"#,
+        );
+        let explicit = snbt(r#"{items:"minecraft:stick"}"#);
+        let live = snbt(r#"{items:"minecraft:gold_ingot"}"#);
+        for (field, expected) in [
+            (None, &explicit),
+            (Some(Tag::Compound(Compound::new())), &explicit),
+            (Some(live.clone()), &live),
+        ] {
+            let Tag::Compound(mut fields) = chest.clone() else {
+                unreachable!()
+            };
+            if let Some(value) = field {
+                fields.insert("lock".into(), value);
+            }
+            let patch = pick(&Tag::Compound(fields));
+            assert_eq!(patch.get(&"minecraft:lock".into()), Some(expected));
+            assert!(!patch.contains_key(&BLOCK_ENTITY_DATA.into()));
+        }
+    }
+
+    #[test]
+    fn placing_a_comparator_or_pot_keeps_its_explicit_custom_data() {
+        let input = snbt(r#"{"minecraft:custom_data":{a:1b}}"#);
+        let Tag::Compound(patch) = &input else {
+            unreachable!()
+        };
+        for id in ["comparator", "decorated_pot"] {
+            let fresh = saved(&format!(r#"{{id:"minecraft:{id}",x:1,y:2,z:3}}"#));
+            let placed = place(&fresh, patch, false);
+            assert_eq!(placed.get("components"), Some(&input), "{id}");
+        }
     }
 
     #[test]
@@ -691,6 +770,52 @@ mod tests {
         assert_eq!(canonical(&snbt("{id:\"example:nope\",x:0,y:0,z:0}")), None);
     }
 
+    /// #20722: `SpawnEggItem.getType` reads the egg's `entity_data`, not its
+    /// item id.
+    #[test]
+    fn a_spawn_egg_spawns_the_type_of_its_entity_data() {
+        let egg = |components: Option<&str>| {
+            let mut stack = crate::items::ItemStack::new("minecraft:pig_spawn_egg", 1);
+            if let Some(text) = components {
+                (stack.damage, stack.extra) =
+                    crate::item_data::decode_components(Some(&snbt(text)));
+            }
+            stack
+        };
+        let creeper = Some("minecraft:creeper".to_owned());
+        assert_eq!(spawn_egg_type(&egg(None)), Some("minecraft:pig".into()));
+        assert_eq!(
+            spawn_egg_type(&egg(Some(
+                "{\"minecraft:entity_data\":{id:\"minecraft:creeper\"}}"
+            ))),
+            creeper
+        );
+        assert_eq!(
+            spawn_egg_type(&egg(Some("{\"minecraft:entity_data\":{id:\"creeper\"}}"))),
+            creeper
+        );
+        // `pig_spawn_egg[!entity_data]`: no type, so no mob and no spawner change.
+        let removed = egg(Some("{\"!minecraft:entity_data\":{}}"));
+        assert_eq!(spawn_egg_type(&removed), None);
+        assert_eq!(spawn_egg_on_spawner(&removed, true), None);
+        assert_eq!(
+            spawn_egg_type(&crate::items::ItemStack::new("minecraft:stick", 1)),
+            None
+        );
+        // A stick that carries a pig's `entity_data` is no spawn egg: it spawns nothing and
+        // breeds no piglet, though its component still names the pig.
+        let mut stick = crate::items::ItemStack::new("minecraft:stick", 1);
+        (stick.damage, stick.extra) = crate::item_data::decode_components(Some(&snbt(
+            "{\"minecraft:entity_data\":{id:\"minecraft:pig\"}}",
+        )));
+        assert_eq!(spawn_egg_type(&stick), None);
+        assert!(!crate::mobs::finalize::spawn_egg_is_for(
+            &stick,
+            "minecraft:pig"
+        ));
+        assert_eq!(entity_data_type(&stick), Some("minecraft:pig".into()));
+    }
+
     #[test]
     fn a_spawn_egg_sets_its_data_type_and_an_ops_data() {
         let egg = |entity_data: Option<&str>| {
@@ -705,13 +830,13 @@ mod tests {
         // A plain egg: its own type, no data, op or not.
         assert_eq!(
             spawn_egg_on_spawner(&egg(None), true),
-            ("minecraft:zombie".into(), None)
+            Some(("minecraft:zombie".into(), None))
         );
         // Entity data: its type for anyone (getType), its data only for an op.
         let custom = egg(Some("{id:\"minecraft:skeleton\",CustomName:\"Guard\"}"));
-        let (id, data) = spawn_egg_on_spawner(&custom, false);
+        let (id, data) = spawn_egg_on_spawner(&custom, false).unwrap();
         assert_eq!((id.as_str(), data), ("minecraft:skeleton", None));
-        let (id, data) = spawn_egg_on_spawner(&custom, true);
+        let (id, data) = spawn_egg_on_spawner(&custom, true).unwrap();
         assert_eq!(id, "minecraft:skeleton");
         let data = data.expect("an op's egg carries its data");
         assert_eq!(
@@ -848,6 +973,62 @@ mod tests {
         assert_eq!(keys, ["minecraft:sign_text_front", "minecraft:waxed"]);
         let fresh = saved("{id:\"minecraft:sign\",x:0,y:0,z:0}");
         assert_eq!(place(&fresh, &patch, false), sign);
+    }
+
+    /// A loot block predicate's `components` map reads a chest's collected
+    /// components: its container and custom name.
+    #[test]
+    fn a_loot_block_predicate_reads_a_chests_collected_components() {
+        use crate::items::Items;
+        use horizon_world::chunk::BlockProperties;
+        use horizon_world::loot::{LootPlace, with_native_loot_place};
+        use serde_json::json;
+        let source = saved(
+            "{id:\"minecraft:chest\",x:1,y:2,z:3,CustomName:\"Loot\",\
+             Items:[{Slot:4b,id:\"minecraft:stone\",count:5}]}",
+        );
+        // The full save a loot roll carries, then the map its components are
+        // read from, as `Game::loot_place_at` builds them.
+        let (pos, chest) = crate::save::decode_block_entity(&source).expect("chest");
+        let custom_name = source
+            .get("CustomName")
+            .and_then(crate::block_entity_nbt::component);
+        let full = crate::save::full_block_entity_data(
+            pos,
+            &chest,
+            "minecraft:chest",
+            Some(&source),
+            custom_name.as_ref(),
+            source.get("lock"),
+        );
+        let place = LootPlace {
+            block_entity: Some(full.clone()),
+            block_entity_components: Some(Tag::Compound(collected_components(&full))),
+            ..LootPlace::default()
+        };
+        let items = Items::for_tests(Default::default());
+        let props = BlockProperties::new();
+        let matches = |predicate: serde_json::Value| {
+            with_native_loot_place(place.clone(), || {
+                items.matches_block_state(&predicate, "minecraft:chest", &props)
+            })
+        };
+        assert!(
+            matches(json!({"blocks":"minecraft:chest","components":{
+                "minecraft:container":[{"slot":4,"item":{"id":"minecraft:stone","count":5}}],
+                "minecraft:custom_name":"Loot"}})),
+            "the chest's collected container and name match"
+        );
+        assert!(
+            !matches(json!({"blocks":"minecraft:chest","components":{
+                "minecraft:container":[{"slot":4,"item":{"id":"minecraft:stone","count":6}}]}})),
+            "a different container value does not"
+        );
+        assert!(
+            !matches(json!({"blocks":"minecraft:chest","components":{
+                "minecraft:custom_data":{"k":1}}})),
+            "a component the chest does not carry does not"
+        );
     }
 
     /// A content sign's block entity starts with its declared colour and glow. An item with

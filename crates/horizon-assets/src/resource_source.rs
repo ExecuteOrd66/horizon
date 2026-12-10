@@ -55,8 +55,13 @@ fn copy_resource_bytes(
     out.write_all(bytes)
 }
 
+/// Whatever a source must keep alive for as long as any reader holds it (a lock).
+/// Shared, so a subdirectory of a guarded folder keeps the same guard.
+type Guard = Option<Arc<dyn std::any::Any + Send + Sync>>;
+
 enum Storage {
-    Directory(PathBuf),
+    /// A folder, and what its owner keeps alive while it is read.
+    Directory(PathBuf, Guard),
     #[cfg(not(target_arch = "wasm32"))]
     Archive(Zip),
     Prefix {
@@ -66,6 +71,9 @@ enum Storage {
     /// Resolved files, and the layer they were resolved over: what a file the
     /// index replaces shadows.
     Index(BTreeMap<String, Resource>, Option<ResourceSource>),
+    /// `OverlayedPackResources`: a pack's base with its active overlay
+    /// folders, searched from the last overlay down to the base.
+    Overlaid(Vec<ResourceSource>),
 }
 
 /// A winning resource keeps its source alive; merged resources keep only their
@@ -114,11 +122,12 @@ impl Hash for ResourceSource {
 impl std::fmt::Debug for ResourceSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match self.0.as_ref() {
-            Storage::Directory(_) => "Directory",
+            Storage::Directory(..) => "Directory",
             #[cfg(not(target_arch = "wasm32"))]
             Storage::Archive(_) => "Archive",
             Storage::Prefix { .. } => "Prefix",
             Storage::Index(..) => "Index",
+            Storage::Overlaid(_) => "Overlaid",
         };
         f.debug_tuple("ResourceSource").field(&kind).finish()
     }
@@ -287,7 +296,7 @@ impl ResourceSource {
         if !stays_inside(top) {
             return Vec::new();
         }
-        if let Storage::Directory(root) = self.0.as_ref() {
+        if let Storage::Directory(root, _) = self.0.as_ref() {
             let mut names: Vec<_> = fs::read_dir(root.join(top))
                 .into_iter()
                 .flatten()
@@ -341,7 +350,11 @@ impl ResourceSource {
         }
     }
     pub fn directory(root: PathBuf) -> Self {
-        Self(Arc::new(Storage::Directory(root)))
+        Self(Arc::new(Storage::Directory(root, None)))
+    }
+    /// A folder that keeps `guard` until its last reader is dropped.
+    pub fn directory_holding(root: PathBuf, guard: Box<dyn std::any::Any + Send + Sync>) -> Self {
+        Self(Arc::new(Storage::Directory(root, Some(Arc::from(guard)))))
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn archive(path: &Path) -> io::Result<Self> {
@@ -352,14 +365,49 @@ impl ResourceSource {
     pub fn opened_archive(archive: Zip) -> Self {
         Self(Arc::new(Storage::Archive(archive)))
     }
+    /// `OverlayedPackResources`: `base` with the `overlays` folders of the pack
+    /// laid over it, a later overlay over an earlier one. Root files
+    /// (`pack.mcmeta`, `pack.png`) come from the base alone, as
+    /// `getRootResource` does; every other name from the topmost layer that has
+    /// it, and listings merge every layer.
+    pub fn overlaid(base: ResourceSource, overlays: &[String]) -> io::Result<Self> {
+        if overlays.is_empty() {
+            return Ok(base);
+        }
+        if let Some(outside) = overlays.iter().find(|o| !stays_inside(o.as_str())) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("overlay {outside} leaves the pack"),
+            ));
+        }
+        let mut stack = overlays
+            .iter()
+            .rev()
+            .map(|overlay| base.subdirectory(overlay))
+            .collect::<io::Result<Vec<_>>>()?;
+        stack.push(base);
+        Ok(Self(Arc::new(Storage::Overlaid(stack))))
+    }
+    /// The layer of an overlaid pack that supplies `name`: the base for a root
+    /// file, else the topmost layer holding it. Itself for any other source.
+    fn layer_of(&self, name: &str) -> Option<&Self> {
+        match self.0.as_ref() {
+            Storage::Overlaid(stack) if !name.contains('/') => stack.last(),
+            Storage::Overlaid(stack) => stack.iter().find(|layer| layer.contains(name)),
+            _ => Some(self),
+        }
+    }
     /// Select an overlay root. Folder paths are trusted repository inputs;
     /// archive prefixes must remain inside that archive.
     pub fn subdirectory(&self, directory: &str) -> io::Result<Self> {
         if directory.is_empty() {
             return Ok(self.clone());
         }
-        if let Storage::Directory(root) = self.0.as_ref() {
-            return Ok(Self::directory(root.join(directory)));
+        if let Storage::Directory(root, guard) = self.0.as_ref() {
+            return Ok(Self(Arc::new(Storage::Directory(
+                root.join(directory),
+                guard.clone(),
+            ))));
         }
         if !stays_inside(directory) {
             return Err(io::Error::new(
@@ -380,7 +428,7 @@ impl ResourceSource {
             ));
         }
         match self.0.as_ref() {
-            Storage::Directory(root) => horizon_core::prepared_files::read(&root.join(name)),
+            Storage::Directory(root, _) => horizon_core::prepared_files::read(&root.join(name)),
             #[cfg(not(target_arch = "wasm32"))]
             Storage::Archive(archive) => archive.read(name),
             Storage::Prefix { source, prefix } => source.read(&format!("{prefix}{name}")),
@@ -388,6 +436,10 @@ impl ResourceSource {
                 .get(name)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
                 .read(),
+            Storage::Overlaid(_) => self
+                .layer_of(name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
+                .read(name),
         }
     }
     /// The folder that supplies `name`, following an index to the layer its
@@ -397,7 +449,7 @@ impl ResourceSource {
             return None;
         }
         match self.0.as_ref() {
-            Storage::Directory(root) => root.join(name).is_file().then(|| root.clone()),
+            Storage::Directory(root, _) => root.join(name).is_file().then(|| root.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             Storage::Archive(_) => None,
             Storage::Prefix { source, prefix } => source.folder_of(&format!("{prefix}{name}")),
@@ -405,6 +457,7 @@ impl ResourceSource {
                 ResourceStorage::File { source, name } => source.folder_of(name),
                 ResourceStorage::Bytes(_) => None,
             },
+            Storage::Overlaid(_) => self.layer_of(name)?.folder_of(name),
         }
     }
     /// Copy a resource under a shared output budget, streaming archive entries.
@@ -434,7 +487,11 @@ impl ResourceSource {
                 ResourceStorage::File { source, name } => source.copy_to(name, out, budget),
                 ResourceStorage::Bytes(bytes) => copy_resource_bytes(bytes, out, budget),
             },
-            Storage::Directory(root) => copy_resource_bytes(
+            Storage::Overlaid(_) => self
+                .layer_of(name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
+                .copy_to(name, out, budget),
+            Storage::Directory(root, _) => copy_resource_bytes(
                 &horizon_core::prepared_files::read(&root.join(name))?,
                 out,
                 budget,
@@ -454,7 +511,7 @@ impl ResourceSource {
             ));
         }
         match self.0.as_ref() {
-            Storage::Directory(root) => {
+            Storage::Directory(root, _) => {
                 horizon_core::prepared_files::read_head(&root.join(name), max)
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -470,6 +527,10 @@ impl ResourceSource {
                     [..bytes.len().min(usize::try_from(max).unwrap_or(usize::MAX))]
                     .to_vec()),
             },
+            Storage::Overlaid(_) => self
+                .layer_of(name)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
+                .read_head(name, max),
         }
     }
     /// Whether a resource exists, without inflating an archive entry.
@@ -478,7 +539,7 @@ impl ResourceSource {
             return false;
         }
         match self.0.as_ref() {
-            Storage::Directory(root) => {
+            Storage::Directory(root, _) => {
                 let path = root.join(name);
                 if horizon_core::prepared_files::find(&path).is_some() {
                     horizon_core::prepared_files::read_head(&path, 0).is_ok()
@@ -490,6 +551,10 @@ impl ResourceSource {
             Storage::Archive(archive) => archive.contains(name),
             Storage::Prefix { source, prefix } => source.contains(&format!("{prefix}{name}")),
             Storage::Index(files, _) => files.contains_key(name),
+            Storage::Overlaid(stack) if !name.contains('/') => {
+                stack.last().is_some_and(|base| base.contains(name))
+            }
+            Storage::Overlaid(stack) => stack.iter().any(|layer| layer.contains(name)),
         }
     }
     /// Read only when the complete resource fits the limit. Bounds actual bytes
@@ -502,7 +567,7 @@ impl ResourceSource {
             ));
         }
         let bytes = match self.0.as_ref() {
-            Storage::Directory(root) => {
+            Storage::Directory(root, _) => {
                 horizon_core::prepared_files::read_head(&root.join(name), max.saturating_add(1))?
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -524,6 +589,12 @@ impl ResourceSource {
                     ));
                 }
             },
+            Storage::Overlaid(_) => {
+                return self
+                    .layer_of(name)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))?
+                    .read_limited(name, max);
+            }
         };
         if bytes.len() as u64 > max {
             return Err(io::Error::new(
@@ -540,7 +611,7 @@ impl ResourceSource {
             return Vec::new();
         }
         match self.0.as_ref() {
-            Storage::Directory(root) => {
+            Storage::Directory(root, _) => {
                 let mut out = Vec::new();
                 let directory = if prefix.ends_with('/') || prefix.is_empty() {
                     prefix
@@ -570,6 +641,7 @@ impl ResourceSource {
                 .range(prefix.to_owned()..)
                 .map_while(|(name, _)| name.starts_with(prefix).then(|| name.clone()))
                 .collect(),
+            Storage::Overlaid(stack) => merged(stack, |layer| layer.list(prefix)),
         }
     }
     /// Namespace/kind listing. Folder layers visit only the requested kinds;
@@ -580,7 +652,7 @@ impl ResourceSource {
             return Vec::new();
         }
         match self.0.as_ref() {
-            Storage::Directory(root) => {
+            Storage::Directory(root, _) => {
                 let Ok(entries) = fs::read_dir(root.join(top)) else {
                     return Vec::new();
                 };
@@ -595,6 +667,7 @@ impl ResourceSource {
                 out.sort();
                 out
             }
+            Storage::Overlaid(stack) => merged(stack, |layer| layer.list_under(top, kinds)),
             _ => self
                 .list(&format!("{top}/"))
                 .into_iter()
@@ -617,7 +690,7 @@ impl ResourceSource {
     /// local to one operation: a later reload observes folder edits even when
     /// a source is shared, while archive identities follow their open readers.
     pub fn fingerprint_under(&self, top: &str, kinds: &[&str]) -> Option<u64> {
-        if let Storage::Directory(root) = self.0.as_ref()
+        if let Storage::Directory(root, _) = self.0.as_ref()
             && !root.join(top).is_dir()
         {
             return None;
@@ -632,7 +705,7 @@ impl ResourceSource {
     }
     fn file_fingerprint(&self, name: &str, archives: &mut HashMap<usize, u64>) -> Option<u64> {
         match self.0.as_ref() {
-            Storage::Directory(root) => {
+            Storage::Directory(root, _) => {
                 metadata_fingerprint(&fs::metadata(root.join(name)).ok()?).ok()
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -662,8 +735,21 @@ impl ResourceSource {
                     Some(hash.finish())
                 }
             },
+            Storage::Overlaid(_) => self.layer_of(name)?.file_fingerprint(name, archives),
         }
     }
+}
+
+/// The names every layer of an overlaid pack lists, once each, in name order
+/// (`OverlayedPackResources.listResources`: the topmost layer's file wins, and
+/// reads find it the same way).
+fn merged(stack: &[ResourceSource], list: impl Fn(&ResourceSource) -> Vec<String>) -> Vec<String> {
+    stack
+        .iter()
+        .flat_map(list)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -737,6 +823,18 @@ mod tests {
         assert!(first.same_generation(&first.clone()));
         let reload = ResourceSource::directory(PathBuf::from("same-prepared-root"));
         assert!(!first.same_generation(&reload));
+    }
+
+    #[test]
+    fn a_subdirectory_keeps_its_parents_guard() {
+        let guard = Arc::new(());
+        let alive = Arc::downgrade(&guard);
+        let parent = ResourceSource::directory_holding(PathBuf::from("root"), Box::new(guard));
+        let child = parent.subdirectory("assets").unwrap();
+        drop(parent);
+        assert!(alive.upgrade().is_some());
+        drop(child);
+        assert!(alive.upgrade().is_none());
     }
 
     #[cfg(unix)]

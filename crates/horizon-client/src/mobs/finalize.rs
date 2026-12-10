@@ -1143,10 +1143,11 @@ pub fn goat_spawn(m: &mut Mob, r: &mut impl RandomSource) {
         m.extra.lost_horns[usize::from(!left)] = true;
     }
 }
-/// `SpawnEggItem.spawnsEntity`: the spawn egg is for the mob's own kind, so
-/// it is used on it (`Mob.checkAndHandleImportantInteractions`).
-pub fn spawn_egg_is_for(egg: &str, kind: &str) -> bool {
-    egg.strip_suffix("_spawn_egg") == Some(kind)
+/// `SpawnEggItem.spawnsEntity`: the egg's type (`getType`, its
+/// `entity_data` id) is the mob's own kind, so it is used on it
+/// (`Mob.checkAndHandleImportantInteractions`).
+pub fn spawn_egg_is_for(egg: &crate::items::ItemStack, kind: &str) -> bool {
+    crate::block_entity_item::spawn_egg_type(egg).as_deref() == Some(kind)
 }
 
 /// `SpawnEggItem.spawnOffspringFromSpawnEgg`: the offspring of a spawn egg
@@ -1162,6 +1163,13 @@ pub fn spawn_egg_offspring(child: &mut Mob, species: Species, variant: u8, color
     // `SulfurCube.getBreedOffspring`: `setSize(1, true)`.
     if species == Species::SulfurCube {
         sulfur_size(child, 1);
+    }
+}
+/// `Zombie.onOffspringSpawnedFromEgg`: a baby from a zombie's own egg rolls
+/// `CanPickUpLoot` from the parent's random against the difficulty at it.
+pub fn zombie_egg_pick_up_loot(child: &mut Mob, special: f32, random: &mut impl RandomSource) {
+    if zombie(child.species()) {
+        child.extra.pick_up_loot = random.next_float() < 0.55 * special;
     }
 }
 /// `setBaby`: AgeableMob through its age, zombies, piglins and zoglins.
@@ -1248,6 +1256,24 @@ pub fn item_stack(m: &Mob, slot: usize) -> Option<crate::items::ItemStack> {
         }
         Some(stack)
     })
+}
+/// The worn stacks `collectEquipmentChanges` compares, when the gear store
+/// adds to them: a hand or armour slot whose enchantments or trim live only
+/// there (a loot table's `equip_stack` keeps a plain item in `equipment`)
+/// reads as [`item_stack`] gives it. None when no slot needs it: `equipment`
+/// is what the mob wears.
+pub fn worn_equipment(m: &Mob) -> Option<horizon_items::equipment::Equipment> {
+    let g = gear::gear(m)?;
+    let overlaid =
+        |slot: usize| !g.slots[gear_slot(slot)].is_empty() || g.trims[gear_slot(slot)].is_some();
+    if !(MAINHAND..=HEAD).any(overlaid) {
+        return None;
+    }
+    let mut equipment = m.extra.equipment.clone();
+    for slot in (MAINHAND..=HEAD).filter(|&slot| overlaid(slot)) {
+        equipment.set(slot, item_stack(m, slot));
+    }
+    Some(equipment)
 }
 /// `LivingEntity.getItemBySlot` from the stacks a mob keeps: the hands and
 /// armour from `item_stack` (`EquipmentSlot` ordinals match these slots), the
@@ -1340,13 +1366,32 @@ pub fn equip_stack(
         set_drop_chance(m, slot, chance);
     }
 }
-/// `Mob.setDropChance`.
+/// `Mob.setDropChance`. The first chance a mob stores keeps what `drops::drop_chance` answered
+/// for the items it already wears (a saddle or body armour put on by `Equippable`, a captain's
+/// banner), so storing one slot's chance never turns another slot's guaranteed drop into the
+/// default.
 pub fn set_drop_chance(m: &mut Mob, slot: usize, chance: f32) {
-    let c = m
-        .extra
-        .drop_chances
-        .get_or_insert_with(|| Box::new([super::drops::DEFAULT_DROP_CHANCE; 8]));
-    c[slot] = chance;
+    if m.extra.drop_chances.is_none() {
+        let mut seeded = [super::drops::DEFAULT_DROP_CHANCE; 8];
+        for (i, name) in super::drops::SLOTS.iter().enumerate() {
+            if m.extra.slot_stack(i).is_some() {
+                seeded[i] = super::drops::drop_chance(m, name);
+            }
+        }
+        m.extra.drop_chances = Some(Box::new(seeded));
+    }
+    if let Some(c) = m.extra.drop_chances.as_mut() {
+        c[slot] = chance;
+    }
+}
+/// `Mob.setGuaranteedDrop` after a player's `Equippable.equipOnTarget` (a saddle, harness or
+/// body armour) or `AbstractHorse.equipBodyArmor` (`setItemSlotAndDropWhenKilled`). While the
+/// mob stores no chances, `drops::drop_chance` already answers 2.0 for those slots; once it
+/// stores them (a dispenser's guaranteed drop seeds them), the slot's 2.0 is stored too.
+pub fn guarantee_equipped_drop(m: &mut Mob, slot: usize) {
+    if m.extra.drop_chances.is_some() {
+        set_drop_chance(m, slot, 2.0);
+    }
 }
 /// The drop chance stored for a slot (`DropChances.byEquipment`).
 pub fn stored_drop_chance(m: &Mob, slot: usize) -> f32 {
@@ -1971,8 +2016,11 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             + self.random.next_double() * 0.2
     }
     fn villager_type(&mut self, m: &mut Mob) {
-        let at = block(m);
-        m.extra.variant = self.level.mob_maps().villager_type(&self.level.biome(at));
+        if !super::villager::ext(m).is_some_and(|e| e.data_finalized) {
+            let at = block(m);
+            m.extra.variant = self.level.mob_maps().villager_type(&self.level.biome(at));
+            super::villager::ext_mut(m).data_finalized = true;
+        }
     }
     /// `VariantUtils.selectVariantToSpawn` into `variant`, by registry name.
     fn variant(&mut self, m: &mut Mob, registry: fn(&SpawnRegistries) -> &VariantRegistry) {
@@ -2140,7 +2188,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             S::Camel | S::CamelHusk => {
                 let now = self.level.game_time();
                 m.extra.pose_change_tick = (now - 52 - 1).max(0);
-                super::camel::stand_up_instantly(m);
+                super::camel::reset_pose_to_full_stand(m);
                 self.horse(m, g)
             }
             S::Goat => {
@@ -2445,6 +2493,20 @@ pub fn variant_index(s: Species, name: &str) -> u8 {
     let i = match s {
         Species::Cat => super::tame::CAT_VARIANTS.iter().position(|v| *v == name),
         Species::Wolf => super::tame::WOLF_VARIANTS.iter().position(|v| v.0 == name),
+        // Rabbit.Variant and Parrot.Variant, in their registry order.
+        Species::Rabbit => match name {
+            "brown" => Some(0),
+            "white" => Some(1),
+            "black" => Some(2),
+            "white_splotched" => Some(3),
+            "gold" => Some(4),
+            "salt" => Some(5),
+            "evil" => Some(99),
+            _ => None,
+        },
+        Species::Parrot => ["red", "blue", "green", "cyan", "yellow"]
+            .iter()
+            .position(|v| *v == name),
         Species::ZombieNautilus => super::nautilus::VARIANTS.iter().position(|v| *v == name),
         // MushroomCow.Variant: red is the codec's default, brown the other.
         Species::Mooshroom => ["red", "brown"].iter().position(|v| *v == name),
@@ -2824,12 +2886,19 @@ mod tests {
         // It keeps the parent's variant.
         assert_eq!(child.extra.variant, 3);
         // The egg is for the mob's own kind.
-        assert!(spawn_egg_is_for("minecraft:cow_spawn_egg", "minecraft:cow"));
-        assert!(!spawn_egg_is_for(
-            "minecraft:pig_spawn_egg",
+        let stack = |item: &str| crate::items::ItemStack::new(item, 1);
+        assert!(spawn_egg_is_for(
+            &stack("minecraft:cow_spawn_egg"),
             "minecraft:cow"
         ));
-        assert!(!spawn_egg_is_for("minecraft:stick", "minecraft:cow"));
+        assert!(!spawn_egg_is_for(
+            &stack("minecraft:pig_spawn_egg"),
+            "minecraft:cow"
+        ));
+        assert!(!spawn_egg_is_for(
+            &stack("minecraft:stick"),
+            "minecraft:cow"
+        ));
     }
     /// #7877: `/attribute <mob> <attr> modifier add` hands `add_modifier` an
     /// id typed at run time; it lands in the value, reads back, and goes.

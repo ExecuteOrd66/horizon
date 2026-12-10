@@ -12,7 +12,7 @@ pub mod trig;
 use crate::position::BlockPos;
 pub use movement::{
     block_floor_height, candidate_step_heights, entity_collision_bounds, resolve_shape_movement,
-    resolve_step_movement, try_resolve_step_movement,
+    resolve_step_movement, try_resolve_step_movement, try_resolve_step_movement_into,
 };
 pub use shape::{ShapeError, ShapeOp, VoxelShape};
 pub use sweep::sweep_intersected_blocks;
@@ -652,19 +652,9 @@ pub(crate) fn clamp(value: f64, min: f64, max: f64) -> f64 {
         java_min(value, max)
     }
 }
-/// `Mth.floor`, which is `(int) Math.floor(v)`: truncate, then step down for
-/// negative fractions. A truncating conversion and a compare, where
-/// `f64::floor` is a libm call on baseline x86-64. Both casts saturate (NaN is
-/// 0), so the step down saturates too: below `i32::MIN` stays `i32::MIN`.
-#[inline]
-pub(crate) fn floor_i32(value: f64) -> i32 {
-    let truncated = value as i32;
-    if value < f64::from(truncated) {
-        truncated.saturating_sub(1)
-    } else {
-        truncated
-    }
-}
+/// `Mth.floor`, which is `(int) Math.floor(v)`: [`crate::jmath::floor_i32`], where `f64::floor` is
+/// a libm call on baseline x86-64.
+pub(crate) use crate::jmath::floor_i32;
 fn lerp(amount: f64, start: f64, end: f64) -> f64 {
     start + amount * (end - start)
 }

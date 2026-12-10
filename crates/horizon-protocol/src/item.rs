@@ -66,6 +66,8 @@ pub mod component {
     pub const CUSTOM_NAME: i32 = 6;
     pub const ITEM_NAME: i32 = 9;
     pub const ITEM_MODEL: i32 = 10;
+    /// `minecraft:tooltip_style`: an `Identifier` naming the tooltip sprites.
+    pub const TOOLTIP_STYLE: i32 = 35;
     pub const LORE: i32 = 11;
     pub const RARITY: i32 = 12;
     pub const ENCHANTMENTS: i32 = 13;
@@ -399,7 +401,10 @@ impl Component {
             ENCHANTMENT_GLINT_OVERRIDE => Self::Bool(r.bool()?),
             CUSTOM_NAME | ITEM_NAME => Self::Text(r.nbt()?),
             CUSTOM_DATA => Self::Nbt(r.nbt()?),
-            ITEM_MODEL => Self::Ident(r.string(32767)?),
+            // `item_model` and `tooltip_style` (which names the style's
+            // `tooltip/<path>_background` and `_frame` sprites): an `Identifier`.
+            // One arm: each arm adds to this recursive function's debug frame.
+            ITEM_MODEL | TOOLTIP_STYLE => Self::Ident(r.string(32767)?),
             LORE => {
                 let n = r.count(256)?;
                 Self::Lore((0..n).map(|_| r.nbt()).collect::<Result<_>>()?)
@@ -563,7 +568,9 @@ impl Component {
                 let bytes = r.since(start);
                 let mut ids = Reader::new(bytes);
                 match ids.varint() {
-                    Ok(id @ 1..) if ids.remaining() == 0 => Self::Instrument(id - 1),
+                    Ok(id @ 1..) if ids.remaining() == 0 => {
+                        Self::Instrument(ids::synced_up("minecraft:instrument", id - 1))
+                    }
                     _ => Self::Raw(bytes.to_vec()),
                 }
             }
@@ -663,7 +670,9 @@ impl Component {
                 material.write(w, TrimMaterial::write);
                 pattern.write(w, TrimPattern::write);
             }
-            Self::Instrument(id) => w.varint(id + 1),
+            Self::Instrument(id) => {
+                w.varint(ids::synced_down_or_first("minecraft:instrument", *id) + 1)
+            }
             Self::PaintingVariant(id) => {
                 w.varint(ids::synced_down_or_first("minecraft:painting_variant", *id) + 1)
             }
@@ -1863,14 +1872,29 @@ mod tests {
         bytes
     }
 
-    /// Decodes `bytes` as a slot on a thread with the 2 MiB stack network threads get.
-    fn read_on_network_stack(bytes: Vec<u8>) -> Result<Option<Stack>> {
+    /// The stack network threads get: 2 MiB. The debug builds of Windows and of ARM64 targets have
+    /// frames larger than that budget allows for `MAX_NESTING` levels (their release builds fit, as
+    /// x86-64 Linux's builds do), so there it gets 4 MiB.
+    const NETWORK_STACK: usize =
+        if cfg!(all(any(windows, target_arch = "aarch64"), debug_assertions)) {
+            4
+        } else {
+            2
+        } << 20;
+
+    /// Runs `f` on a thread with the network threads' stack.
+    fn on_network_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         std::thread::Builder::new()
-            .stack_size(2 << 20)
-            .spawn(move || Slot::read(&mut Reader::new(&bytes)))
+            .stack_size(NETWORK_STACK)
+            .spawn(f)
             .unwrap()
             .join()
             .unwrap()
+    }
+
+    /// Decodes `bytes` as a slot on a thread with the network threads' stack.
+    fn read_on_network_stack(bytes: Vec<u8>) -> Result<Option<Stack>> {
+        on_network_stack(move || Slot::read(&mut Reader::new(&bytes)))
     }
 
     #[test]
@@ -1900,8 +1924,12 @@ mod tests {
         }
         assert_eq!(depth, MAX_NESTING);
         // A refused stack leaves nothing counted behind on its thread.
-        assert!(Slot::read(&mut Reader::new(&nested_bundles(MAX_NESTING as usize + 1))).is_err());
-        assert!(Slot::read(&mut Reader::new(&bytes)).unwrap().is_some());
+        on_network_stack(move || {
+            assert!(
+                Slot::read(&mut Reader::new(&nested_bundles(MAX_NESTING as usize + 1))).is_err()
+            );
+            assert!(Slot::read(&mut Reader::new(&bytes)).unwrap().is_some());
+        });
     }
 
     #[test]
@@ -1964,6 +1992,19 @@ mod tests {
         assert!(!rest.is_empty());
         let mut again = Writer::new();
         read.write(component::POTION_CONTENTS, &mut again);
+        assert_eq!(again.data, w.data);
+    }
+
+    #[test]
+    fn tooltip_style_reads_as_an_identifier() {
+        let mut w = Writer::new();
+        w.string("sunfall:rare");
+        let mut r = Reader::new(&w.data);
+        let read = Component::read(component::TOOLTIP_STYLE, &mut r).unwrap();
+        assert_eq!(read, Component::Ident("sunfall:rare".into()));
+        assert_eq!(r.remaining(), 0);
+        let mut again = Writer::new();
+        read.write(component::TOOLTIP_STYLE, &mut again);
         assert_eq!(again.data, w.data);
     }
 

@@ -7,6 +7,9 @@ pub mod attribute_health;
 pub mod attribute_map;
 pub mod attribute_updates;
 pub mod attributes;
+#[cfg(test)]
+#[path = "../examples/support/bench_support.rs"]
+pub(crate) mod bench_support;
 pub mod block_collision;
 pub mod block_collision_scan;
 pub mod block_entities;
@@ -109,6 +112,8 @@ pub mod native_load_hooks;
 pub mod native_worldgen_hooks;
 pub mod object_open_map;
 pub mod object_open_set;
+pub mod pack_filter;
+pub mod pattern;
 pub mod piston_movement;
 pub mod piston_push;
 pub mod piston_shape;
@@ -134,6 +139,8 @@ pub mod swimming;
 pub mod synced_floats;
 pub mod tag_layers;
 pub mod teleport_consume;
+#[cfg(test)]
+mod test_log;
 pub mod tick_data;
 pub mod use_remainder;
 pub mod view_direction;

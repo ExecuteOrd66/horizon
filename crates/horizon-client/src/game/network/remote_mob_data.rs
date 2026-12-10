@@ -26,8 +26,9 @@ pub(super) fn apply(
     let species = m.species();
     let mut stare_sound = None;
     let baby = super::lan::baby_index(species);
-    if &*m.kind.id == "minecraft:player" {
-        player_poses(m, values);
+    let mannequin = &*m.kind.id == "minecraft:mannequin";
+    if mannequin || &*m.kind.id == "minecraft:player" {
+        avatar_poses(m, values);
     }
     for (index, _, value) in values {
         match (*index, value) {
@@ -39,6 +40,12 @@ pub(super) fn apply(
                 if matches!(&*m.kind.id, "minecraft:player" | "minecraft:mannequin") =>
             {
                 m.extra.avatar_pose = horizon_client::pose::Pose::from_id(*pose);
+                // Entity.isCrouching is the crouching pose: a mannequin has
+                // no shift key to send.
+                if mannequin {
+                    m.extra.crouching =
+                        m.extra.avatar_pose == horizon_client::pose::Pose::Crouching;
+                }
             }
             // Entity.DATA_SHARED_FLAGS_ID's FLAG_ONFIRE: Entity.isOnFire on a
             // client, which draws the flames. A client doesn't count the
@@ -170,6 +177,11 @@ pub(super) fn apply(
             (Species::Wolf | Species::Cat | Species::Parrot, 18, Value::Byte(flags)) => {
                 m.extra.sitting_pose = flags & 1 != 0;
                 m.extra.tame = flags & 4 != 0;
+            }
+            // TamableAnimal.DATA_OWNERUUID_ID: the owner follows its flags.
+            // An empty value clears the cached owner on the client.
+            (Species::Wolf | Species::Cat | Species::Parrot, 19, Value::OptUuid(owner)) => {
+                m.extra.owner = owner.map(horizon_client::lan::playerdata::uuid_ints);
             }
             // Cat.IS_LYING and RELAX_STATE_ONE.
             (Species::Cat, 21, Value::Bool(lying)) => m.extra.flag = *lying,
@@ -434,21 +446,23 @@ fn apply_registry_data(
     }
 }
 
-/// What another player's pose draws from: gliding (Entity.isFallFlying, flag
-/// 0x80 of the shared flags), the pose (swimming), Riptide's spin
-/// (LivingEntity.isAutoSpinAttack, flag 4) and a loaded crossbow in the
-/// hand (the held stack comes with SetEquipment).
-fn player_poses(m: &mut Mob, values: &[(u8, i32, Value)]) {
+/// What another player's or a mannequin's pose draws from: gliding
+/// (Entity.isFallFlying, flag 0x80 of the shared flags), the pose (swimming),
+/// Riptide's spin (LivingEntity.isAutoSpinAttack, flag 4) and a loaded
+/// crossbow in the hand (the held stack comes with SetEquipment).
+fn avatar_poses(m: &mut Mob, values: &[(u8, i32, Value)]) {
+    let player = &*m.kind.id == "minecraft:player";
     for (index, _, value) in values {
         match (*index, value) {
             (0, Value::Byte(flags)) => m.extra.fall_flying = flags & -128 != 0,
             (6, Value::Id(pose)) => m.extra.synced_pose = (*pose).clamp(0, 17) as u8,
             (8, Value::Byte(flags)) => m.extra.auto_spin_attack = flags & 4 != 0,
-            // Player.DATA_SHOULDER_PARROT_LEFT and _RIGHT.
-            (19, Value::Id(v)) => {
+            // Player.DATA_SHOULDER_PARROT_LEFT and _RIGHT (a mannequin's 19
+            // is its description).
+            (19, Value::Id(v)) if player => {
                 m.extra.shoulder_parrots[0] = (*v > 0).then(|| (*v - 1).clamp(0, 4))
             }
-            (20, Value::Id(v)) => {
+            (20, Value::Id(v)) if player => {
                 m.extra.shoulder_parrots[1] = (*v > 0).then(|| (*v - 1).clamp(0, 4))
             }
             _ => {}
@@ -535,7 +549,7 @@ mod tests {
     use super::*;
     use horizon_protocol::entity_data::serializer as s;
 
-    fn fixture_mob(kind: &str) -> Mob {
+    pub(super) fn fixture_mob(kind: &str) -> Mob {
         use horizon_client::mobs::{Anim, Brain, Flags, MobType, Part};
         use std::sync::Arc;
         let species = match kind {
@@ -551,6 +565,10 @@ mod tests {
             "minecraft:ravager" => Species::Ravager,
             "minecraft:zombie" => Species::Zombie,
             "minecraft:enderman" => Species::Enderman,
+            "minecraft:wolf" => Species::Wolf,
+            "minecraft:cat" => Species::Cat,
+            "minecraft:parrot" => Species::Parrot,
+            "minecraft:mannequin" => Species::Mannequin,
             _ => panic!("unknown fixture species"),
         };
         // Metadata needs no AI or model. Avoid the resource loader, which also
@@ -1267,6 +1285,34 @@ mod tests {
         assert_eq!(m.extra.color, 11);
     }
 
+    #[test]
+    fn tame_owner_metadata_sets_and_clears_the_client_owner() {
+        let uuid = 0x0000_0001_0000_0002_0000_0003_0000_0004;
+        let expected = Some(horizon_client::lan::playerdata::uuid_ints(uuid));
+        for kind in ["minecraft:wolf", "minecraft:cat", "minecraft:parrot"] {
+            let mut mob = fixture_mob(kind);
+            apply(
+                &mut mob,
+                &[(
+                    19,
+                    s::OPTIONAL_LIVING_ENTITY_REFERENCE,
+                    Value::OptUuid(Some(uuid)),
+                )],
+            );
+            assert_eq!(mob.extra.owner, expected, "{kind} receives its owner");
+
+            apply(
+                &mut mob,
+                &[(
+                    19,
+                    s::OPTIONAL_LIVING_ENTITY_REFERENCE,
+                    Value::OptUuid(None),
+                )],
+            );
+            assert_eq!(mob.extra.owner, None, "{kind} clears a removed owner");
+        }
+    }
+
     /// Wolf.DATA_INTERESTED_ID: the begging flag reaches the client, whose
     /// own `Wolf.tick` eases `interestedAngle` toward it (0.4 of the way a
     /// tick), and `getHeadRollAngle` tilts the head by it.
@@ -1634,3 +1680,7 @@ mod tests {
 #[cfg(test)]
 #[path = "remote_mob_data/pet_pose_meta_tests.rs"]
 mod pet_pose_meta_tests;
+
+#[cfg(test)]
+#[path = "remote_mob_data/mannequin_pose_tests.rs"]
+mod mannequin_pose_tests;

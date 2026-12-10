@@ -119,16 +119,41 @@ fn contents_weight(items: &Items, inside: &[ItemStack]) -> Weight {
     })
 }
 
+/// `BundleContents.computeContentWeight` returns an error when its fraction
+/// arithmetic exceeds Java's integer bounds. The weight may exceed one.
+pub(crate) fn valid_contents_weight(items: &Items, inside: &[ItemStack]) -> bool {
+    fn checked(weight: Weight) -> Option<Weight> {
+        (i32::try_from(weight.n).is_ok() && i32::try_from(weight.d).is_ok()).then_some(weight)
+    }
+    fn weigh(items: &Items, inside: &[ItemStack]) -> Option<Weight> {
+        inside.iter().try_fold(Weight::ZERO, |total, stack| {
+            let weight = if let Some(nested) = contents_of(items, stack) {
+                checked(weigh(items, nested)?.add(Weight::new(1, 16)))?
+            } else {
+                item_weight(items, stack)
+            };
+            let weight = checked(weight.times(stack.count))?;
+            checked(total.add(weight))
+        })
+    }
+    weigh(items, inside).is_some()
+}
+
 /// `BundleItem.onDestroyed` (`ItemStack.onDestroyed` for a bundle): the stack
 /// is emptied and every stack it held comes back as its own item copy, which
 /// `ItemUtils.onContainerDestroyed` drops where the entity lay.
 pub fn destroyed(stack: &mut ItemStack) -> Vec<ItemStack> {
-    let Some(data) = stack.extra.as_deref_mut() else {
-        return Vec::new();
-    };
-    if data.bundle_contents.is_empty() {
+    // Read first: a write copies the components a clone still shares.
+    if stack
+        .extra
+        .as_deref()
+        .is_none_or(|data| data.bundle_contents.is_empty())
+    {
         return Vec::new();
     }
+    let Some(data) = stack.extra.as_mut().map(std::sync::Arc::make_mut) else {
+        return Vec::new();
+    };
     // `set(BUNDLE_CONTENTS, BundleContents.EMPTY)`: no contents and no
     // selected index left.
     let spilled = std::mem::take(&mut data.bundle_contents);
@@ -161,6 +186,15 @@ impl Contents {
     /// `getTooltipImage`) need the item **and** the component: a bundle with
     /// it removed, or another item carrying it, is a plain item.
     pub fn of(items: &Items, stack: &ItemStack) -> Option<Self> {
+        let mut contents = Self::from_stack(items, stack)?;
+        // `BundleContents.Mutable` materializes each saved `ItemStackTemplate`.
+        if crate::item_data::clean_stacks(&mut contents.items, &items.component_defaults) {
+            contents.weight = contents_weight(items, &contents.items);
+        }
+        Some(contents)
+    }
+
+    fn from_stack(items: &Items, stack: &ItemStack) -> Option<Self> {
         if !is_bundle_item(items, stack) {
             return None;
         }
@@ -305,7 +339,7 @@ impl Contents {
 /// `BundleItem.toggleSelectedItem`: select `index`, or nothing when it is the
 /// selected one already or outside the contents.
 pub fn toggle_selected(bundle: &mut ItemStack, index: i32) {
-    let Some(data) = bundle.extra.as_deref_mut() else {
+    let Some(data) = bundle.extra.as_deref() else {
         return;
     };
     let inside = (0..data.bundle_contents.len() as i32).contains(&index);
@@ -314,7 +348,12 @@ pub fn toggle_selected(bundle: &mut ItemStack, index: i32) {
     } else {
         -1
     };
-    data.bundle_selected = BundleSelected(selected);
+    if data.bundle_selected.0 == selected {
+        return;
+    }
+    if let Some(data) = bundle.extra.as_mut().map(std::sync::Arc::make_mut) {
+        data.bundle_selected = BundleSelected(selected);
+    }
 }
 
 #[cfg(test)]
@@ -376,7 +415,7 @@ pub fn tooltip_layout(
     box_width: f32,
     description_lines: usize,
 ) -> Option<TooltipLayout> {
-    let contents = Contents::of(items, stack)?;
+    let contents = Contents::from_stack(items, stack)?;
     let offset = ((box_width - 96.0) / 2.0).floor();
     if contents.items().is_empty() {
         // The description takes the top; the bar follows it. Its lines are

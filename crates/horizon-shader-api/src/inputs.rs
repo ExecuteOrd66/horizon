@@ -95,11 +95,14 @@ uniform! {
     Frame {
         /// Camera-relative world to view space: yaw and pitch rotation only; excludes view bob and nausea spin.
         view: [[f32; 4]; 4],
-        /// View to clip space (reversed depth, wgpu's clip space: z 0..1), including view bob and nausea spin when active.
+        /// View to clip space (reversed depth, wgpu's clip space: z 0..1), including view bob and nausea spin when
+        /// active. The pose's translation is in it, so the camera-relative point a clip position unprojects to is
+        /// not on the camera's ray (it moves with the bob); a direction takes two depths at one `uv`
+        /// (`normalize(view_position(uv, depth_far) - view_position(uv, depth_near))`, depth reversed).
         projection: [[f32; 4]; 4],
         /// View to camera-relative world space.
         view_inverse: [[f32; 4]; 4],
-        /// Clip to view space.
+        /// Clip to view space, with the pose `projection` carries (view bob and nausea spin, translation included).
         projection_inverse: [[f32; 4]; 4],
         /// The camera's world position, in blocks (about a millimetre of precision 10 000 blocks out).
         camera_position: [f32; 3],
@@ -578,7 +581,7 @@ pub const SHADED_TINT: Field = Field {
 
 /// `input` with `SHADED_TINT` last where `shaded`.
 pub fn shaded(input: &Struct, shaded: bool) -> String {
-    declared(input, false, false, shaded)
+    declared(input, false, false, false, shaded)
 }
 
 /// `lit_tint`, in `MaterialInput` after its light-source fields and before `shaded_tint`, in a
@@ -628,14 +631,32 @@ pub fn light_source(input: &Struct) -> &'static [Field] {
     }
 }
 
-/// `input` with its `light_source` fields where `light_source`, `LIT_TINT` where `lit` (only
-/// `MaterialInput` has it), then `SHADED_TINT` where `shaded`.
-pub fn declared(input: &Struct, light_source: bool, lit: bool, shaded: bool) -> String {
+/// What a pack whose files name `entity_material` has in `EntityInput` after its own fields,
+/// before the light source's.
+pub const ENTITY_MATERIAL: Field = Field {
+    name: "entity_material",
+    ty: "u32",
+    doc: "Only in a pack whose files name `entity_material`: the `id` of the pack's first `[[entity_materials]]` entry naming what is drawn (an entity by its type, a block entity by its block, or an item by its id), 1..65535; 0 where none does.",
+};
+
+/// `input` with `ENTITY_MATERIAL` where `entity_material` (only `EntityInput` has it), its
+/// `light_source` fields where `light_source`, `LIT_TINT` where `lit` (only `MaterialInput` has
+/// it), then `SHADED_TINT` where `shaded`.
+pub fn declared(
+    input: &Struct,
+    entity_material: bool,
+    light_source: bool,
+    lit: bool,
+    shaded: bool,
+) -> String {
     let mut out = input.wgsl();
     out.truncate(out.len() - 2);
+    let entity = input.name == ENTITY_INPUT.name;
+    let material = (entity_material && entity).then_some(&ENTITY_MATERIAL);
     let more = (self::light_source(input).iter()).filter(|_| light_source);
     let lit = (lit && input.name == MATERIAL_INPUT.name).then_some(&LIT_TINT);
-    for f in more.chain(lit).chain(shaded.then_some(&SHADED_TINT)) {
+    let shaded = shaded.then_some(&SHADED_TINT);
+    for f in material.into_iter().chain(more).chain(lit).chain(shaded) {
         out += &format!("    {}: {},\n", f.name, f.ty);
     }
     out + "}\n"

@@ -72,7 +72,7 @@ struct Open {
 }
 
 /// `EntityTypeTags.CAN_WEAR_HORSE_ARMOR`.
-fn can_wear_horse_armor(species: Species) -> bool {
+pub(super) fn can_wear_horse_armor(species: Species) -> bool {
     matches!(species, Species::Horse | Species::ZombieHorse)
 }
 /// Whether `item` fits the body slot of the species (`isEquippableInSlot`).
@@ -91,6 +91,11 @@ impl Game<'_> {
     /// Whether the mount menu is the open screen.
     pub(super) fn mount_active(&self) -> bool {
         self.screen == Screen::Inventory && self.mount_menu.open.is_some()
+    }
+    /// Whether mob `id` is a mount with a horse inventory (`HasCustomInventoryScreen`).
+    pub(in crate::game) fn mob_has_mount_menu(&self, id: u32) -> bool {
+        self.mount_mob_index(id)
+            .is_some_and(|i| has_mount_menu(self.mobs[i].species()))
     }
     fn mount_mob_index(&self, id: u32) -> Option<usize> {
         self.mobs.iter().position(|m| m.id == id)
@@ -291,6 +296,7 @@ impl Game<'_> {
         let m = &mut self.mobs[index];
         let id = m.id;
         let pos = m.position;
+        let (silent, source) = (m.silent, m.sound_source());
         let saddle_off = m.extra.saddled() && saddle.is_none();
         let body_off = body
             .as_ref()
@@ -308,8 +314,18 @@ impl Game<'_> {
         m.extra.items = items;
         let (x, z) = (at[0].floor() as i32 >> 4, at[2].floor() as i32 >> 4);
         self.world.modified.insert((x, z));
-        if let Some(sound) = sound {
-            self.audio.play(&sound, Some(at), 1.0, 1.0);
+        // `LivingEntity.onEquipItem`: `playSeededSound` at the mount's feet on
+        // its own `getSoundSource()`, unless it is silent.
+        if let Some(sound) = sound
+            && !silent
+        {
+            self.audio.play_on(
+                source.index(),
+                &sound,
+                Some([pos.x, pos.y, pos.z]),
+                1.0,
+                1.0,
+            );
         }
         if saddle_put_on || body_on {
             self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
@@ -468,7 +484,7 @@ impl Game<'_> {
             *self.slot_mut(slot) = Some(stack);
         }
     }
-    /// `HorseInventoryScreen`'s background, slot frames and the mount.
+    /// `AbstractMountInventoryScreen.extractBackground`: original texture, then GUI atlas slots.
     pub(super) fn draw_mount_background(&self, batch: &mut HudBatch, ox: f32, oy: f32) {
         let Some(open) = self.mount_menu.open.as_ref() else {
             return;
@@ -480,7 +496,13 @@ impl Game<'_> {
         } else {
             "gui/container/horse"
         };
-        batch.sprite_region(atlas, background, [ox, oy, 176.0, 166.0], 256.0, 256.0);
+        batch.texture_blit(
+            atlas,
+            background,
+            [ox, oy, 176.0, 166.0],
+            [0.0; 2],
+            [256.0; 2],
+        );
         if open.columns > 0 {
             batch.sprite_region(
                 atlas,
@@ -574,6 +596,7 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         let mut verts = Vec::new();
+        let worn = self.mob_armor_layers(&m);
         // A screen preview: custom entity model animations see is_in_gui = 1.
         horizon_client::mobs::cem_anim::in_gui(|| {
             horizon_client::mobs::render::render_with(
@@ -583,6 +606,7 @@ impl Game<'_> {
                 &lookup,
                 240 | 240 << 8,
                 self.res.mob_data(),
+                &worn,
                 &[],
                 &mut verts,
             );

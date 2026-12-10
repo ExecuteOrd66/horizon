@@ -162,6 +162,7 @@ impl Game<'_> {
             brewing: &self.stations().brewing,
             banners: &self.stations().banners,
             station_recipes: &self.stations().recipes,
+            stonecutting: self.recipe_ui.server_properties.stonecutting.as_ref(),
             enchantments: &self.stations().enchantments,
             names: &self.pack.names,
             trade: None,
@@ -214,6 +215,9 @@ impl Game<'_> {
             limited_crafting: host.hub.limited_crafting,
             can_equip: Some(&parts),
             known_recipes: Some(&host.hub.guests[gi].recipe_book),
+            // A remote guest's client lists the packet's stonecutter
+            // choices; the integrated server's owner, the window's own.
+            stonecutting: host.hub.stonecutter_table(host.hub.guests[gi].uuid),
             ..self.menu_env()
         };
         let limits = host.hub.guests[gi]
@@ -320,7 +324,13 @@ impl Game<'_> {
         let uuid = g.uuid;
         let mut result = self
             .recipes()
-            .find(&self.loop_context, &g.craft_grid, 2)
+            .find_for(
+                &self.loop_context,
+                horizon_client::crafting::Crafter::player(Some(uuid)),
+                &g.craft_grid,
+                2,
+                &|_| None,
+            )
             .map(|(_, stack)| stack);
         if mod_api::__private::listened(mod_api::HookId::PrepareItemCraft) {
             let name = g.name.clone();
@@ -620,7 +630,10 @@ impl Game<'_> {
                     taken,
                 );
             }
-            self.award_furnace_recipes(pos, at);
+            let recipes = self.award_furnace_recipes(pos, at);
+            if !recipes.is_empty() {
+                self.as_guest(conn, |g| g.award_furnace_used_recipes(pos, &recipes));
+            }
         }
         // Slot.setChanged on a changed container slot: BlockEntity.setChanged,
         // so the chunk is saved and comparators read the block again.
@@ -1068,27 +1081,59 @@ impl Game<'_> {
 
     /// The guest opened a crafting table (`CraftingTableBlock.getMenuProvider`).
     pub(super) fn lan_open_crafting(&mut self, conn: u32, pos: [i32; 3]) {
+        let _ = self.lan_open_crafting_with(conn, pos, Vec::new());
+    }
+
+    /// `lan_open_crafting` with the grid starting as `grid` (row by row; a mod's table with no
+    /// block, game/modding/native_stations.rs): its window, None when a mod stopped it or no
+    /// window opened.
+    pub(super) fn lan_open_crafting_with(
+        &mut self,
+        conn: u32,
+        pos: [i32; 3],
+        grid: Vec<Option<ItemStack>>,
+    ) -> Option<i32> {
         if !self.guest_may_open(conn, "minecraft:crafting", Some(pos)) {
-            return;
+            return None;
         }
         // ServerPlayer.openMenu closes the menu that was open.
         self.guest_close_all(conn);
-        let Some(host) = self.lan.as_mut() else {
-            return;
-        };
+        let host = self.lan.as_mut()?;
         let title = horizon_protocol::text::translatable("container.crafting", &[]);
-        let Some(window) = host.hub.open_window(conn, "minecraft:crafting", title) else {
-            return;
-        };
+        let window = host.hub.open_window(conn, "minecraft:crafting", title)?;
         let mut menu = Box::new(Menu::new(Kind::Crafting));
         menu.set_registry_id(Some("minecraft:crafting"));
+        if !grid.is_empty()
+            && let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn)
+        {
+            self.guest_menu_op(gi, &mut menu, |menu, env| {
+                for (slot, stack) in (1..10).zip(grid) {
+                    menu.set_slot(env, slot, stack);
+                }
+            });
+            // The mods have their say on the restored grid's result, as after a click.
+            let guest = &self.lan.as_ref()?.hub.guests[gi];
+            let (uuid, name) = (guest.uuid, guest.name.clone());
+            let mut result = menu.slot(0).cloned();
+            self.native_prepare_item_craft(uuid, &name, Some(pos), &mut result);
+            let env = self.menu_env();
+            menu.set_slot(&env, 0, result);
+        }
+        let host = self.lan.as_mut()?;
         *host.menus.entry(conn).or_default().crafting.table = Some((window, 0, menu, pos));
         self.lan_send_table_content(conn);
         self.player_menu_opening(conn);
+        Some(window)
     }
 
-    /// A click on the guest's crafting table window; false for other windows.
+    /// A click on the guest's crafting table window; false for other windows. The table is out
+    /// of the guest's menus while the mods are asked about its result, so it is busy: a hook
+    /// can't open a station in its place.
     pub(super) fn lan_crafting_click(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
+        self.with_station_busy(conn, |game| game.lan_crafting_click_busy(conn, p))
+    }
+
+    fn lan_crafting_click_busy(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
         let Some(host) = self.lan.as_mut() else {
             return false;
         };
@@ -1113,7 +1158,9 @@ impl Game<'_> {
         };
         if let Some(gi) = gi
             && !host.hub.guests[gi].spectator()
-            && self.lan_table_valid(&host.hub.guests[gi], pos)
+            && self
+                .portable_station_valid(&host.hub.guests[gi], window)
+                .unwrap_or_else(|| self.lan_table_valid(&host.hub.guests[gi], pos))
         {
             let Some(mut changed) = self.guest_menu_op(gi, &mut menu, |menu, env| {
                 let before: Vec<_> = (0..menu.slot_count())
@@ -1458,12 +1505,17 @@ impl Game<'_> {
             .menus
             .iter()
             .filter_map(|(c, p)| p.crafting.table.as_ref().map(|t| (*c, t.0, t.3)))
-            .filter(|&(c, _, pos)| {
+            .filter(|&(c, window, pos)| {
                 host.hub
                     .guests
                     .iter()
                     .find(|g| g.conn == c)
-                    .is_some_and(|g| host.hub.here(g) && !self.lan_table_valid(g, pos))
+                    .is_some_and(|g| {
+                        host.hub.here(g)
+                            && !self
+                                .portable_station_valid(g, window)
+                                .unwrap_or_else(|| self.lan_table_valid(g, pos))
+                    })
             })
             .map(|(c, window, _)| (c, window))
             .collect();
@@ -1476,10 +1528,49 @@ impl Game<'_> {
                 conn,
                 &C::ContainerClose(play::ContainerClose { container: window }),
             );
-            if let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) {
-                self.guest_carried_back(gi);
-            }
         }
+    }
+
+    /// `CraftingMenu.slotsChanged` of guest `conn`'s open crafting table with its grid unchanged
+    /// (a mod's `player_crafting_changed`): the grid set again makes the result again, the mods
+    /// have their say as after a click, and the whole menu is sent. False when no table is open.
+    pub(super) fn lan_table_slots_changed(&mut self, conn: u32) -> bool {
+        let Some(host) = self.lan.as_mut() else {
+            return false;
+        };
+        let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
+            return false;
+        };
+        let Some((window, state, mut menu, pos)) = host
+            .menus
+            .get_mut(&conn)
+            .and_then(|play| play.crafting.table.take())
+        else {
+            return false;
+        };
+        let grid: Vec<Option<ItemStack>> = (1..10).map(|s| menu.slot(s).cloned()).collect();
+        // The table is out of `host.menus` until it is written back below: as on a click, a mod
+        // opening a station meanwhile is refused, so the write back can't drop the new one.
+        self.with_station_busy(conn, |game| {
+            let _ = game.guest_menu_op(gi, &mut menu, |menu, env| {
+                for (k, stack) in grid.into_iter().enumerate() {
+                    menu.set_slot(env, 1 + k, stack);
+                }
+            });
+            if let Some(guest) = game.lan.as_ref().map(|host| &host.hub.guests[gi]) {
+                let (uuid, name) = (guest.uuid, guest.name.clone());
+                let mut result = menu.slot(0).cloned();
+                game.native_prepare_item_craft(uuid, &name, Some(pos), &mut result);
+                let env = game.menu_env();
+                menu.set_slot(&env, 0, result);
+            }
+        });
+        let Some(host) = self.lan.as_mut() else {
+            return false;
+        };
+        *host.menus.entry(conn).or_default().crafting.table = Some((window, state, menu, pos));
+        self.lan_send_table_content(conn);
+        true
     }
 
     /// The whole crafting table menu for the client (`sendAllDataToRemote`).
@@ -1517,10 +1608,6 @@ impl Game<'_> {
         host.hub.guests.update(gi, |g| g.inventory_told());
     }
 
-    /// `AbstractContainerMenu.removed` of a crafting menu: the closed window
-    /// (`window`; None closes the table whichever it is, and 0 the inventory
-    /// menu) gives its grid back to the inventory, what doesn't fit is
-    /// dropped. False when no such window is open.
     /// The open crafting table's own slots (result and grid) before the
     /// player's inventory, if the guest has one open.
     pub(super) fn lan_crafting_table_own_slots(&self, conn: u32) -> Option<usize> {
@@ -1535,22 +1622,22 @@ impl Game<'_> {
         Some(menu.slot_count() - 36)
     }
 
+    /// `AbstractContainerMenu.removed` of a crafting menu: the closed window
+    /// (`window`; None closes the table whichever it is, and 0 the inventory
+    /// menu) gives the cursor stack, then its grid, back to the inventory;
+    /// what doesn't fit is dropped. False when no such window is open.
     pub(super) fn lan_crafting_closed(&mut self, conn: u32, window: Option<i32>) -> bool {
         let closed = self.lan_crafting_removed(conn, window, MenuRemoval::Live);
         if closed && window != Some(0) {
-            if let Some(gi) = self
-                .lan
-                .as_ref()
-                .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
-            {
-                self.guest_carried_back(gi);
-            }
             self.player_menu_closing(conn);
         }
         closed
     }
 
-    /// Remove only input slots; disconnected players drop their inputs.
+    /// `InventoryMenu.removed` / `CraftingMenu.removed`: `super.removed` puts the
+    /// cursor stack back first, then `clearContainer` the grid, so the cursor
+    /// stack takes the earlier free slot. Disconnected players drop their inputs
+    /// (their cursor stack is dropped before this).
     pub(super) fn lan_crafting_removed(
         &mut self,
         conn: u32,
@@ -1575,10 +1662,24 @@ impl Game<'_> {
                 .table
                 .take_if(|(w, ..)| window.is_none_or(|window| *w == window))
             {
-                Some((_, _, menu, _)) => (1..10).filter_map(|s| menu.slot(s).cloned()).collect(),
+                Some((table, _, menu, _)) => {
+                    let mut grid: Vec<Option<ItemStack>> =
+                        (1..10).map(|s| menu.slot(s).cloned()).collect();
+                    // A mod's table with no block: the mods may keep its grid first, unless
+                    // the player left.
+                    if matches!(removal, MenuRemoval::Live) {
+                        self.portable_station_closing(conn, table, "minecraft:crafting", &mut grid);
+                    } else {
+                        self.portable_station_closed(conn, table);
+                    }
+                    grid.into_iter().flatten().collect()
+                }
                 None => return false,
             }
         };
+        if removal == MenuRemoval::Live {
+            self.guest_carried_back(gi);
+        }
         if !grid.is_empty() {
             match removal {
                 MenuRemoval::Live => self.lan_place_back(gi, grid),
@@ -2182,6 +2283,10 @@ mod lending_tests;
 #[cfg(test)]
 #[path = "lan_crafting/stonecutter_stat_tests.rs"]
 mod stonecutter_stat_tests;
+
+#[cfg(test)]
+#[path = "lan_crafting/furnace_take_tests.rs"]
+mod furnace_take_tests;
 
 #[cfg(test)]
 mod empty_ingredient_placement_tests {

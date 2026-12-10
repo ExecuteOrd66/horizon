@@ -81,19 +81,33 @@ fn can_see_sky<L: SpawnLevel>(l: &L, x: i32, y: i32, z: i32) -> bool {
 }
 /// `LevelReader.canSeeSkyFromBelowWater`.
 fn can_see_sky_from_below_water<L: SpawnLevel>(l: &L, x: i32, y: i32, z: i32) -> bool {
-    let sea = l.sea_level();
+    sky_from_below_water(
+        l.sea_level(),
+        y,
+        |yy| can_see_sky(l, x, yy, z),
+        |yy| lets_the_sky_through(l.facts(), l.state(x, yy, z)),
+    )
+}
+/// `LevelReader.canSeeSkyFromBelowWater` at height `y` of one column: `sees_sky(y)` is
+/// `canSeeSky` at a height of the column and `clear(y)` whether its block there lets the scan
+/// down from sea level pass ([`lets_the_sky_through`]).
+pub fn sky_from_below_water(
+    sea: i32,
+    y: i32,
+    sees_sky: impl Fn(i32) -> bool,
+    clear: impl Fn(i32) -> bool,
+) -> bool {
     if y >= sea {
-        return can_see_sky(l, x, y, z);
+        return sees_sky(y);
     }
-    if !can_see_sky(l, x, sea, z) {
-        return false;
-    }
-    ((y + 1)..sea).all(|yy| {
-        let f = l.facts().get(l.state(x, yy, z));
-        // `BlockState.liquid()` is water, lava and the bubble column. Kelp,
-        // seagrass and waterlogged blocks hold water and still stop the scan.
-        f.dampening == 0 || liquid_block(&f.name)
-    })
+    sees_sky(sea) && ((y + 1)..sea).all(clear)
+}
+/// Whether `canSeeSkyFromBelowWater`'s scan passes `state`: it dampens no light or is
+/// `liquid()`. `BlockState.liquid()` is water, lava and the bubble column. Kelp, seagrass and
+/// waterlogged blocks hold water and still stop the scan.
+pub fn lets_the_sky_through(facts: &BlockFacts, state: BlockStateId) -> bool {
+    let f = facts.get(state);
+    f.dampening == 0 || liquid_block(&f.name)
 }
 /// `BlockState.liquid()`: the three blocks whose property is set.
 fn liquid_block(name: &str) -> bool {
@@ -605,11 +619,9 @@ impl SpawnLevel for super::MobWorld<'_> {
             .is_some_and(|members| members.contains(biome))
     }
     fn sky_light(&self, x: i32, y: i32, z: i32) -> i32 {
-        // Kept as before: vanilla's End has sky light, but Horizon reads 0 there.
-        if matches!(
-            self.dimension_type.id.as_str(),
-            "minecraft:the_nether" | "minecraft:the_end"
-        ) {
+        // Level.getBrightness(SKY): a dimension type without sky light has no sky
+        // engine (its dummy listener reads 0); the End has one and reads its chunks.
+        if !self.dimension_type.height.has_skylight {
             return 0;
         }
         i32::from(self.world.light(x, y, z) >> 4)
@@ -636,8 +648,13 @@ impl SpawnLevel for super::MobWorld<'_> {
         self.dimension_type
     }
     fn surface_slime_chance(&self, _: i32, _: i32, _: i32) -> f32 {
-        let phase = self.day_time.div_euclid(24000).rem_euclid(8) as usize;
-        0.5 * super::spawning::MOON_BRIGHTNESS[phase]
+        // `gameplay/surface_slime_spawn_chance`: the `minecraft:moon` timeline's
+        // `MAXIMUM` track, `0.5 * brightness` over a default of 0.0, so 0.0 where
+        // the dimension has no moon (the Nether and the End).
+        if !self.dimension_type.has_timeline("minecraft:moon") {
+            return 0.0;
+        }
+        0.5 * self.dimension_type.moon_brightness(self.day_time)
     }
     fn world_seed(&self) -> i64 {
         self.world_seed
@@ -793,6 +810,48 @@ mod light_draw_tests {
                             "{type_id}"
                         );
                     }
+                },
+            ),
+            "vanilla data is missing"
+        );
+    }
+
+    /// `Level.getBrightness(LightLayer.SKY)`: the End has sky light, so open End
+    /// ground reads 15 and fails `isDarkEnoughToSpawn`'s first roll 15 times in
+    /// 32; the Nether has no sky engine and reads 0 (#20750).
+    #[test]
+    #[ignore = "daily"]
+    fn end_reads_its_sky_light_and_the_nether_reads_none() {
+        assert!(
+            with_built_test_world(
+                &[],
+                |world, _| {
+                    world.chunks.insert(
+                        (0, 0),
+                        std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                    );
+                },
+                |w, _| {
+                    let level = |type_id| MobWorld {
+                        dimension_type: DimensionFacts::vanilla(type_id).unwrap(),
+                        ..w.clone()
+                    };
+                    let end = level("minecraft:the_end");
+                    assert_eq!(end.sky_light(0, 70, 0), 15);
+                    assert_eq!(level("minecraft:the_nether").sky_light(0, 70, 0), 0);
+                    // Open ground, no block light: only the sky roll decides. Seeds
+                    // in a row start alike, so they come from one stream.
+                    let mut seeds = LegacyRandom::new(1);
+                    let passed = (0..64)
+                        .map(|_| seeds.next_long())
+                        .filter(|&seed| {
+                            let roll = LegacyRandom::new(seed).next_int_bound(32).unwrap();
+                            let dark = is_dark_enough(&end, &mut LegacyRandom::new(seed), 0, 70, 0);
+                            assert_eq!(dark, roll >= 15, "seed {seed}");
+                            dark
+                        })
+                        .count();
+                    assert!(passed < 64, "some rolls fail under the End sky");
                 },
             ),
             "vanilla data is missing"

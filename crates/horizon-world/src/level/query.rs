@@ -66,6 +66,14 @@ impl Behaviours {
     pub(crate) fn in_set(&self, state: BlockStateId, set: &BlockSet) -> bool {
         set.contains(self.table.block(state))
     }
+    /// `BlockState.is(TagKey)` against the open world's block tags: the tags its data packs
+    /// merged over vanilla's once a world installed them (`set_live_features`), else vanilla's.
+    pub(crate) fn in_world_tag(&self, state: BlockStateId, tag: &str) -> bool {
+        match self.live_features() {
+            Some(features) => features.block_tag_contains(tag, self.table.name(state)),
+            None => self.tag(tag).is_some_and(|set| self.in_set(state, set)),
+        }
+    }
     pub(crate) fn is_block(&self, state: BlockStateId, block: BlockId) -> bool {
         self.table.is(state, block)
     }
@@ -418,7 +426,17 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
     pub fn is_water_at(&self, pos: BlockPos) -> bool {
         self.b.is_water_fluid(self.b.fluid(self.state(pos)).kind())
     }
-    pub fn is_redstone_conductor(&self, state: BlockStateId, _pos: BlockPos) -> bool {
+    pub fn is_redstone_conductor(&self, state: BlockStateId, pos: BlockPos) -> bool {
+        // The opening event changes the status before the collision shape grows.
+        let block = self.b.block(state);
+        if self.b.tags.shulker_boxes.contains(block)
+            && self
+                .level
+                .shulker_lid_progress(pos)
+                .is_some_and(|progress| progress > 0.0)
+        {
+            return false;
+        }
         self.b.has_flag(state, state_flags::CONDUCTOR)
     }
     pub(crate) fn above_state(&self, pos: BlockPos) -> BlockStateId {

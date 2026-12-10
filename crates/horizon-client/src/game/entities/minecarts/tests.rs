@@ -617,3 +617,128 @@ fn a_mounted_shulker_does_not_push_a_cart() {
     assert!(!takes_push_from_cart(Species::Shulker));
     assert!(takes_push_from_cart(Species::Cow));
 }
+
+/// A pass over loose carts, some of them TNT carts that blow up in the middle of it (the list shrinks
+/// under the pass), plays the same with the boxes taken at the start of each tick as without them.
+#[test]
+#[ignore = "daily"]
+fn a_pass_with_carts_blowing_up_plays_the_same_with_and_without_the_boxes_taken_at_the_start() {
+    use super::near_carts::tests_support::{NEAR_CARTS_ANSWERS, NEAR_CARTS_OFF};
+    // Opt in to the seed uniquifier only in a fresh child, as the other seeded tests do.
+    if crate::game::native_entity_refs::tests::run_fresh_cases(
+        "game::minecarts::tests::a_pass_with_carts_blowing_up_plays_the_same_with_and_without_the_boxes_taken_at_the_start",
+        "HORIZON_TEST_SEEDS",
+        &["1"],
+    ) {
+        return;
+    }
+    type Snapshot = Vec<(u32, [f64; 3], [f64; 3])>;
+    fn play(off: bool) -> (Vec<Snapshot>, u32) {
+        let mut ticks = Vec::new();
+        let mut answers = 0;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            horizon_client::random_source::set_thread_uniquifier(777).unwrap();
+            NEAR_CARTS_OFF.set(off);
+            NEAR_CARTS_ANSWERS.set(0);
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            assert!(game.run_command("forceload add 0 0"));
+            for k in 0..40u32 {
+                let at = horizon_core::geometry::Vec3::new(
+                    2.0 + f64::from(k % 8) * 0.9,
+                    80.0 + f64::from(k / 8) * 1.3,
+                    2.0 + f64::from((k * 5) % 7) * 0.8,
+                );
+                let tnt = k % 9 == 4;
+                let mut cart = super::Minecart::new(
+                    k + 1,
+                    if tnt {
+                        super::CartKind::Tnt
+                    } else {
+                        super::CartKind::Rideable
+                    },
+                    at,
+                );
+                if tnt {
+                    cart.fuse = 4 + (k % 5) as i32;
+                }
+                game.carts.push(cart);
+            }
+            for _ in 0..30 {
+                game.tick_carts();
+                ticks.push(
+                    game.carts
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.id,
+                                [c.position.x, c.position.y, c.position.z],
+                                [c.velocity.x, c.velocity.y, c.velocity.z],
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            answers = NEAR_CARTS_ANSWERS.get();
+        });
+        NEAR_CARTS_OFF.set(false);
+        (ticks, answers)
+    }
+    let (without, none) = play(true);
+    let (with, taken) = play(false);
+    assert_eq!(none, 0);
+    assert!(
+        taken > 100,
+        "the boxes taken at the start answered {taken} times"
+    );
+    // The pass really changed under itself: carts went, and the rest moved.
+    assert!(with.first().unwrap().len() > with.last().unwrap().len());
+    assert_ne!(with.first(), with.last());
+    assert_eq!(without, with);
+}
+
+/// `Entity.move` drops a step cut short to under `sqrt(1e-7)`: a derailed cart on the
+/// ground, whose fall the floor cuts, stays put once its halved speed is that small,
+/// and still moves while the step is longer.
+#[test]
+#[ignore = "daily"]
+fn a_derailed_cart_on_the_ground_drops_a_step_under_the_move_threshold() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        for x in 0..16 {
+            game.world.set(x, 63, 8, stone).unwrap();
+        }
+        let step = |game: &mut Game<'_>, speed: f64| {
+            let at = Vec3::new(8.5, 64.0, 8.5);
+            let mut cart = Minecart::new(1, CartKind::Rideable, at);
+            cart.velocity = Vec3::new(speed, 0.0, 0.0);
+            cart.on_ground = true;
+            cart.first_tick = false;
+            game.tick_cart(&mut cart, [0.0; 2], 0, &mut CartIndex::default());
+            (cart.position.x - at.x, cart.position.y)
+        };
+        // Halved on the ground to 2.93e-4: under sqrt(1e-7) (3.16e-4) once the floor cuts the fall.
+        let (moved, y) = step(game, 5.859375e-4);
+        assert_eq!(moved, 0.0);
+        assert_eq!(y, 64.0);
+        // Halved to 5.86e-4: over it, so the cart moves by it.
+        let (moved, _) = step(game, 1.171875e-3);
+        assert!((moved - 5.859375e-4).abs() < 1e-9, "{moved}");
+    });
+}

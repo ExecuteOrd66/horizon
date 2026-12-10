@@ -10,9 +10,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../.local/horizon-client")
         .join(horizon_core::VANILLA_VERSION);
-    if !root.join("entity-types.json").exists()
-        || !root.join("movement-properties.nbt").exists()
-    {
+    if !root.join("entity-types.json").exists() || !root.join("movement-properties.nbt").exists() {
         return;
     }
     let assets = horizon_client::assets::Assets::load(&root).unwrap();
@@ -41,8 +39,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         &defaults,
     )
     .unwrap();
-    let collision =
-        std::sync::Arc::new(horizon_client::collisions::load(&root, registry).unwrap());
+    let collision = std::sync::Arc::new(horizon_client::collisions::load(&root, registry).unwrap());
     let suffocation =
         horizon_client::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation)
             .unwrap();
@@ -71,6 +68,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         fluid_tables: &motion.fluids,
         attributes: &motion.attributes,
         movement: &motion.blocks,
+        climbing: &motion.climbing,
         collision: &collision,
         suffocation: &suffocation,
         data: &data,
@@ -81,6 +79,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         nearest_player: None,
         others: &[],
         dragon: None,
+        armor_stands: &[],
         leash_boats: &[],
         who_lookup: None,
         foreign: None,
@@ -88,10 +87,12 @@ fn a_pearl_feels_the_water_its_box_touches() {
         others_index: None,
         passenger_objects: &[],
         others_villagers: None,
+        village: None,
         species_slots: None,
         others_solid: None,
         daylight: true,
         monsters_burn: false,
+        entity_tags: None,
         game_time: 1000,
         day_time: 1000,
         raining: false,
@@ -115,6 +116,7 @@ fn a_pearl_feels_the_water_its_box_touches() {
         asks_animal_tame: false,
         asks_living_destroy_block: false,
         asks_baby_spawn: false,
+        asks_is_ladder: false,
         border: None,
         section_writer: None,
     };

@@ -1,3 +1,4 @@
+// game-module-visibility: pub(crate)
 //! Splitscreen (in parts; arismoko/horizon#3541): more players on this computer in P1's world, each its own `Game`
 //! in this process that joins P1's server thread through memory. Every player renders offscreen
 //! on one device and the window's compositor copies their frames into their views (halves for
@@ -362,7 +363,7 @@ impl<'a> Split<'a> {
         let window = self.host.window.clone().ok_or("no window")?;
         let mut old = self.host.renderer.take().ok_or("no renderer")?;
         old.release_surface();
-        let api = self.host.settings.horizon.api;
+        let api = self.host.settings.horizon.effective_api();
         let batching = self.host.settings.horizon.translucent_batching;
         let shader_pack = super::shader_packs::picked_pack_shape(&self.host.settings);
         let built = build_renderer(
@@ -437,7 +438,8 @@ impl<'a> Split<'a> {
         }
         self.p1_window = 1;
         self.windows.truncate(1);
-        self.surfaces.truncate(1);
+        // Window 1 is the first surface, and the only one numbered 1.
+        self.close_surfaces(|s| s.key == 1);
         let Some(main) = self.surfaces.pop() else {
             return Ok(());
         };
@@ -447,7 +449,7 @@ impl<'a> Split<'a> {
         self.host.window = Some(window.clone());
         let old = self.host.renderer.take().ok_or("no renderer")?;
         old.take_back(main.compositor);
-        let api = self.host.settings.horizon.api;
+        let api = self.host.settings.horizon.effective_api();
         let batching = self.host.settings.horizon.translucent_batching;
         let shader_pack = super::shader_packs::picked_pack_shape(&self.host.settings);
         let built = build_renderer(
@@ -595,6 +597,25 @@ impl<'a> Split<'a> {
             renderer.wait_submissions();
         }
     }
+}
+
+/// Splitscreen's `Split` is the app of a game with players: registered with the engine's app
+/// hook (`loading_screen::app_hook`) at startup.
+impl<'a> super::loading_screen::app_hook::GameApp<'a> for Split<'a> {
+    fn game(&mut self) -> &mut Game<'a> {
+        &mut self.host
+    }
+    fn into_game(self: Box<Self>) -> Game<'a> {
+        self.host
+    }
+}
+
+fn app<'a>(game: Game<'a>) -> Box<dyn super::loading_screen::app_hook::GameApp<'a> + 'a> {
+    Box::new(Split::new(game))
+}
+
+pub(crate) fn register() {
+    super::loading_screen::app_hook::register(app);
 }
 
 impl ApplicationHandler for Split<'_> {

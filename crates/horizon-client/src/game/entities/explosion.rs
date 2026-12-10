@@ -177,6 +177,8 @@ pub(super) struct ExplosionSource {
     pub(super) portal_proof: bool,
     /// The entity that exploded and its kind (`Explosion.getDirectSourceEntity`), when known.
     entity: Option<(u32, &'static str)>,
+    /// What the blast's `minecraft:explode` names as its source.
+    event: crate::game::sculk::BlastEventSource,
 }
 impl ExplosionSource {
     pub(super) fn with_silence(mut self, silent: bool) -> Self {
@@ -187,8 +189,22 @@ impl ExplosionSource {
         self.portal_proof = portal_proof;
         self
     }
+    /// `kind` is the exploding entity's type: a creeper's and a wither's
+    /// blast is heard from that mob, the others' from the entity.
     pub(super) fn with_entity(mut self, id: u32, kind: &'static str) -> Self {
         self.entity = Some((id, kind));
+        self.event.source = Some(match kind {
+            "minecraft:creeper" | "minecraft:wither" => {
+                horizon_client_core::who::EventSource::Mob(id)
+            }
+            _ => horizon_client_core::who::EventSource::Entity(id),
+        });
+        self
+    }
+    /// The source and projectile owner the blast's `minecraft:explode` names,
+    /// when `with_entity` does not tell them.
+    pub(super) fn with_event(mut self, event: crate::game::sculk::BlastEventSource) -> Self {
+        self.event = event;
         self
     }
 }
@@ -906,7 +922,14 @@ impl Game<'_> {
             center,
             [feet.x, feet.y + entity.explosion_eye_height(), feet.z],
         );
-        let power = (1.0 - dist) * f64::from(exposure);
+        // `(1.0 - knockbackResistance)`: a living entity's
+        // `EXPLOSION_KNOCKBACK_RESISTANCE` (Blast Protection) takes its share
+        // off the push; the calculator's multiplier comes on top in the walk.
+        // Read where the walk reaches it, as the gear was before its hurt.
+        let mut power = (1.0 - dist) * f64::from(exposure);
+        if power != 0.0 {
+            power *= 1.0 - entity.explosion_knockback_resistance(&self.attribute_reads());
+        }
         Some(Hit {
             dist,
             exposure,
@@ -1169,9 +1192,18 @@ impl Game<'_> {
                             from: Some(center),
                             attacker_species: cause,
                         };
-                        // `EXPLOSION_KNOCKBACK_RESISTANCE`, not `KNOCKBACK_RESISTANCE`:
-                        // its base is 0 for every mob type, so iron golems and
-                        // ravagers are pushed.
+                        // `DamageSource.isDirect`: a blast's direct entity is the
+                        // one that exploded, so only a mob's own blast (a creeper's,
+                        // a wither's) is its causing entity's direct hit; a primed
+                        // TNT's, a projectile's or a crystal's is not.
+                        let own_blast = self.combat.blast_owner.is_none()
+                            && self.combat.explosion_owner.is_none()
+                            && self.combat.explicit_explosion_cause.is_none();
+                        m.indirect_blast = source.attacker.is_some()
+                            && !(own_blast && source.attacker == exploding.map(Who::Mob));
+                        // The push resists `EXPLOSION_KNOCKBACK_RESISTANCE`
+                        // (`blast_hit`), not `KNOCKBACK_RESISTANCE`: its base is
+                        // 0 for every mob type, so iron golems and ravagers are pushed.
                         let victim = m.id;
                         let hurt = hurt_mob(
                             crate::game::entity::damage_level_of!(self, scoped),
@@ -1180,6 +1212,7 @@ impl Game<'_> {
                             cause,
                             (amount, source),
                         );
+                        self.mobs[i].indirect_blast = false;
                         if hurt {
                             if source.attacker == Some(Who::Player) {
                                 let guest = self.combat.blast_guest;
@@ -1670,9 +1703,8 @@ impl Game<'_> {
             }
             self.native_explosion_prime(center, radius);
         }
-        // Explosion.explode: the blast is heard.
-        let ctx = horizon_client::sculk::Context::default();
-        self.post_game_event("minecraft:explode", center, ctx);
+        // ServerExplosion.explode: the blast is heard from its source.
+        self.explode_event(center, source.event);
         let mut targets =
             self.exploded_positions(center, radius, resists, source.portal_proof, &start);
         // `shouldBlockExplode`: a calculator that explodes no blocks keeps none.
@@ -1870,14 +1902,15 @@ impl Game<'_> {
             }
         }
         if drops {
-            let dynamic = self.pending.dynamic(pos);
+            let dynamic = self.pending.dynamic(pos, &self.items().component_defaults);
             // LootContextParams.EXPLOSION_RADIUS under DESTROY_WITH_DECAY: the
             // tables' survives_explosion and explosion_decay draw from their
             // random sequence.
             let decay = (interaction == BlockInteraction::DestroyWithDecay).then_some(radius);
-            let place = self.loot_place_at(
+            let place = self.loot_place_with_block(
                 pos.map(|v| f64::from(v) + 0.5),
                 self.loot_block_entity(pos, &name),
+                Some(state),
             );
             // `Explosion.getDirectSourceEntity`.
             let entity = self
@@ -1893,19 +1926,17 @@ impl Game<'_> {
                 self.roll_block_loot(pos, state, entity, roll)
             });
             self.native_block_loot(pos, state, None, None, Some(radius), &mut drops);
+            drops.retain(|stack| &*stack.item != "minecraft:air" && stack.count > 0);
+            let drops = self.pending.attach_and_split(self.res.items(), pos, drops);
             let mut pieces: Vec<ExplosionDropPiece> = Vec::new();
             let listened = mod_api::__private::listened(mod_api::HookId::BlockDrops);
-            for mut stack in drops {
-                if &*stack.item == "minecraft:air" || stack.count == 0 {
-                    continue;
-                }
-                self.pending.attach(pos, &mut stack);
+            for stack in drops {
                 let items = self.res.items();
                 add_or_append_stack(
                     &mut dropped.stacks,
                     stack,
                     pos,
-                    &|s| items.get(&s.item).map_or(64, |i| i.max_stack),
+                    &|s| drop_max_stack(items, s),
                     |group, count| {
                         if !listened {
                             return;
@@ -2131,8 +2162,15 @@ impl Game<'_> {
     }
 }
 
+/// `ItemStack.getMaxStackSize`, which `ItemEntity.areMergable` and `merge`
+/// read: the stack's own `max_stack_size`, so a loot roll split at it stays
+/// split.
+fn drop_max_stack(items: &horizon_client::items::Items, stack: &ItemStack) -> u32 {
+    stack.max_stack_size(items)
+}
+
 /// `ServerExplosion.addOrAppendStack`: `ItemEntity.areMergable` (same item and
-/// components, combined count within the item's max stack size), then
+/// components, combined count within the stack's max stack size), then
 /// `ItemEntity.merge(.., 16)`.
 fn add_or_append_stack(
     stacks: &mut Vec<([i32; 3], ItemStack)>,
@@ -2643,7 +2681,13 @@ mod tests {
     #[test]
     fn a_mob_that_refuses_the_hit_is_still_pushed() {
         let mut test_level = horizon_client::health::TestLevel::new(0);
-        let level = &mut test_level.level();
+        // Vanilla's `#wither_friends` (`#undead`), for the wither below.
+        let mut items = horizon_client::items::Items::for_tests(Default::default());
+        std::sync::Arc::make_mut(&mut items.entity_type_tags).insert(
+            "minecraft:wither_friends".into(),
+            ["minecraft:skeleton".to_owned()].into(),
+        );
+        let level = &mut test_level.level_with(&items);
         use horizon_client::mobs::{Damage, DamageKind, Mob, Species};
         let hit = (10.0, Damage::of(DamageKind::Explosion));
         let push = Vec3::new(0.5, 0.25, -0.5);
@@ -2831,6 +2875,40 @@ mod tests {
         );
         let counts: Vec<u32> = stacks.iter().map(|(_, s)| s.count).collect();
         assert_eq!(counts, vec![16, 4, 1]);
+    }
+
+    /// A loot roll's 12 stones with a `max_stack_size` of 5, split 5/5/2,
+    /// stay so; plain stones still merge up to 16.
+    #[test]
+    fn drops_merge_within_their_own_max_stack_size() {
+        let items = horizon_client::items::Items::empty();
+        let stone = |count, size: Option<i32>| {
+            let mut stack = ItemStack::new("minecraft:stone", count);
+            if let Some(n) = size {
+                let data = stack.data_mut();
+                data.set_other(
+                    "minecraft:max_stack_size",
+                    Some(horizon_core::nbt::Tag::Int(n)),
+                );
+            }
+            stack
+        };
+        let max = |s: &ItemStack| drop_max_stack(&items, s);
+        let mut stacks = Vec::new();
+        for count in [5, 5, 2] {
+            add_or_append_stack(
+                &mut stacks,
+                stone(count, Some(5)),
+                [0, 0, 0],
+                &max,
+                |_, _| {},
+            );
+        }
+        for _ in 0..20 {
+            add_or_append_stack(&mut stacks, stone(1, None), [0, 0, 0], &max, |_, _| {});
+        }
+        let counts: Vec<u32> = stacks.iter().map(|(_, s)| s.count).collect();
+        assert_eq!(counts, vec![5, 5, 2, 16, 4]);
     }
 
     #[test]
@@ -3184,3 +3262,7 @@ mod explicit_source_tests {
 #[cfg(test)]
 #[path = "tests/explosion_mob_source_tests.rs"]
 mod explosion_mob_source_tests;
+
+#[cfg(test)]
+#[path = "tests/explosion_knockback_resistance_tests.rs"]
+mod explosion_knockback_resistance_tests;

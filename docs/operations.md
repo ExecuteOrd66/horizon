@@ -11,6 +11,7 @@ How decisions are made is in [GOVERNANCE.md](../GOVERNANCE.md); how a change rea
 | --- | --- |
 | **Horizon Team** (GitHub team `horizon-team`, write access) | Review, label and merge pull requests; approve a fork's workflow runs; re-run failed jobs; start workflows by hand (`gh workflow run`); add `release-blocker` to an issue; merge in horizon-mods (form pull requests too) and upload its `staging` files |
 | **Trusted reviewers** (`.github/trusted-reviewers.txt`) | `/nightly`, `/close`, `/reopen`, `/label`, `/unlabel`, `/unclaim` by comment ([release-flow.md](release-flow.md#trusted-reviewers)) |
+| **Merge reviewers** (`.github/merge-reviewers.txt`) | `/merge` by comment on someone else's pull request, inside the folders and until the day their line names ([release-flow.md](release-flow.md#merge-reviewers)) |
 | **Council** (🏛️ Council on Discord) | Decide by poll (`/vote`, `/poll start`); emergency actions (GOVERNANCE.md 4.6) |
 | **Organisation owners** (Ludovic and rdbtCVS since 2026-11-11, council poll P28) | Repository variables and secrets (`SELF_HOSTED_CI`, `RELEASES_PAUSED`), branch protection, adding people to GitHub teams, merging past a missing review, the security advisories |
 | **Code owners** (`.github/CODEOWNERS`: the team `horizon-rust/council`, P35) | Approve pull requests that touch `.github/`, `tools/ci/`, the release, signing and update code |
@@ -102,14 +103,14 @@ is out, so label that pull request `release-now` (or ask the council to) once it
 
 ## Kira
 
-Kira runs on Railway and needs nobody's machine.
+Kira runs on Ludovic's home server (ludothinkpad, behind a Cloudflare Tunnel) and needs no contributor's machine.
 
 - **Questions Kira can't answer** ("passed to the team") are listed in #kira-handoffs. Answer the member in their
   thread.
 - **Switches anyone on staff can use:** `/kira-ai off|on` (AI answers), the triage pause.
 - **Polls:** `/vote question:` (council members) starts a 24-hour poll; `/poll start` for the other kinds. The
-  results are in #polls-and-decisions and in `https://kira-production-500e.up.railway.app/decisions.json`.
-- **If Kira is down:** only the account holder can reach Railway today. Post in #council so someone tells him.
+  results are in #polls-and-decisions and in `https://mcp.playhorizon.dev/decisions.json`.
+- **If Kira is down:** only the account holder can reach the host today. Post in #council so someone tells him.
 
 ## The official server
 
@@ -130,5 +131,5 @@ council member tells the panel holders and the host.
 
 - Code and merges: the Horizon Team, in #horizon-team.
 - Decisions: the council, by poll.
-- Accounts (GitHub organisation, Discord ownership, Railway, the server panel, domains): the account holders; the
+- Accounts (GitHub organisation, Discord ownership, the home server, the server panel, domains): the account holders; the
   list is in GOVERNANCE.md section 11.

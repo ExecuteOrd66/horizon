@@ -40,7 +40,8 @@ pub struct FlatSettings {
     pub features: bool,
     pub lakes: bool,
     pub layers: Vec<FlatLayer>,
-    pub structure_overrides: Vec<String>,
+    /// None uses every structure set; an empty list disables all of them.
+    pub structure_overrides: Option<Vec<String>>,
 }
 impl Default for FlatSettings {
     fn default() -> Self {
@@ -63,7 +64,10 @@ impl Default for FlatSettings {
                     height: 1,
                 },
             ],
-            structure_overrides: vec!["minecraft:strongholds".into(), "minecraft:villages".into()],
+            structure_overrides: Some(vec![
+                "minecraft:strongholds".into(),
+                "minecraft:villages".into(),
+            ]),
         }
     }
 }
@@ -102,14 +106,14 @@ impl FlatSettings {
         let flag = |key: &str, default: bool| {
             crate::save::number(tag.get(key)).map_or(default, |value| value != 0)
         };
-        let structure_overrides = match tag.get("structure_overrides") {
-            Some(Tag::String(text)) => vec![text.to_string_lossy()],
-            Some(Tag::List(list)) => list
+        let structure_overrides = tag.get("structure_overrides").map(|value| match value {
+            Tag::String(text) => vec![text.to_string_lossy()],
+            Tag::List(list) => list
                 .iter()
                 .filter_map(|value| crate::save::text(Some(value)))
                 .collect(),
             _ => Vec::new(),
-        };
+        });
         Some(Self {
             biome: crate::save::text(tag.get("biome")).unwrap_or_else(|| "minecraft:plains".into()),
             features: flag("features", false),
@@ -121,7 +125,7 @@ impl FlatSettings {
     /// FlatLevelGeneratorSettings.CODEC, as world_gen_settings stores it.
     pub fn to_tag(&self) -> Tag {
         let string = |text: &str| Tag::String(text.into());
-        Tag::compound([
+        let fields = [
             ("biome", string(&self.biome)),
             ("features", Tag::Byte(i8::from(self.features))),
             ("lakes", Tag::Byte(i8::from(self.lakes))),
@@ -139,16 +143,17 @@ impl FlatSettings {
                         .collect(),
                 ),
             ),
-            (
-                "structure_overrides",
-                Tag::List(
-                    self.structure_overrides
-                        .iter()
-                        .map(|id| string(id))
-                        .collect(),
-                ),
-            ),
-        ])
+        ];
+        Tag::compound(
+            fields
+                .into_iter()
+                .chain(self.structure_overrides.as_ref().map(|ids| {
+                    (
+                        "structure_overrides",
+                        Tag::List(ids.iter().map(|id| string(id)).collect()),
+                    )
+                })),
+        )
     }
     /// `CreateFlatWorldScreen.save`: the text the preset screen shows.
     pub fn to_share(&self) -> String {
@@ -168,46 +173,26 @@ impl FlatSettings {
     }
     /// `PresetFlatWorldScreen.fromString`: `layers;biome`, keeping the
     /// decorations the screen was opened with. `None` for a malformed list,
-    /// as vanilla falls back to the preset's own settings.
+    /// as vanilla falls back to `FlatLevelGeneratorSettings.getDefault`.
+    /// Nothing is trimmed: a space or an empty entry voids the whole list.
     pub fn parse(
         text: &str,
         blocks: &BTreeSet<String>,
         biomes: &BTreeSet<String>,
         base: &Self,
     ) -> Option<Self> {
-        let (layer_text, biome_text) = text.split_once(';').unwrap_or((text, ""));
-        let mut layers = Vec::new();
-        let mut total = 0;
-        for part in layer_text.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let (height, block) = match part.split_once('*') {
-                Some((height, block)) => (height.trim().parse::<i32>().ok()?, block.trim()),
-                None => (1, part),
-            };
-            let block = namespaced(block);
-            if !blocks.is_empty() && !blocks.contains(&block) {
-                return None;
-            }
-            let height = height.max(0).min(Y_SIZE - total);
-            if height == 0 {
-                continue;
-            }
-            total += height;
-            layers.push(FlatLayer { block, height });
-        }
+        // Splitter.on(';'): the first part is the layers, the second the biome.
+        let mut parts = text.split(';');
+        let layers = parse_layers(blocks, parts.next()?);
         if layers.is_empty() {
             return None;
         }
-        let mut biome = namespaced(biome_text.trim());
-        if biome == "minecraft:" || biome.is_empty() {
-            biome = "minecraft:plains".into();
-        }
-        if !biomes.is_empty() && !biomes.contains(&biome) {
-            biome = "minecraft:plains".into();
-        }
+        // `Identifier.tryParse`, then the biome registry; plains otherwise.
+        let biome = parts
+            .next()
+            .and_then(horizon_client_core::identifier::parse_identifier)
+            .filter(|id| !id.ends_with(':') && (biomes.is_empty() || biomes.contains(id)))
+            .unwrap_or_else(|| "minecraft:plains".into());
         Some(Self {
             biome,
             layers,
@@ -215,13 +200,47 @@ impl FlatSettings {
         })
     }
 }
-/// `Identifier.parse`: bare names get the default namespace.
-fn namespaced(id: &str) -> String {
-    if id.is_empty() || id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
+/// `PresetFlatWorldScreen.getLayersInfoFromString`: one bad entry voids the
+/// list; a zero-height layer is kept, and layers past `Y_SIZE` are dropped
+/// (but still checked).
+fn parse_layers(blocks: &BTreeSet<String>, text: &str) -> Vec<FlatLayer> {
+    // String.split(","): trailing empty entries go, inner ones stay.
+    let mut depths: Vec<&str> = text.split(',').collect();
+    while depths.last() == Some(&"") {
+        depths.pop();
     }
+    let mut layers = Vec::new();
+    let mut first_free = 0;
+    for depth in depths {
+        let Some(layer) = parse_layer(blocks, depth, first_free) else {
+            return Vec::new();
+        };
+        let max_height = Y_SIZE - first_free;
+        if max_height > 0 {
+            first_free += layer.height;
+            layers.push(layer);
+        }
+    }
+    layers
+}
+/// `PresetFlatWorldScreen.getLayerInfoFromString`: `[height*]block`, the
+/// height as `Integer.parseInt` reads it (at least 0) and cut to the room
+/// left below `Y_SIZE`, the block as `Identifier.parse` reads it.
+fn parse_layer(blocks: &BTreeSet<String>, text: &str, first_free: i32) -> Option<FlatLayer> {
+    let (height, block) = match text.split_once('*') {
+        Some((height, block)) => (
+            horizon_core::text::parse_java_integer(height)?.max(0),
+            block,
+        ),
+        None => (1, text),
+    };
+    let height = height.min(Y_SIZE - first_free);
+    let block = horizon_client_core::identifier::parse_identifier(block)?;
+    // No block has an empty name (`minecraft:`).
+    if block.ends_with(':') || (!blocks.is_empty() && !blocks.contains(&block)) {
+        return None;
+    }
+    Some(FlatLayer { block, height })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -406,15 +425,17 @@ fn preset_settings(value: &Value) -> Option<FlatSettings> {
     if layers.is_empty() {
         return None;
     }
-    let structure_overrides = match settings.get("structure_overrides") {
-        Some(Value::String(id)) => vec![id.clone()],
-        Some(Value::Array(ids)) => ids
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    };
+    let structure_overrides = settings
+        .get("structure_overrides")
+        .map(|value| match value {
+            Value::String(id) => vec![id.clone()],
+            Value::Array(ids) => ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        });
     Some(FlatSettings {
         biome: settings
             .get("biome")
@@ -484,6 +505,7 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
         label: lang::get_or(key, fallback),
         enabled,
         id,
+        agent_id: None,
         icon: None,
         trailing: None,
         action: None,
@@ -500,7 +522,8 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
                     "Remove Layer",
                     state.selected.is_some(),
                     70,
-                ),
+                )
+                .identified("remove-layer"),
                 b(
                     x + 158.0,
                     h - 52.0,
@@ -509,10 +532,13 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
                     "Presets",
                     true,
                     71,
-                ),
+                )
+                .identified("presets"),
                 b(x, h - 28.0, 150.0, "gui.done", "Done", true, 72)
+                    .identified("done")
                     .does(crate::widgets::Action::Done),
                 b(x + 158.0, h - 28.0, 150.0, "gui.cancel", "Cancel", true, 73)
+                    .identified("cancel")
                     .does(crate::widgets::Action::Cancel),
             ]
         }
@@ -525,7 +551,8 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
                 "Select",
                 state.selecting().is_some() || state.share.len() > 1,
                 74,
-            ),
+            )
+            .identified("use-preset"),
             b(
                 w / 2.0 + 5.0,
                 h - 28.0,
@@ -535,6 +562,7 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
                 true,
                 75,
             )
+            .identified("cancel")
             .does(crate::widgets::Action::Cancel),
         ],
     }
@@ -1110,6 +1138,80 @@ mod tests {
         assert_eq!(selection_after_removal(2, 3), Some(2));
         assert_eq!(selection_after_removal(3, 3), Some(2), "the last row");
         assert_eq!(selection_after_removal(0, 0), None, "nothing left");
+    }
+
+    /// `PresetFlatWorldScreen.fromString` trims nothing: a space or an empty
+    /// entry voids the list (Classic Flat), an untrimmed biome is plains, a
+    /// zero-height layer stays and only layers past `Y_SIZE` are dropped.
+    #[test]
+    fn preset_text_is_read_as_vanilla_reads_it() {
+        let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        let blocks = set(&[
+            "minecraft:bedrock",
+            "minecraft:dirt",
+            "minecraft:grass_block",
+            "minecraft:stone",
+        ]);
+        let biomes = set(&["minecraft:plains", "minecraft:desert"]);
+        let base = FlatSettings::default();
+        let parse = |text: &str| FlatSettings::parse(text, &blocks, &biomes, &base);
+        let layers = |text: &str| {
+            parse(text).map(|settings| {
+                settings
+                    .layers
+                    .iter()
+                    .map(|layer| (layer.block.clone(), layer.height))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let layer = |block: &str, height: i32| (format!("minecraft:{block}"), height);
+
+        assert_eq!(
+            parse("minecraft:bedrock, 2*minecraft:dirt, minecraft:grass_block;minecraft:plains"),
+            None,
+            "spaces after the commas"
+        );
+        assert_eq!(
+            parse("minecraft:bedrock,,minecraft:stone"),
+            None,
+            "empty entry"
+        );
+        assert_eq!(parse(",minecraft:stone"), None, "leading empty entry");
+        assert_eq!(parse(" 3*minecraft:stone"), None, "space before a height");
+        assert_eq!(
+            layers("minecraft:bedrock,minecraft:stone,"),
+            Some(vec![layer("bedrock", 1), layer("stone", 1)]),
+            "String.split drops trailing empty entries"
+        );
+        assert_eq!(
+            parse("minecraft:stone;minecraft:desert ").map(|settings| settings.biome),
+            Some("minecraft:plains".to_owned()),
+            "untrimmed biome"
+        );
+        assert_eq!(
+            parse("stone;desert;ignored").map(|settings| settings.biome),
+            Some("minecraft:desert".to_owned()),
+            "the second part is the biome"
+        );
+        assert_eq!(
+            layers("0*minecraft:stone,-4*dirt,minecraft:grass_block"),
+            Some(vec![
+                layer("stone", 0),
+                layer("dirt", 0),
+                layer("grass_block", 1)
+            ]),
+            "zero-height layers stay"
+        );
+        assert_eq!(
+            layers("4000*stone,100*dirt,grass_block"),
+            Some(vec![layer("stone", 4000), layer("dirt", 64)]),
+            "layers past Y_SIZE are dropped"
+        );
+        assert_eq!(
+            parse("4064*stone,Stone"),
+            None,
+            "a dropped layer is still checked"
+        );
     }
 
     /// `PresetsList`: the focus selects a row and leaves the share box to a press

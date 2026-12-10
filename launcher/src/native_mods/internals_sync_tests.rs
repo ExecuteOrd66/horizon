@@ -60,7 +60,7 @@ impl Fixture {
         catalog_for_mod_with(
             &self.folder,
             &self.root.join("cache"),
-            |_| Ok(self.source.clone()),
+            (|_| Ok(PIN.into()), |_| Ok(self.source.clone())),
             |bundle, prepared, input, output| {
                 calls.set(calls.get() + 1);
                 assert_eq!(bundle.manifest.id, "example");
@@ -123,13 +123,80 @@ fn module_free_discovery_reuses_unchanged_catalog_without_running_mixins() {
     let again = catalog_for_mod_with(
         &fixture.folder,
         &fixture.root.join("cache"),
-        |_| panic!("warm discovery must not obtain source"),
+        (
+            |_| Ok(PIN.into()),
+            |_| panic!("warm discovery must not obtain source"),
+        ),
         |_, _, _, _| panic!("module-free discovery must not run mixins"),
     )
     .unwrap();
     assert_eq!(again, game);
     assert_eq!(fs::read(again.join("internals.json")).unwrap(), bytes);
+    // Made from another pin, or before the lists (no pin): made again from the source.
+    for marked in [Some("another pin"), None] {
+        match marked {
+            Some(other) => fs::write(game.join(super::super::PIN), other).unwrap(),
+            None => fs::remove_file(game.join(super::super::PIN)).unwrap(),
+        }
+        let fetched = Cell::new(0);
+        let remade = catalog_for_mod_with(
+            &fixture.folder,
+            &fixture.root.join("cache"),
+            (
+                |_| Ok(PIN.into()),
+                |_| {
+                    fetched.set(fetched.get() + 1);
+                    Ok(fixture.source.clone())
+                },
+            ),
+            |_, _, _, _| panic!("module-free discovery must not run mixins"),
+        )
+        .unwrap();
+        assert_eq!((remade, fetched.get()), (game.clone(), 1));
+        assert_eq!(
+            fs::read_to_string(game.join(super::super::PIN)).unwrap(),
+            PIN
+        );
+    }
 }
+
+/// A warm discovery tree is reused offline: its pin comes from the records the store keeps,
+/// read with no refresh and no network.
+#[test]
+fn a_warm_discovery_tree_is_reused_offline_under_the_kept_record() {
+    let fixture = Fixture::new("discovery-offline", false);
+    let cache = fixture.root.join("cache");
+    let sha = "1".repeat(64);
+    let keys = crate::dist::tests::Keys::new();
+    let snapshot = keys.snapshot_of(serde_json::json!({
+        "tags": [], "bases": ["https://dl.example/{tag}/{file}"],
+        "objects": {format!("horizon@{}", "a".repeat(40)):
+            {"sha256": sha, "size": 5, "date": "2026-12-01T00:00:00Z"}}
+    }));
+    let never = |_: &super::super::Bundle, _: &Path, _: &Path, _: &Path| -> Result<(), String> {
+        panic!("module-free discovery must not run mixins")
+    };
+    let pin = |_: &str| Ok(sha.clone());
+    let game = catalog_for_mod_with(
+        &fixture.folder,
+        &cache,
+        (pin, |_| Ok(fixture.source.clone())),
+        never,
+    )
+    .unwrap();
+    let _offline = super::super::Operation::with(Ok(snapshot));
+    let again = catalog_for_mod_with(
+        &fixture.folder,
+        &cache,
+        (super::super::source_pin, |_| panic!("no source offline")),
+        never,
+    )
+    .unwrap();
+    assert_eq!(again, game);
+}
+
+/// The list's digest the test source stands for.
+const PIN: &str = "the pinned source";
 
 #[test]
 fn module_edit_regenerates_hash_and_apply_failure_names_the_mod() {
@@ -153,7 +220,7 @@ fn module_edit_regenerates_hash_and_apply_failure_names_the_mod() {
     let error = catalog_for_mod_with(
         &fixture.folder,
         &fixture.root.join("cache"),
-        |_| Ok(fixture.source.clone()),
+        (|_| Ok(PIN.into()), |_| Ok(fixture.source.clone())),
         |_, _, _, _| Err("E_TARGET_NOT_FOUND: cannot apply ported".into()),
     )
     .unwrap_err();

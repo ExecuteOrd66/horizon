@@ -43,19 +43,20 @@ plan are in [server.md](server.md).
 Linux (x86-64) and macOS (Apple Silicon or Intel):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.sh | sh
+curl -fsSL https://dl.playhorizon.dev/install/install.sh | sh
 ```
 
 Windows (x64 or ARM64), in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.ps1 | iex
+irm https://dl.playhorizon.dev/install/install.ps1 | iex
 ```
 
-The script picks the machine's x64 or ARM64 archive, including when PowerShell runs under x64 emulation. It downloads
-the current Horizon Nightly from GitHub (the only build Horizon ships;
-`--version` picks another), checks it against the release's signature when OpenSSL 3 is installed (on Windows, Git
-for Windows includes it), else against the SHA-256 GitHub publishes, and never asks for sudo or administrator rights. It installs:
+The script picks the machine's x64 or ARM64 archive, including when PowerShell runs under x64 emulation. It installs
+the newest Horizon Nightly that Horizon's signed releases list offers (`--version` picks another listed build),
+downloaded from dl.playhorizon.dev and checked against the SHA-256 the list pins. It needs OpenSSL 3 to check the
+list's signature (on Windows, Git for Windows includes it; on macOS, `brew install openssl@3`) and installs nothing
+without it. It never asks for sudo or administrator rights. It installs:
 
 - the release in `~/.local/share/horizon/releases/<version>` (Windows: `%LOCALAPPDATA%\Horizon`), with
   `current` pointing at the one in use;
@@ -118,7 +119,10 @@ horizon-server init --eula --world survival --seed 12345 --port 25565 --whitelis
 
 `--no-whitelist` turns the whitelist off, and `--offline` turns online mode off (see "Before you start").
 The players you add are looked up as Minecraft accounts in online mode, and get offline UUIDs on an offline
-server, as vanilla does.
+server, as vanilla does. A lookup Mojang's services don't answer (they rate-limit busy addresses, often a host's,
+with HTTP 429) is tried three times, 750 ms apart, as vanilla's bulk lookup does; if it still fails, `init` says
+so ("Couldn't look up Alex: Mojang's services are rate-limiting this address...") rather than that the player
+doesn't exist. The same goes for `op`, `whitelist add` and `ban` while the server is stopped.
 
 Start the server in the foreground, with the console on your terminal (Ctrl-C stops it cleanly):
 
@@ -148,6 +152,11 @@ command takes `--dir FOLDER` to work on a server folder from elsewhere.
 You edit one file. The server writes vanilla's `server.properties` from it before every start, so the game
 reads exactly what a vanilla server reads, and a vanilla server folder works as it is.
 
+Unlike vanilla's `Settings.loadFromFile`, the dedicated game treats `server.properties` as empty only
+when it is missing. If the file cannot be read for another reason, the game stops startup (including
+`--initSettings`) or skips saving a runtime setting instead of replacing the file with defaults. The
+error names the path so you can check the file and its permissions.
+
 ```toml
 [server]
 motd = "A Minecraft Server"
@@ -173,6 +182,9 @@ seed = ""                    # empty: a random seed on the first start
 game_mode = "survival"
 difficulty = "easy"
 hardcore = false
+level_type = "minecraft:normal"  # a new world's preset: minecraft:flat, large_biomes, amplified, single_biome_surface
+generator_settings = "{}"    # a JSON object; minecraft:flat reads its layers and biome from it
+generate_structures = true
 
 # Any other server.properties key, spelled as vanilla spells it:
 [properties]
@@ -231,7 +243,7 @@ server sends anything it would misread. 26.3 clients are served exactly as befor
 ### Seeing further: `max_view_distance`
 
 Off by default (0), a Horizon setting with no vanilla equivalent. Past `view_distance`, up to
-`max_view_distance` (at most 32), each player is also sent the chunks the world has already saved, as far
+`max_view_distance` (no upper bound: the server owner decides), each player is also sent the chunks the world has already saved, as far
 as their own render distance goes. Those chunks are only read and sent: the server never generates them,
 keeps them loaded or ticks them, so what lies out there stands still (no mobs, no growing crops, no
 redstone) until a player comes within `view_distance`. A chunk the world hasn't saved yet stays empty on
@@ -392,12 +404,15 @@ Horizon clients can get their far terrain (Video Settings → LOD Distance) from
 `horizon-lod-distance` under `[properties]` to how far, in chunks (1024 at most), and the server samples the
 tiles each player's client asks for out to there. It is off (0) by default: far tiles show the world's terrain
 far past the view distance, which helps players find the seed. A player's own LOD Distance applies when it is
-shorter. Each player may have 8 tiles waiting and ask for 64 a second on average, and one background thread
-samples them for everyone in turn, behind the ticks, so far terrain never slows the server down; a tile past the
+shorter. Each player may have 8 tiles waiting and ask for 64 a second on average, and a few background threads
+(a sixth of the logical CPUs, 1 to 3; `HORIZON_FAR_WORKERS` sets the number) sample them for everyone in turn, behind the
+ticks, so far terrain never slows the server down; a tile past the
 distance or over a player's limits is refused, and a client that keeps breaking the limits is disconnected.
 A tile is the same for every player in its level, so the server keeps the tiles it sampled in memory (up to
 32 MiB, about 4,000 tiles; the least recently asked for go first) and answers the next player who asks for one
-with it: players looking at the same land cost one sample. Vanilla clients never hear of it.
+with it: players looking at the same land cost one sample, even when they ask while it is being sampled. Vanilla clients never hear of it. Start the server with
+`HORIZON_FAR_TIMING=1` and it logs a `[far]` line every 10 seconds while tiles are served: tiles sent, how long
+they waited in the queue, took to sample, and waited for the tick that sends them, and how busy each thread was.
 
 `horizon-server report` records the running server for 60 seconds (`report 300` for five minutes, up to 600) into
 `reports/profile-<time>Z.hzperf`, a capture the performance tools read ([perf-platform.md](perf-platform.md)), and
@@ -447,6 +462,55 @@ A running server takes the difficulty, the default game mode, the whitelist, the
 player limit and the backup settings at once; the rest applies at its next start, and `config set` says which. `--json` prints that as `saved`, `applied`
 and `restart`.
 
+**`/restart`** saves and stops the game as `/stop` does, and the server starts it again: from in game, the console,
+RCON and `horizon-server cmd restart`, for owners (the permission `/stop` needs). The command exists only on a
+server `horizon-server` runs, so vanilla's command tree is unchanged elsewhere; a game started by hand answers on its
+console that nothing would start it again, and does nothing. The game program is looked up again at every start, so a
+new engine put in place beforehand (`engine.path`, or the release `current` points at) runs after the restart. Put it
+there with `mv` or `install`, which swap the file: copying over the running program fails or corrupts it.
+With `[proxy]` on (below), the players stay connected through it.
+
+### Behind the server's own proxy: `[proxy]`
+
+    [proxy]
+    enabled = true
+
+Off by default. With it on, `horizon-server` listens on `server.port` itself and runs the game on 127.0.0.1, on
+`game_port` (0: a free port), with Velocity forwarding and a secret it makes (`forwarding.secret`, kept in
+`.horizon/`; a `forwarding.secret` you wrote for a Velocity of your own stops the start). It logs each player in
+itself, with `online_mode` as set (the account check and the encryption), then logs into the game as that player
+and passes the packets along as they are. The game sees the player's real UUID, name, skin and address, and its own
+whitelist, bans and player limit apply as always. The server list is the game's own, or says "restarting" while the
+game is down. It is read when `horizon-server` starts, not when the game does.
+
+    [proxy]
+    enabled = true
+    hold_seconds = 60       # how long a held player waits for the game, 1 to 3600
+
+**What players see during a restart.** Whatever stops the game for a restart (`/restart`, `horizon-server restart`,
+the API, the panel, an update, a backup restore) or ends it (a crash), the proxy sends each player a request to
+set the world up again, and the player's game shows its loading screen. The player stays on the same connection:
+no disconnect, no login, no auto-reconnect. The proxy keeps them alive while the game is down. When the game is
+back, the proxy logs into it again as the same player, passes its configuration (registries, tags, packs) to the
+client and replays what the client said at its first login (its settings, brand, plugin channels and chat
+session); then play goes on from the game's own join, so the player is placed where the saved player data says,
+with their inventory. A player who connects while the game is down is logged in the same way and waits in the
+loading screen. The server list says "restarting" meanwhile.
+
+If the game is not back after `hold_seconds`, the held players are disconnected with a message that says so. A
+stop for good (`horizon-server stop`, Ctrl-C, the service stopping) is not held: players get the game's own
+"server closed", and a `stop` typed in game disconnects them with "the server was stopped" once the game has ended.
+A player who is in the middle of joining when the game stops is held in the configuration they were in: the
+game's registries reach them a second time, which is not tried against every client version.
+
+The proxy relays a stopping game's own kick as a hold. To keep a plugin or a restart script from being mistaken
+for a kick, only the reason `multiplayer.disconnect.server_shutdown` is held; bans, kicks and timeouts reach the
+player as they are.
+
+It is not a general proxy: one game, the one this server runs, and no routing (for several servers, see
+[#7484](https://github.com/horizon-rust/horizon/issues/7484)). Clients of an older release (`accept_older_clients`)
+can't join through it. The game's own port is private: a login that doesn't come from the proxy is refused.
+
 The server restarts the game by itself if it crashes: after 5 s, then waiting longer each time, up to 5
 minutes. It keeps the crash report and gives up after 5 crashes in 10 minutes, and `status` says why.
 
@@ -454,7 +518,7 @@ minutes. It keeps the crash report and gives up after 5 crashes in 10 minutes, a
 after it starts and every 6 hours after, and says so in its log, in `status` and in the panel; it never
 updates by itself. `horizon-server update --check` (add `--json` for machine output) asks once. `horizon-server update`:
 
-1. downloads the current Nightly and checks it against its signed SHA-256;
+1. downloads the newest Nightly Horizon's signed releases list offers and checks it against the SHA-256 the list pins;
 2. stops the game, backs up the world (`backups/<time>-before-<release>.zip`) and switches to the new
    release;
 3. starts the game on it and waits up to 5 minutes (`--timeout SECONDS`) for it to come up.
@@ -479,7 +543,8 @@ so, with an Update button that runs `horizon-server update` (section 5), and sho
 horizon-server panel
 ```
 
-prints a login link that works once, for 10 minutes. The panel listens on `127.0.0.1:8130`, this computer
+prints a login link that works once, for 10 minutes. A sign-in lasts for its browser tab, until it goes 12
+hours unused or for 7 days at most; then make a new link. The panel listens on `127.0.0.1:8130`, this computer
 only. To reach it from your other devices:
 
 - put your tailnet address in `[panel] bind` (for example `bind = "100.101.102.103:8130"`), or
@@ -742,11 +807,11 @@ the world first.
 
 Import `packaging/server/pterodactyl-egg.json` under Nests. Its Docker image is
 `ghcr.io/ptero-eggs/yolks:debian`. The `HORIZON_VERSION` variable picks the release to install (`nightly`, or a tag);
-it is read at install and reinstall.
+it is read at install and reinstall. The install fetches `install.sh` from GitHub and runs it, so it installs only
+what Horizon's signed releases list pins; it installs OpenSSL in the installer container when the image lacks it.
 
 **AMP** (CubeCoders): `packaging/server/amp/` is a template for AMP's generic module, the same setup with AMP's
-words. Its update runs the egg's install script (the release named by "Horizon release", checked against its
-SHA-256) and the start runs the same `horizon-start.sh`, with the port from AMP's "Server Port". AMP reads templates
+words. Its update runs the egg's install script (the release named by "Horizon release", through `install.sh`) and the start runs the same `horizon-start.sh`, with the port from AMP's "Server Port". AMP reads templates
 from the root of a configuration repository: put the five files at the root of a repository of yours (a fork of
 CubeCoders/AMPTemplates, for example), add it under Configuration → Instance Deployment → Configuration Repositories,
 then Fetch latest, and "Horizon" is in the list of applications for a new instance. Linux only, x86-64.
@@ -770,7 +835,7 @@ docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
 - `HORIZON_EULA=true` accepts the [Minecraft EULA](https://aka.ms/MinecraftEULA) for this server. Without it
   the container stops and says why.
 - The first start writes `/data/server.toml` from `HORIZON_EULA`, `HORIZON_WORLD`, `HORIZON_SEED`,
-  `HORIZON_PORT`, `HORIZON_WHITELIST`, `HORIZON_PLAYERS`, `HORIZON_OP` and `HORIZON_ONLINE`. Later starts use
+  `HORIZON_LEVEL_TYPE`, `HORIZON_GENERATOR_SETTINGS`, `HORIZON_PORT`, `HORIZON_WHITELIST`, `HORIZON_PLAYERS`, `HORIZON_OP` and `HORIZON_ONLINE`. Later starts use
   the file.
 - The mounted folder must come from release v2026.10.17.07 or newer (see step 2).
 - Manage it with `docker exec horizon horizon-server status` (and `cmd`, `backup`, `logs`, ...).
@@ -781,25 +846,23 @@ docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
 
 ## 10. How fast is it
 
-The latest bot benchmark compares Horizon with vanilla 26.3, Paper and Fabric + Lithium:
-[benchmarks/server-four-way-2026-10-19](https://github.com/horizon-rust/horizon/blob/main/benchmarks/server-four-way-2026-10-19/README.md).
-It ran release v2026.10.19 on a 4-thread laptop CPU (i7-7500U), with 1 to 50 players walking, exploring and
-standing around spawn, the bots on another machine. All four servers did the same work. Against
-Pumpkin: [performance/server-vs-pumpkin.md](performance/server-vs-pumpkin.md). In short:
+The latest bot benchmark compares Horizon with vanilla 26.3, Paper, Fabric + Lithium and Pumpkin:
+[performance/server-benchmarks.md](performance/server-benchmarks.md). It ran main on 2026-12-07 on 4 cores of
+a Ryzen 5 5600X, with 0 to 100 players walking, exploring and standing around spawn. In short:
 
-- **Memory:** 0.7 GB with one player and 1.1 GB with 50, against 3.4 to 4.5 GB for the Java servers
-  (each with a 4 GB heap): 3.8 to 4.8 times less.
-- **Start:** ready in 8 to 9 s, against 15 s for vanilla, 17 s for Fabric and 19 to 22 s for Paper.
-- **CPU:** from 10 players up, the least of the four (1.4 cores at 50, against Paper's 2.1 and Fabric's 2.4).
-- **Average tick:** Paper's is shorter at every count (10.3 against 13.7 ms with one player, 46.9 against
-  47.8 with 50), and Fabric + Lithium's with 1 and 10 players. Horizon's is shorter than vanilla's (equal
-  with 10), and than Fabric's from 25 players up.
-- **Slow ticks:** from 10 players up, Horizon's slowest ticks (99th percentile) are the shortest of the
-  four (73 ms with 50, against 110 for Paper and 174 for Fabric).
-- **50 players:** Horizon and Paper keep 20 TPS, Fabric + Lithium drops to 17, and vanilla's watchdog
-  stopped it.
+- **Memory:** 0.35 GB idle, 0.8 GB with 10 players and 1.25 GB with 100, against 3.7 to 4.8 GB for the Java
+  servers (each with a 4 GB heap). Pumpkin uses less up to 50 players (80 MB idle).
+- **Start:** ready in 1.6 s, against 6 s for vanilla, 7 s for Fabric and 8 s for Paper (Pumpkin: 0.1 s).
+- **CPU:** the least of the five at every load (1.8 cores with 100 players, against Pumpkin's 2.4 and the
+  Java servers' 3.4 to 3.8).
+- **Average tick:** 34 to 44 % shorter than vanilla's. Pumpkin's is 5 to 15 % shorter than Horizon's, and
+  Paper's slightly shorter with 10 and 25 players; Horizon's is shorter than Paper's from 50 up.
+- **Slow ticks:** from 50 players up, Horizon's 99th percentile is the shortest of the five (61 ms with 100).
+- **100 players:** Horizon and Pumpkin keep 20 TPS; Paper, Fabric + Lithium and vanilla drop to 13 to 15.
+- **New terrain:** with players flying outwards, Horizon generates 1.9 times Pumpkin's chunks a second and
+  4 to 14 times the Java servers', at the cost of its tick (17.7 TPS with 25 explorers).
 
-For more than 50 active players, give it more cores.
+For more than 100 active players, give it more cores.
 
 ### Less memory: `low_memory`
 

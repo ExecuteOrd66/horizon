@@ -39,7 +39,7 @@ pub fn shadow_params(entity: &str) -> (f32, f32) {
         | "stray" | "wither_skeleton" | "bogged" | "creeper" | "enderman" | "villager"
         | "wandering_trader" | "witch" | "pillager" | "vindicator" | "evoker" | "illusioner"
         | "blaze" | "breeze" | "snow_golem" | "copper_golem" | "strider" | "wolf" | "axolotl"
-        | "tnt" | "falling_block" | "end_crystal" => 0.5,
+        | "tnt" | "falling_block" | "end_crystal" | "ender_dragon" => 0.5,
         "cave_spider" => 0.56,
         "creaking" => 0.6,
         "pig" | "cow" | "mooshroom" | "sheep" | "goat" | "llama" | "trader_llama"
@@ -490,6 +490,7 @@ mod tests {
             crate::test_resources::server_loop_context(),
             level,
             None,
+            |_| {},
         );
         let mobs = [seen, flagged, potion];
         let casters: Vec<_> = mob_casters(&mobs, 0.5).collect();

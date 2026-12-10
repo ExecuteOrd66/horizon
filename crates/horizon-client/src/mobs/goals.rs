@@ -861,10 +861,11 @@ impl Mob {
         match who {
             Who::Player => self.spares_players(w),
             Who::Mob(id) => {
-                // `Mob.canAttack` refuses a Ghast for every mob.
-                w.seen(id).is_some_and(|s| s.species == Species::Ghast)
-                    || (self.species() == Species::IronGolem
-                        && w.seen(id).is_some_and(|s| s.species == Species::Creeper))
+                // `Mob.canAttack` refuses a Ghast for every mob (`refuses_attack_type`), and a mod can
+                // switch a mob out of every selector (`BehaviourFlags::untargetable`).
+                w.seen(id).is_some_and(|s| {
+                    !s.targetable || refuses_attack_type(self.species(), s.species)
+                })
             }
         }
     }
@@ -1073,8 +1074,8 @@ impl Goal for ClimbOnTopOfPowderSnow {
         m.ai.jump = true;
     }
 }
-/// PanicGoal: flee to a random position after panic-causing damage (or
-/// towards water while burning).
+/// PanicGoal: flee to a random position after panic-causing damage (towards
+/// water while burning).
 #[derive(Clone, Debug)]
 pub struct Panic {
     pub speed: f64,
@@ -1102,12 +1103,12 @@ impl Panic {
 }
 #[path = "animal_panic.rs"]
 mod animal_panic;
+pub(crate) use animal_panic::animal_water_pos;
 pub use animal_panic::{AnimalPanic, water_pos};
 
 pub fn should_panic(m: &Mob) -> bool {
     m.last_damage
         .is_some_and(|(d, t)| d.causes_panic() && i64::from(m.age) - t <= 40)
-        || m.fire_ticks > 0 && !m.kind.flags.fire_immune
 }
 impl Goal for Panic {
     goal_clone!();
@@ -1118,7 +1119,7 @@ impl Goal for Panic {
         let wanted = if self.environmental {
             m.last_damage.is_some_and(|(d, t)| {
                 super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40
-            }) || m.fire_ticks > 0 && !m.kind.flags.fire_immune
+            })
         } else {
             should_panic(m)
         };
@@ -1497,11 +1498,11 @@ impl Goal for MeleeAttack {
                 _ => self.interval,
             };
             self.until_attack = adjusted(true, interval);
-            m.swing();
+            m.swing_for_attack(false);
             super::ai::do_hurt_target(m, who, cx);
+            // `Fox.this.playSound(FOX_BITE, 1.0F, 1.0F)`: `Entity.playSound`, skipped when silent.
             if let Some(sound) = self.bite {
-                let at = [m.position.x, m.position.y, m.position.z];
-                cx.events.push(MobEvent::Sound(sound, at, 1.0, 1.0));
+                m.sound(sound, cx.events);
             }
         }
         if self.zombie {
@@ -1568,6 +1569,13 @@ pub enum Prey {
     Species(Vec<Species>),
     /// Any mob matching a predicate on its snapshot.
     Filter(fn(&Seen) -> bool),
+    /// The player and the mobs of these species in one search, the nearest
+    /// of them all (`LivingEntity.class` with a selector naming `Player` and
+    /// some mob classes, as `GuardianAttackSelector`).
+    PlayerOrSpecies(Vec<Species>),
+    /// Any mob matching a predicate on its snapshot and the level, for a selector that reads
+    /// what the level's packs bind (an entity type tag).
+    InLevel(fn(&Seen, &MobWorld) -> bool),
 }
 /// NearestAttackableTargetGoal (+ TargetGoal's continue rules).
 #[derive(Clone, Debug)]
@@ -1586,6 +1594,11 @@ pub struct NearestTarget {
     pub gate: Option<fn(&Mob, &MobWorld) -> bool>,
     /// The vanilla class name of a subclass (`Goal::name`).
     pub label: Option<&'static str>,
+    /// `NearestAttackableTargetGoal.getTargetSearchArea` overridden: the box,
+    /// from the attacker and its follow distance, that a mob's bounding box
+    /// must touch to be a candidate (`ShulkerDefenseAttackGoal`). Players are
+    /// found without it, as `findTarget` asks `getNearestPlayer`.
+    pub area: Option<fn(&Mob, f64) -> Aabb>,
     found: Option<Who>,
     target_goal: TargetState,
 }
@@ -1616,6 +1629,7 @@ impl NearestTarget {
             beyond_sqr: None,
             gate: None,
             label: None,
+            area: None,
             found: None,
             target_goal: TargetState {
                 unseen_memory: 60,
@@ -1659,6 +1673,11 @@ impl NearestTarget {
         self.gate = Some(f);
         self
     }
+    /// A subclass's `getTargetSearchArea`, for mob prey.
+    pub fn search_area(mut self, f: fn(&Mob, f64) -> Aabb) -> Self {
+        self.area = Some(f);
+        self
+    }
     /// A subclass's name, e.g. `NearestAttackableWitchTargetGoal`.
     pub fn named(mut self, label: &'static str) -> Self {
         self.label = Some(label);
@@ -1673,6 +1692,13 @@ fn illager_spares(attacker: Species, target: &Seen) -> bool {
     ) && target.baby
         && matches!(target.species, Species::Villager | Species::WanderingTrader)
 }
+/// `Mob.canAttackType` (`IronGolem.canAttackType`): a Ghast is never a mob's target, and a
+/// Creeper never an iron golem's. `TargetingConditions.test` asks it when a target is found
+/// and when it is kept.
+pub fn refuses_attack_type(attacker: Species, target: Species) -> bool {
+    target == Species::Ghast || (attacker == Species::IronGolem && target == Species::Creeper)
+}
+
 /// TargetGoal.canContinueToUse
 pub fn target_continue(st: &mut TargetState, must_see: bool, m: &mut Mob, cx: &mut Cx) -> bool {
     let Some(who) = m.ai.target else { return false };
@@ -1692,6 +1718,11 @@ pub fn target_continue(st: &mut TargetState, must_see: bool, m: &mut Mob, cx: &m
         || (t.is_player && t.creative)
         || m.spares_target(cx.w, who)
     {
+        return false;
+    }
+    // A target on the mob's own team is dropped (`mobTeam != null && targetTeam == mobTeam`).
+    let own = cx.w.teams.of(Who::Mob(m.id));
+    if own.is_some() && crate::scoreboard::teams_allied(own, cx.w.teams.of(who)) {
         return false;
     }
     let follow = m.attrs.follow_range * st.follow_scale;
@@ -1748,18 +1779,32 @@ impl Goal for NearestTarget {
                 let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
                 let id = m.id;
                 let attacker = m.species();
+                let area = self.area.map(|f| f(m, range));
+                // `TargetingConditions.test` for combat: never an ally (`isAlliedTo`, the teams).
+                let teams = &cx.w.teams;
+                let own = teams.of(Who::Mob(id));
+                let w = cx.w;
                 let accepts = move |s: &Seen| {
                     s.id != id
+                        && s.targetable
                         && !s.playing_dead
                         && !illager_spares(attacker, s)
+                        && !refuses_attack_type(attacker, s.species)
+                        && area.is_none_or(|a| s.bounds.intersects(a))
+                        && (own.is_none()
+                            || !crate::scoreboard::teams_allied(own, teams.of(Who::Mob(s.id))))
                         && match prey {
-                            Prey::Species(list) => list.contains(&s.species),
+                            Prey::Species(list) | Prey::PlayerOrSpecies(list) => {
+                                list.contains(&s.species)
+                            }
                             Prey::Filter(f) => f(s),
+                            Prey::InLevel(f) => f(s, w),
                             Prey::Player => false,
                         }
                 };
+                let mut nearest = None;
                 let candidates: Vec<(u32, Vec3)> = match prey {
-                    Prey::Species(list) => {
+                    Prey::Species(list) | Prey::PlayerOrSpecies(list) => {
                         cx.w.nearby_species(pos, range, list, accepts)
                             .map(|s| (s.id, s.position))
                             .collect()
@@ -1781,7 +1826,19 @@ impl Goal for NearestTarget {
                         continue;
                     }
                     self.found = Some(Who::Mob(cid));
+                    nearest = Some(cpos.distance_squared(pos));
                     break;
+                }
+                // `getNearestEntity` over one list of players and mobs: the
+                // player wins only when it is nearer to the eyes than the
+                // nearest mob that passed.
+                if matches!(prey, Prey::PlayerOrSpecies(_))
+                    && let Some(p) = cx.w.selected_player().map(|p| p.position)
+                    && nearest.is_none_or(|d| p.distance_squared(pos) < d)
+                    && !self.beyond_sqr.is_some_and(|d| m.distance_sqr(p) <= d)
+                    && m.can_target_player(cx.w, range, true)
+                {
+                    self.found = Some(Who::Player);
                 }
             }
         }
@@ -1966,10 +2023,13 @@ impl Goal for HurtByTarget {
                 return;
             }
             for other in ids {
-                cx.events.push(MobEvent::SetTarget {
+                // A target-change hook may have switched the selected player:
+                // the alert carries the one this mob now targets.
+                cx.events.push(cx.w.route_player_event(MobEvent::SetTarget {
                     mob: other,
                     target: by,
-                });
+                    player: None,
+                }));
             }
         }
         if cub {
@@ -2234,6 +2294,11 @@ impl Goal for Tempt {
         }
     }
 }
+
+mod brain_look;
+
+pub use brain_look::BrainLookAround;
+
 fn look_angles(look: [f64; 3]) -> (f64, f64) {
     let yaw = (-look[0]).atan2(look[2]).to_degrees();
     let pitch = (-look[1]).asin().to_degrees();

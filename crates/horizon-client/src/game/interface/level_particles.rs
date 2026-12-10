@@ -231,7 +231,9 @@ impl Game<'_> {
         if data == 1 {
             let at = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
             let pitch = self.world.random.next_float() * 0.1 + 0.9;
-            self.audio.play(
+            // `SoundSource.HOSTILE`, not the event name's family.
+            self.audio.play_on(
+                mod_api::SoundSource::Hostile as usize,
                 "minecraft:entity.dragon_fireball.explode",
                 Some(at),
                 1.0,
@@ -359,8 +361,15 @@ impl Game<'_> {
             }
             [0, 1, 2].map(|k| eye[k] + d[k] / length * 2.0)
         });
-        // Each guest plays it from the global packet.
-        self.audio.play_unshared(sound, at, volume, 1.0);
+        // Each guest plays it from the global packet. All three are
+        // `SoundSource.HOSTILE`, the End portal's too.
+        self.audio.play_unshared_on(
+            mod_api::SoundSource::Hostile as usize,
+            sound,
+            at,
+            volume,
+            1.0,
+        );
     }
     /// `ClientLevel.addBreakingBlockEffects`: the block's hit sound (only for
     /// `play_sound`) and one crumb on the face being mined; nothing for air.
@@ -461,8 +470,60 @@ impl Game<'_> {
         });
         let _ = self.process_level_events();
     }
+    /// `NoteBlock.triggerEvent`: a NOTE particle above the block, coloured by
+    /// the note (`note / 24.0` in the x speed).
+    pub(super) fn note_particle(&mut self, pos: BlockPos, state: BlockStateId) {
+        let note = self
+            .pack
+            .assets
+            .registry
+            .state(state)
+            .and_then(|s| s.properties.get("note")?.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        self.particles.add(
+            &ParticleOptions::simple(ParticleType::Note),
+            [
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 1.2,
+                f64::from(pos.z) + 0.5,
+            ],
+            [note / 24.0, 0.0, 0.0],
+        );
+    }
+    /// `EyeblossomBlock.Type.spawnTransformParticle`: a `TrailParticleOption`
+    /// sent from the block's centre towards `target` (`ServerLevel.sendParticles`
+    /// of one particle, to every player within 32 blocks).
+    pub(super) fn trail_particle(
+        &mut self,
+        pos: BlockPos,
+        target: [f64; 3],
+        color: u32,
+        duration: i32,
+    ) {
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        let options = ParticleOptions::trail(target, color, duration);
+        self.particles.add(&options, at, [0.0; 3]);
+        self.lan_send_particles(super::lan_particles::QueuedParticle {
+            dimension: self.dim.id(),
+            options: options.into(),
+            state: None,
+            at,
+            spread: [0.0; 3],
+            speed: [0.0; 3],
+            count: 1,
+            randomization: 0,
+        });
+    }
 }
 
 #[cfg(test)]
 #[path = "tests/phantom_bite_tests.rs"]
 mod phantom_bite_tests;
+
+#[cfg(test)]
+#[path = "tests/server_level_event_tests.rs"]
+mod server_level_event_tests;

@@ -93,8 +93,17 @@ fn base_for(
 
 /// Installs the game program at `path` (or the one inside an archive there) as a new version on
 /// the game files of `requested` (default: [`base_for`]), prepared from another version where it
-/// can be, and selects it. Importing the same program again selects the version it made before.
+/// can be, and uses it for the selected Horizon instance. Importing the same program again uses
+/// the version it made before.
 pub fn import(path: &Path, requested: Option<&str>) -> Result<String, String> {
+    import_for(path, requested, &crate::instances::selected())
+}
+
+pub fn import_for(
+    path: &Path,
+    requested: Option<&str>,
+    instance: &crate::instances::Instance,
+) -> Result<String, String> {
     let file = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -103,7 +112,10 @@ pub fn import(path: &Path, requested: Option<&str>) -> Result<String, String> {
     if !is_game(&program) {
         return Err(not_a_game(&file));
     }
-    let selected = backend::Settings::load().selected;
+    let selected = instance
+        .resolve_version(None)
+        .ok()
+        .filter(|tag| instance.version.is_some() || !crate::developer_install::is_developer(tag));
     let base = base_for(&backend::installed(), requested, selected.as_deref())?;
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     let tag = install_in(&backend::version_dir(""), &base, &program, &file, &date)?;
@@ -115,10 +127,7 @@ pub fn import(path: &Path, requested: Option<&str>) -> Result<String, String> {
         ));
     }
     backend::reuse_prepared_for(&tag);
-    // Read again: the window may have saved other settings during the copy.
-    let mut settings = backend::Settings::load();
-    settings.selected = Some(tag.clone());
-    settings.save()?;
+    crate::instances::use_version_for(&instance.id, &tag)?;
     Ok(tag)
 }
 
@@ -260,7 +269,7 @@ fn is_game(program: &[u8]) -> bool {
 /// Installs `program` in `versions` as a copy of installed version `base` with it in place of
 /// `base`'s game, and returns its tag. Copied beside it and renamed when complete, as an
 /// install is: an interrupted import is never installed.
-fn install_in(
+pub(crate) fn install_in(
     versions: &Path,
     base: &str,
     program: &[u8],
@@ -302,6 +311,8 @@ fn install_in(
     let made = fs::create_dir_all(&partial)
         .map_err(|e| e.to_string())
         .and_then(|()| {
+            // The base whole: an install of the same tag meanwhile waits for the copy.
+            let _copying = crate::backend::version_lock_in(versions, base, false)?;
             native_mods::copy_base(&versions.join(base), &partial, Target::Client, false)
         })
         .and_then(|()| finish(&partial, &dir, program, &record).map_err(|e| e.to_string()));
@@ -344,7 +355,7 @@ fn finish(
 
 /// `step`, tried for a second: Windows refuses to rename or delete a folder while a scan still
 /// holds a file just written in it (`backend::remove` waits the same).
-fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut attempt = 1;
     loop {
         match step() {
@@ -380,7 +391,7 @@ mod tests {
         fs::read_dir(dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name() != ".importing")
+            .filter(|e| e.file_name() != ".importing" && e.file_name() != ".locks")
             .count()
     }
 

@@ -44,7 +44,8 @@ fn shaded_table(s: &Struct) -> String {
     input_table(s, true)
 }
 
-/// `table` with the rows of the fields a pack's files may add (`inputs::light_source`,
+/// `table` with the rows of the fields a pack's files may add (`inputs::ENTITY_MATERIAL` in
+/// `EntityInput`, `inputs::light_source`,
 /// `LIT_TINT` in `MaterialInput`, then `SHADED_TINT` where `shaded`), in the order the struct
 /// has them.
 fn input_table(s: &Struct, shaded: bool) -> String {
@@ -52,8 +53,10 @@ fn input_table(s: &Struct, shaded: bool) -> String {
     out.pop();
     let lit = (s.name == MATERIAL_INPUT.name).then_some(&LIT_TINT);
     let shaded = shaded.then_some(&SHADED_TINT);
-    for f in crate::inputs::light_source(s)
-        .iter()
+    let material = (s.name == "EntityInput").then_some(&crate::inputs::ENTITY_MATERIAL);
+    for f in material
+        .into_iter()
+        .chain(crate::inputs::light_source(s))
         .chain(lit)
         .chain(shaded)
     {
@@ -94,15 +97,17 @@ the frame stores gamma (`[frame] blend`, below).
 - **`[[lights]]` and `[[particle_lights]]` colours** are written in vanilla's gamma, and Horizon decodes
   them: `block_light_color` and `colored_light` are linear. `block_light_colors` holds them as written; read it through
   `block_light_color`.
-- **Alpha is coverage only**, never light: brightness is in rgb alone. A post pass's alpha is ignored.
+- **Alpha is coverage only**, never light: brightness is in rgb alone. A post pass's alpha is ignored, but for one with
+  an `output`: its target keeps the alpha, so a pack can keep data there (a target of the pack's own is
+  `rgba16float`; a kept texture keeps the channels its format has, none of them alpha in `r32float`).
 
 ## Room to grow
 
 `Frame`, the stage inputs (`SkyInput`, `VertexInput`, `MaterialInput`, `DisplacementInput`, `WeatherInput`,
-`PostInput`, `TonemapInput`, `EntityInput`), `surface_at`'s `SurfaceData` and `trace`'s `RayHit` may gain fields in later
-releases. Read their fields and pass them along, but don't construct them: `horizon-shader check` refuses
-`PostInput(...)` and the like. `Surface` is yours to construct and keeps its one field; later material outputs come as
-helpers.
+`PostInput`, `TonemapInput`, `EntityInput`), `surface_at`'s `SurfaceData`, `trace`'s `RayHit` and `trace_step`'s
+`RayCandidate` may gain fields in later releases. Read their fields and pass them along, but don't construct them:
+`horizon-shader check` refuses `PostInput(...)` and the like. `Surface` is yours to construct and keeps its one field;
+later material outputs come as helpers.
 
 **New names reach a stage only if the pack asked for them.** A later release puts a new name before your files (a
 helper, a struct, a resource, a constant) only under a manifest key the pack sets, or in a stage added later, whose
@@ -162,6 +167,19 @@ scatters, a little denser in the middle tones. A post pass fogs what the stages 
 (`vanilla_fog(view_position(uv, depth))`), and traced hits from `hit.position`, which Horizon never fogs.
 `[material] fog`, from before, is gone: the check refuses it and names `[frame] fog`.
 
+## `[frame] jitter`
+
+`jitter = false` (the default): while the pack's `[[post]]` chain draws the frame, the world's projection stands still
+(Anti-aliasing, below). With `jitter = true` Horizon moves it every frame by TAA's sub-pixel offset, a Halton (2, 3)
+sequence over 8 frames at the size the world draws at, and says it in `frame.jitter` and `frame.previous_jitter`, so
+that a temporal pass in `[[post]]` gathers what falls between pixels. `jitter = \"<option>\"` does that while the option
+is not 0 (a bool on, a number other than 0), so the offset stops with the pack's own pass. Horizon adds no resolve,
+history or upscaling of its own: a pack that turns it on without a pass that undoes it shows the world shaking by half
+a pixel. Rebuild points from `scene_depth` with `vec4<f32>(ndc.xy - frame.jitter, depth, 1.0)` (the post prelude's
+`view_position` leaves the offset in, half a pixel at most), and reproject with `frame.previous_jitter`. Motion vectors
+stay unjittered. Under a pack the renderer resolves (no `[[post]]`, gamma light) the key changes nothing: the player's
+TAA jitters the world already.
+
 ";
 
 /// `[ray_tracing]`, at the end of the post stage.
@@ -169,11 +187,12 @@ fn ray_tracing() -> String {
     let mut out = String::from(
         "### Ray tracing\n\n\
          With `[ray_tracing]` in the manifest (it needs a `[[post]]` pass, a `[[before_world]]` pass, a `[material]` or an\n\
-         `[entity]` stage; its one key, `lights`, is below), post passes get `RayHit` and the functions and constants\n\
-         below. So do the material, entity, compute and `[[before_world]]` stages whose files name one of the four trace\n\
-         functions (or, with `lights = true`, a light one). Every stage of the pack has `frame.has_ray_tracing` and\n\
-         `frame.ray_distance`. A pack without the key has none of these. A material, entity, compute or `[[before_world]]`\n\
-         stage that names no trace function (nor, with `lights = true`, a light one) is built as without it.\n\n\
+         `[entity]` stage; its keys, `lights` and `step`, are below), post passes get `RayHit` and the functions and\n\
+         constants below. So do the material, entity, compute and `[[before_world]]` stages whose files name one of the four\n\
+         trace functions (or, with `lights = true`, a light one, with `step = true` one of the step's). Every stage of the\n\
+         pack has `frame.has_ray_tracing` and `frame.ray_distance`. A pack without the key has none of these. A material,\n\
+         entity, compute or `[[before_world]]` stage that names no trace function (nor, with those keys, a light or a step\n\
+         name) is built as without it.\n\n\
          The game traces for the pack picked when it starts: only then, and only for a pack with `[ray_tracing]`, does it\n\
          ask the GPU for hardware ray queries, where the GPU and graphics API have them. In a game started without them a\n\
          pack picked while it runs traces from the next start, and the shader pack screen says so. `HORIZON_RAY_TRACING=1`\n\
@@ -234,7 +253,35 @@ fn ray_tracing() -> String {
          stay relative to the current camera meanwhile. The list only says where sources are: trace towards one (`trace_any`) to know whether\n  \
          its light gets through. A full glowing cube (glowstone, a sea lantern) is in the scene itself, so a ray aimed\n  \
          at its centre is stopped by the source: end the ray where it enters the source's block (as\n  \
-         `packs/traced_lights` does), or take a hit within the block as the source.\n\n\
+         `packs/traced_lights` does), or take a hit within the block as the source.\n\
+         - The candidate step, only with `step = true` under `[ray_tracing]` (off by default: without it its names are free\n  \
+         for the pack's own), and only in a stage whose files name one of them outside a comment: `trace_step`,\n  \
+         `RayCandidate`, the six `candidate_` functions, `RAY_PASS`, `RAY_STOP`, `RAY_END`. Such a stage defines its own\n  \
+         state type, `struct RayState` (or an `alias`; any type, a spectral pack's array of bands too), and its own step,\n  \
+         `fn ray_step(c: RayCandidate, state: ptr<function, RayState>) -> u32`. `fn trace_step(origin: vec3<f32>,\n  \
+         direction: vec3<f32>, max_distance: f32, layers: u32, state: ptr<function, RayState>) -> RayHit` makes one ray\n  \
+         query over `layers`, as `trace_layers` does, and calls `ray_step` with `state` for every surface the ray crosses,\n  \
+         clear texels and all. The step returns what to do with it, bits to OR together: `RAY_PASS` (0) goes on past it,\n  \
+         `RAY_STOP` (1) keeps it as the nearest hit so far, which shortens the ray to it, `RAY_END` (2) ends the query now,\n  \
+         the hit being the nearest kept by then. The result is that nearest candidate, as `trace_layers` gives a hit;\n  \
+         `distance` is negative where a step kept none. `struct RayCandidate`: `distance: f32`, along the ray in blocks, and `layer: u32`, `RAY_SOLID`,\n  \
+         `RAY_TRANSLUCENT` or `RAY_ENTITY`; its other fields are Horizon's. Functions read the rest, paid for only where\n  \
+         called, each the `RayHit` field of its name as if the candidate were the hit: `fn candidate_albedo(c:\n  \
+         RayCandidate) -> vec4<f32>`, `candidate_tint` (a `vec4<f32>`; calling it binds the scene's looks, as reading\n  \
+         `RayHit.tint` does), `candidate_material`, `candidate_tags` and `candidate_fluid` (each a `u32`). And `fn\n  \
+         candidate_stops(c: RayCandidate) -> bool`: whether the candidate stops a ray of `trace_layers`, by the rule below.\n  \
+         So `trace_layers` is `trace_step` with a step that returns `RAY_STOP` where `candidate_stops` is true, and\n  \
+         `trace_any_layers` the same with `RAY_STOP | RAY_END`. Candidates come in no set order, not nearest first: one\n  \
+         beyond the hit kept in the end may have been stepped before a nearer one was kept, so a step that adds or\n  \
+         multiplies keeps none (everything out to `max_distance` counts) or records each contribution's `c.distance` and\n  \
+         drops those past the result's `distance`. A stage has one `ray_step` and one `RayState`, shared by every\n  \
+         `trace_step` call in it. A surface may reach the step more than once in one query: the graphics APIs allow it unless the\n  \
+         scene's geometry forbids it, which Horizon's doesn't yet. A step that only keeps, ends, or takes a minimum or a\n  \
+         maximum is unaffected; one that multiplies (light through glass) can count a pane more than once. Without the scene\n  \
+         there is no candidate: every ray misses and `state` stays as passed. The check refuses a stage without `RayState` or\n  \
+         with another `ray_step`, a `ray_step` that reaches a trace function (`trace_step` too), and a pack that\n  \
+         constructs a `RayCandidate`.\n\
+         \n\
          A ray starts at `origin` itself, so move a point off its own surface before tracing from it. What stops it is what\n\
          the surface's own pass draws. In the solid layer it passes through the clear texels of a cut-out texture (leaves,\n\
          plants), as terrain's alpha test does: a texel stops it from alpha 0.5 up. In the translucent layer every texel\n\
@@ -254,8 +301,9 @@ fn ray_tracing() -> String {
          In the material stage only `material` traces: `displacement` and the vertex stage's `vertex`, whose files share\n\
          its module, run in vertex shaders, and the check refuses a pack where either reaches a trace function.\n\
          A ray in `material` is paid for every terrain fragment drawn, overdraw included; a ray in a post pass once a\n\
-         pixel. But a post pass knows only the solid terrain's surface (`surface_at` isn't `present` behind water,\n\
-         glass or entities) and has no albedo, so direct light that must be right there is traced in `material`. With\n\
+         pixel. But a post pass knows only the solid terrain's surface (`surface_at` isn't `present` behind water or\n\
+         glass, nor on entities without `[entity] surface = true`) and has no albedo, so direct light that must be\n\
+         right there is traced in `material`. With\n\
          `[material] reads`, a pack can also trace in a compute or `[[before_world]]` pass and apply the result in\n\
          `material`.\n\n\
          In the entity stage `entity` traces as `material` does, in the world's colour pass only (the shadow map's\n\
@@ -268,7 +316,8 @@ fn ray_tracing() -> String {
          {RAY_ENTITY_RETAINED_BINDING} the entity layer, for a pack that names it, {RAY_LIGHTS_BINDING} the light sources, for a pass that\n\
          names them under `lights = true`), and in a post, compute or `[[before_world]]` pass bindings\n\
          {PBR_NORMALS_BINDING} and {PBR_SPECULAR_BINDING} the LabPBR maps (the material and entity stages have them there already).\n\
-         Binding {RAY_LOOKS_BINDING} holds terrain hit looks for a stage that reads `RayHit.tint`, `shade` or `ao` from its entry point.\n\
+         Binding {RAY_LOOKS_BINDING} holds terrain hit looks for a stage that reads `RayHit.tint`, `shade` or `ao` from its entry point,\n\
+         or calls `candidate_tint` from it.\n\
          These bindings are Horizon's, as their `horizon_` names say, and change with the renderer.\n\n",
         RAY_SPRITES_BINDING + RAY_SPRITE_ARRAYS - 1
     );
@@ -392,6 +441,18 @@ dissolve masks, back-face culling and the rest of Horizon's cuts stay Horizon's.
 ignored, and `entity`, and every function it calls, may not `discard`: the check refuses it. A pack that cuts or
 fades entities itself sets `coverage = \"pack\"`: the returned alpha is then cut below 0.1 and blends, and the stage
 may `discard`. Horizon's own cuts run under either.
+
+## `[entity] surface`
+
+What the post stage's `surface_at` reads is solid terrain's alone unless the pack asks for entities too. Under
+`surface = true` the entity stage gets `set_surface` (the same helper as `material`'s), and every point of an entity
+the stage draws stores the normal, smoothness and data it last set there, or the normal its triangle faces and 0, 0
+where it set none; `surface_at` then reads that point as `present` where it is the frontmost thing, like terrain. A
+translucent entity stores its frontmost point; the quads Horizon draws itself (beacon beams, End portals) and the
+models mods prepare store none. In a frame where a mod draws prepared models, Horizon draws the other entities and
+the moving block entities with its own pipeline too (the entity stage doesn't run for them), so of all that only the
+block entities at rest that the block entity cache keeps store a surface. Without the key (the default) nothing
+changes: `set_surface` isn't in the entity prelude and entities read as not `present`.
 
 ";
 
@@ -543,6 +604,9 @@ pub fn markdown() -> String {
         }
         if kind == StageKind::Post {
             out += "- `fn depth_at(uv: vec2<f32>) -> f32`: the world's depth at `uv`.\n\
+                    - `fn horizon_view_direction(uv: vec2<f32>) -> vec3<f32>`: the outward unit ray through `uv`, in\n  \
+                    world axes, including view rotations but not their translations. It works at sky pixels and\n  \
+                    doesn't sample depth. No conflict with a pack's own `view_direction`.\n\
                     - `fn view_position(uv: vec2<f32>, depth: f32) -> vec3<f32>`: the camera-relative position, in blocks, of\n  \
                     the point at `uv` and `depth`. With view bob or nausea spin active, the ray through this point need not\n  \
                     pass through `(0, 0, 0)`. Get its direction from two positions at the same `uv` and different depths;\n  \
@@ -562,8 +626,9 @@ pub fn markdown() -> String {
 \n  \
                     An orthographic projection has no finite optical origin (`optical_h.w == 0.0`); do not divide by zero.\n\
                     - `fn surface_at(texel: vec2<i32>) -> SurfaceData`: the solid terrain's surface at a pixel, as the \
-                    material stage's `set_surface` left it: `present` (false where the sky, an entity, water, glass or a \
-                    particle shows instead), `normal` (world axes), `smoothness` and `data`.\n";
+                    material stage's `set_surface` left it, and under `[entity] surface = true` an entity's, as the entity \
+                    stage's left it: `present` (false where the sky, water, glass, a particle or an entity without the key \
+                    shows instead), `normal` (world axes), `smoothness` and `data`.\n";
         }
         if kind == StageKind::Material {
             out += "- `fn block_texture(uv: vec2<f32>) -> vec4<f32>`: the surface's block texture at `uv`, anywhere on \
@@ -586,6 +651,10 @@ pub fn markdown() -> String {
         if kind == StageKind::Entity {
             out += "- `fn block_light_color(position: vec3<f32>) -> vec4<f32>`: the colour of the block light at the \
                     camera-relative `position` (rgb) and how strongly it reaches it (a), as the material stage's.\n";
+            out += "- `fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32)`, under `[entity] surface = true` \
+                    only: what the post stage's `surface_at` reads for this point of an entity, as the material stage's \
+                    (`data` the pack's own; the normal the triangle faces and 0, 0 unset). Its translucent entities store \
+                    their frontmost point; the quads Horizon draws itself (beacon beams, End portals) store none.\n";
         }
         if kind != StageKind::Sky {
             out += "- `fn shadow_position(position: vec3<f32>) -> vec3<f32>`: where the camera-relative point `position` is\n  \
@@ -597,6 +666,16 @@ pub fn markdown() -> String {
                     world's size (1, 0.5 or 0.25), instead of the next pass's `previous`; the prelude of every pass declares\n\
                     `var <name>: texture_2d<f32>` (group 3 from binding 32), which holds last frame's until written again (a\n\
                     pass reads a blank one in place of the target it writes).\n\n";
+            out += "With `post_opaque = true` at the manifest root, raster and compute `[[post]]` passes may also read:\n\n";
+            out += &format!(
+                "- `opaque_depth` (binding {}), a `texture_depth_2d`: reversed depth before translucent terrain.\n\
+                 - `opaque_color` (binding {}), a `texture_2d<f32>`: the sky and opaque scene at the same point, in linear light.\n\n",
+                crate::stages::POST_OPAQUE_DEPTH_BINDING,
+                crate::stages::POST_OPAQUE_COLOR_BINDING,
+            );
+            out += "Both are at the world's render size. Use the pass's UV and the texture's dimensions when the pass runs\n\
+                    at a different size. The engine captures them only when a stage reads them. `scene_color` and\n\
+                    `scene_depth` still contain the scene after translucency.\n\n";
             out += &ray_tracing();
             out += &kept();
             out += &MOTION_NOTES.replace("{binding}", &MOTION_BINDING.to_string());
@@ -608,13 +687,14 @@ pub fn markdown() -> String {
     out += &table(&Frame::WGSL, Some(Frame::OFFSETS));
     out += "## Anti-aliasing\n\n\
             While a pack's `[[post]]` chain draws the frame, the player's anti-aliasing settings do not run: `taa`, `fxaa`\n\
-            and `upscaling` in `horizon-graphics.txt` have no effect, and the frame's projection is never jittered, because the\n\
-            last post pass draws the picture itself and Horizon's own resolve, which does TAA, FXAA and TAA upscaling, is the\n\
-            step it replaces. The world is still rendered at `resolutionScale` before the pack reads it.\n\n\
+            and `upscaling` in `horizon-graphics.txt` have no effect, and the frame's projection is not jittered unless the\n\
+            pack asks (`[frame] jitter`), because the last post pass draws the picture itself and Horizon's own resolve, which\n\
+            does TAA, FXAA and TAA upscaling, is the step it replaces. The world is still rendered at `resolutionScale` before the pack reads it.\n\n\
             A pack that wants smooth edges draws them itself, in a post pass: a spatial filter (FXAA, SMAA and the like) works on\n\
             `previous` as it is. A temporal pass cannot do what TAA does here, even though a kept resource and\n\
             `frame.previous_view_projection` give it the last frame: nothing moves the camera by a fraction of a texel from one\n\
-            frame to the next, so a still camera gives it the same picture twice and there is no sub-pixel detail to gather.\n\n\
+            frame to the next, so a still camera gives it the same picture twice and there is no sub-pixel detail to gather.\n\
+            `[frame] jitter` gives it that motion: TAA's offset, in `frame.jitter`.\n\n\
             A pack without `[[post]]` whose frame holds gamma light (not `blend = \"linear\"` on the float frame) gets the\n\
             player's FXAA or TAA: with `fxaa` or `taa` on, Horizon anti-aliases the world, FXAA at its size, in the frame's\n\
             encoding, before the pack's `[tonemap]` (or Horizon's curve) reads it. TAA jitters the world's projection by\n\
@@ -641,6 +721,9 @@ pub fn markdown() -> String {
          R-relative kept textures: an `output` takes its `scale`² (1, 0.25 or 0.0625), an R-relative kept texture its two\n  \
          versions at their size, `2 × scale² × bytes a texel / 8` (`rgba16float` at scale 0.5 takes 0.5, `r32uint` at\n  \
          scale 1 takes 1, `rgba32float` at scale 1 takes 4).\n\
+         - The device: each pass binds the earlier `output`s beside the frame's textures, so a device's sampled textures a\n  \
+         stage can refuse a chain the check passes (sixteen `output`s and the final pass take 23 where a device may give\n  \
+         16); the game then refuses the pack with the device's error.\n\
          - {} KiB per WGSL file, {} MiB per pack.\n\
          - Per stage: {MAX_EXPRESSIONS} naga expressions over all its functions, {MAX_TEXTURE_READS} texture reads (samples,\n  \
          gathers and loads, the prelude's included).\n\n\

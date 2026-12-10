@@ -1225,14 +1225,19 @@ pub fn list_head(note: impl Into<SharedString>) -> Div {
 }
 
 /// A link in a line of text (`font-medium text-white underline-offset-4 hover:underline`).
-pub fn link(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
+pub fn link(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    t: &Theme,
+) -> Stateful<Div> {
+    let d = div()
         .id(id.into())
         .font_weight(FontWeight::MEDIUM)
         .text_color(white(ink::FULL))
         .cursor_pointer()
         .hover(|s| s.underline())
-        .child(label.into())
+        .child(label.into());
+    keyboard(d, t)
 }
 
 /// A field (`WIDE_FIELD`): 44 px, round at 12, white at 7 %, 11 % with the focus, 14 px. Red at
@@ -1278,6 +1283,16 @@ pub fn toggle(
     on_accent: u32,
     t: &Theme,
 ) -> Stateful<Div> {
+    keyboard(toggle_face(id, on, accent, on_accent), t)
+}
+
+/// The switch without a tab stop, for use inside a focusable label.
+pub(super) fn toggle_face(
+    id: impl Into<SharedString>,
+    on: bool,
+    accent: u32,
+    on_accent: u32,
+) -> Stateful<Div> {
     let id = id.into();
     let knob = div()
         .absolute()
@@ -1286,23 +1301,20 @@ pub fn toggle(
         .rounded_full()
         .bg(if on { color(on_accent) } else { white(0.7) });
     let knob = crate::motion::knob(&id, on, knob, 4., 16.);
-    keyboard(
-        div()
-            .id(id)
-            .relative()
-            .flex_none()
-            .w(px(40.))
-            .h(px(24.))
-            .rounded_full()
-            .bg(if on {
-                color(accent)
-            } else {
-                white(fill::BUTTON_HOVER)
-            })
-            .cursor_pointer()
-            .child(knob),
-        t,
-    )
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .w(px(40.))
+        .h(px(24.))
+        .rounded_full()
+        .bg(if on {
+            color(accent)
+        } else {
+            white(fill::BUTTON_HOVER)
+        })
+        .cursor_pointer()
+        .child(knob)
 }
 
 /// The generic [`button`](crate::button) in the glass look, 36 px: `Primary` is the mockup's

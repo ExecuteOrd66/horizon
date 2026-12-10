@@ -2,24 +2,25 @@
 //! banner item to the block when placed and back to the dropped item when
 //! broken (`copy_components` in the banner loot tables).
 use super::{Game, maps::MapBanner};
-use horizon_client::{
-    banner::{self, BannerLayer},
-    containers::BlockEntity,
-};
-use horizon_core::nbt::Tag;
+use horizon_client::{banner, containers::BlockEntity};
 
 #[cfg(test)]
 #[path = "tests/banner_nbt_tests.rs"]
 mod banner_nbt_tests;
 
 impl Game<'_> {
-    /// The pattern textures and tints of the banner at `pos`, bottom first.
-    pub(super) fn banner_layers_at(&self, pos: [i32; 3]) -> Vec<(String, u32)> {
+    /// Visits the pattern textures and tints of the banner at `pos`, bottom first,
+    /// without per-frame `Vec` or `String` allocations for registered patterns.
+    pub(super) fn visit_banner_layers_at(&self, pos: [i32; 3], visit: &mut dyn FnMut(&str, u32)) {
         let Some(BlockEntity::Banner(b)) = self.world.block_entities.get(&(pos[0], pos[1], pos[2]))
         else {
-            return Vec::new();
+            return;
         };
-        layer_textures(&self.stations().banners, &b.layers)
+        let banners = &self.stations().banners;
+        for layer in b.layers.iter().take(16) {
+            let texture = banners.layer_texture_cow(layer);
+            visit(&texture, banner::dye_rgb(&layer.color));
+        }
     }
     /// The banner at `pos` as a map marker source (`MapBanner.fromWorld`).
     pub(super) fn map_banner_at(&self, pos: [i32; 3]) -> Option<MapBanner> {
@@ -51,21 +52,7 @@ pub(super) fn map_banner(
     Some(MapBanner {
         pos,
         color: color.to_owned(),
-        // `MapBanner.fromWorld` keeps the component; the marker shows its text.
-        name: banner.name.as_ref().map(|name| match name {
-            Tag::String(text) => text.to_string_lossy(),
-            component => horizon_client::component::name_text(component).plain(),
-        }),
+        // `MapBanner.fromWorld` keeps the component (`getCustomName`).
+        name: banner.name.clone(),
     })
-}
-
-/// Texture names and tints of banner layers (`Sheets.getBannerSprite`).
-pub(super) fn layer_textures(
-    banners: &banner::Banners,
-    layers: &[BannerLayer],
-) -> Vec<(String, u32)> {
-    layers
-        .iter()
-        .map(|l| (banners.layer_texture(l), banner::dye_rgb(&l.color)))
-        .collect()
 }

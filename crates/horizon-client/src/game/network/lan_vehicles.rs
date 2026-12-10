@@ -11,7 +11,8 @@
 //! is teleported where the player lands (`ServerPlayer.dismountTo`).
 use super::{Dim, Game, Keys, lan::LanHost, minecarts::SEAT};
 use horizon_client::collisions::SceneCollisions;
-use horizon_client::lan::hub::no_blocks_in;
+use horizon_client::lan::guest::Guest;
+use horizon_client::lan::hub::{VehicleEffect, no_blocks_in};
 use horizon_client::mobs::equine;
 use horizon_core::geometry::{Aabb, Axis, Vec3};
 use horizon_protocol::{
@@ -145,7 +146,7 @@ impl Game<'_> {
         }
     }
 
-    /// The box of a boat, minecart, armor stand, item frame or painting, and
+    /// The box of a pickable non-mob object, and
     /// the point an interact packet's location is measured from (the
     /// client's `remote_object_hit` uses the same points).
     pub(super) fn object_target(&self, id: i32) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
@@ -156,6 +157,14 @@ impl Game<'_> {
             return Some((lo, hi, at(i.position)));
         }
         let id = u32::try_from(id).ok()?;
+        // The level's own `minecraft:interaction`: on a server this game holds the
+        // entity itself, with the width and height it was summoned with.
+        if let Some(o) = self.others.iter().find(|o| o.id == id)
+            && let Some(state) = o.interaction
+        {
+            let (lo, hi) = corners(state.bounds(o.position));
+            return Some((lo, hi, at(o.position)));
+        }
         if let Some(b) = self.boats.iter().find(|b| b.id == id) {
             let (lo, hi) = corners(b.bounds());
             return Some((lo, hi, at(b.position)));
@@ -163,6 +172,10 @@ impl Game<'_> {
         if let Some(c) = self.carts.iter().find(|c| c.id == id) {
             let (lo, hi) = corners(c.bounds());
             return Some((lo, hi, at(c.position)));
+        }
+        if let Some(tnt) = self.tnts.iter().find(|tnt| tnt.id == id) {
+            let (lo, hi) = corners(tnt.bounds());
+            return Some((lo, hi, at(tnt.position)));
         }
         if let Some(a) = self.armor_stands.iter().find(|a| a.id == id) {
             let (lo, hi) = corners(a.bounds());
@@ -192,15 +205,38 @@ impl Game<'_> {
         })
     }
 
+    /// Returns the live vehicle for guest `conn`, checking suspended outer turns in `lan_outer_ridings`.
+    pub(super) fn guest_current_vehicle(&self, conn: u32) -> Option<u32> {
+        if let Some(pos) = self.lan_guest_swaps.iter().position(|&c| c == conn) {
+            if pos + 1 < self.lan_outer_ridings.len() {
+                return self.lan_outer_ridings[pos + 1];
+            } else if Some(conn) == self.lan_acting {
+                return self.riding;
+            }
+        }
+        self.lan.as_ref()?.hub.guest(conn)?.vehicle
+    }
+
+    /// Returns the live vehicle for the host.
+    pub(super) fn host_current_vehicle(&self) -> Option<u32> {
+        if self.lan_acting.is_some() {
+            self.lan_outer_ridings.first().copied().flatten()
+        } else {
+            self.riding
+        }
+    }
+
     /// Whether a server player other than the one acting rides `vehicle`
     /// (`Entity.canAddPassenger`: a boat or minecart seats one player here).
     pub(super) fn ridden_by_guest(&self, vehicle: u32) -> bool {
-        self.lan.as_ref().is_some_and(|h| {
-            h.hub
-                .guests
-                .iter()
-                .any(|g| Some(g.conn) != self.lan_acting && g.vehicle == Some(vehicle))
-        })
+        let other_guest = self.lan.as_ref().is_some_and(|h| {
+            h.hub.guests.iter().any(|g| {
+                Some(g.conn) != self.lan_acting
+                    && self.guest_current_vehicle(g.conn) == Some(vehicle)
+            })
+        });
+        let host_rides = self.lan_acting.is_some() && self.host_current_vehicle() == Some(vehicle);
+        other_guest || host_rides
     }
     /// Whether a server player rides `vehicle` (`Entity.isPassenger`: a
     /// passenger does not use a portal on its own, the vehicle carries it
@@ -232,6 +268,8 @@ impl Game<'_> {
         }
         let (keys, dead) = (input_keys(g.input), g.dead || g.health <= 0.0);
         let boat = self.boats.iter().position(|b| b.id == vehicle);
+        // Choose the seat before swapping this guest into the window player's slot.
+        let boat_seat = usize::from(boat.is_some() && !self.guest_controls_vehicle(conn, vehicle));
         let cart = self.carts.iter().any(|c| c.id == vehicle);
         let mount = self.mobs.iter().any(|m| m.id == vehicle);
         let cushion = self.cushions.iter().any(|c| c.id == vehicle);
@@ -296,7 +334,7 @@ impl Game<'_> {
                     game.dismount(i);
                     return None;
                 }
-                let p = game.player_boat_seat(i);
+                let p = game.boat_seat(i, boat_seat);
                 return Some([p.x, p.y, p.z]);
             }
             // The minecart moves with the rider's input, and lets it out when
@@ -320,24 +358,46 @@ impl Game<'_> {
         }
     }
 
+    /// The maximum passenger capacity of `vehicle`.
+    pub(super) fn vehicle_capacity(&self, vehicle: u32) -> usize {
+        if let Some(b) = self.boats.iter().find(|b| b.id == vehicle) {
+            if b.chest { 1 } else { 2 }
+        } else if let Some(m) = self.mobs.iter().find(|m| m.id == vehicle) {
+            Self::mount_capacity(m.species())
+        } else {
+            1
+        }
+    }
+
     /// After an interaction: a player that got into a vehicle sits in it,
     /// and its last good vehicle position is where the vehicle is.
     pub(super) fn guest_boarded(&mut self, conn: u32, before: Option<u32>) {
-        let Some(host) = self.lan.as_mut() else {
-            return;
-        };
-        let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
-            return;
-        };
-        let Some(vehicle) = host.hub.guests[gi].vehicle else {
+        let Some((gi, vehicle)) = self.lan.as_ref().and_then(|host| {
+            let gi = host.hub.guests.iter().position(|g| g.conn == conn)?;
+            let vehicle = host.hub.guests[gi].vehicle?;
+            Some((gi, vehicle))
+        }) else {
             return;
         };
         if before == Some(vehicle) {
             return;
         }
-        // The host in the window rides it already.
-        if self.riding == Some(vehicle) {
-            {
+        let capacity = self.vehicle_capacity(vehicle);
+        let host_riders = usize::from(self.host_current_vehicle() == Some(vehicle));
+        let guest_riders = self.lan.as_ref().map_or(0, |host| {
+            host.hub
+                .guests
+                .iter()
+                .filter(|g| self.guest_current_vehicle(g.conn) == Some(vehicle))
+                .count()
+        });
+        let mob_riders = self
+            .mobs
+            .iter()
+            .filter(|m| m.extra.mount == Some(vehicle) && !m.removed && m.alive())
+            .count();
+        if host_riders + guest_riders + mob_riders > capacity {
+            if let Some(host) = self.lan.as_mut() {
                 let value = before;
                 host.hub.guests.update(gi, |guest| guest.vehicle = value);
             }
@@ -347,7 +407,10 @@ impl Game<'_> {
             .boats
             .iter()
             .position(|b| b.id == vehicle)
-            .map(|i| (self.boats[i].position, self.player_boat_seat(i)))
+            .map(|i| {
+                let seat = usize::from(!self.guest_controls_vehicle(conn, vehicle));
+                (self.boats[i].position, self.boat_seat(i, seat))
+            })
             .or_else(|| {
                 self.carts
                     .iter()
@@ -436,8 +499,9 @@ impl Game<'_> {
             };
             host.hub.send_to(conn, &C::MoveVehicle(packet));
         };
-        // Only a boat, and a horse its rider's client moves, are driven by
-        // their rider (getControllingPassenger); a minecart that is elsewhere
+        // Only a boat, and a mount its rider's client moves (a horse, a
+        // harnessed happy ghast, a saddled nautilus), are driven by their
+        // rider (getControllingPassenger); a minecart that is elsewhere
         // on the client is put back.
         let boat = vehicle.and_then(|v| self.boats.iter().position(|b| b.id == v));
         let mount = vehicle.and_then(|v| {
@@ -460,7 +524,8 @@ impl Game<'_> {
             )
         } else if let Some(i) = mount {
             let m = &self.mobs[i];
-            let step = m.kind.step_height as f32;
+            // `maxUpStep`: its rider controls it, so at least 1.
+            let step = m.max_up_step(&self.motion.attributes);
             (
                 m.id,
                 m.position,
@@ -541,6 +606,18 @@ impl Game<'_> {
         let free_after = scene
             .unobstructed(moved_box.deflate(Vec3::new(1.0E-5, 1.0E-5, 1.0E-5)))
             .unwrap_or(true);
+        // Entity.move's applyMovementEmissionAndPlaySound runs on the server,
+        // before the checks: a living mount's hoof steps, gallops and swim
+        // strokes go from here to every player in range, its rider too, and
+        // its step game event to the sculk around (#20784). A move put back
+        // below has already stepped.
+        if let Some(i) = mount {
+            let mut m = self.mobs[i].clone();
+            let mut steps = Vec::new();
+            m.client_moved_emission(&self.mob_world_base(&[]), old, wanted, resolved, &mut steps);
+            self.mobs[i] = m;
+            let _ = self.handle_mob_events(steps);
+        }
         // Entity.move in `vehicle.move`, before the checks: a long move through
         // water or a reset block resets the fall, which a move put back keeps
         // (`absSnapTo` restores only the position).
@@ -562,9 +639,15 @@ impl Game<'_> {
         // clientVehicleIsFloating: the move didn't go down a step, the vehicle hadn't come down onto
         // something on its last move (`verticalCollisionBelow` before this one), and nothing but air is
         // around its box grown by 0.0625 and stretched 0.55 down (water holds a boat up). A flying or
-        // no-gravity mount, and a server that allows flight, never float.
-        let (gravity, no_gravity) = match mount {
-            Some(i) => (0.08, self.mobs[i].no_gravity),
+        // no-gravity mount, and a server that allows flight, never float: an adult happy ghast is a
+        // flying vehicle (`HappyGhast.isFlyingVehicle`).
+        let (gravity, never_floats) = match mount {
+            Some(i) => {
+                let m = &self.mobs[i];
+                let flying =
+                    m.species() == horizon_client::mobs::Species::HappyGhast && !m.is_baby();
+                (0.08, m.no_gravity || flying)
+            }
             None => (0.04, false),
         };
         let around = moved_box
@@ -588,8 +671,15 @@ impl Game<'_> {
                 wanted.y < 0.0 && resolved.y != wanted.y,
             );
             g.vehicle_floating =
-                wanted.y >= -0.03125 && !rested && !allow_flight && !no_gravity && no_blocks;
+                wanted.y >= -0.03125 && !rested && !allow_flight && !never_floats && no_blocks;
             g.vehicle_gravity = gravity;
+            // handleMoveVehicle's `handlePlayerKnownMovement(clientDeltaMovement)`:
+            // a rider sends no position of its own, so the move it gave its vehicle
+            // is the player's known movement (ServerPlayer.getKnownSpeed), which a
+            // spear charge reads as the speed it stabs with. `ClientTickEnd` keeps
+            // it for the tick like any other move.
+            g.known_movement = [target.x - old.x, target.y - old.y, target.z - old.z];
+            g.movement_this_tick = true;
         });
         if let Some(i) = mount {
             let mut m = self.mobs[i].clone();
@@ -678,6 +768,7 @@ impl Game<'_> {
             b.yaw = p.yaw;
             b.on_ground = p.on_ground;
         });
+        self.record_boat_end_portal_contact(id, old, reached, target, moved_box);
         // handleMoveVehicle's `vehicle.move` counts the fall
         // (AbstractBoat.checkFallDamage); the server's baseTick resets it in
         // water (updateFluidInteraction), which this boat's skipped tick
@@ -710,18 +801,11 @@ impl Game<'_> {
     /// window player sits first when it rides; of the server's players it is
     /// the one that got in first.
     pub(super) fn guest_controls_vehicle(&self, conn: u32, vehicle: u32) -> bool {
-        let Some(host) = self.lan.as_ref() else {
-            return false;
-        };
-        if self.riding == Some(vehicle) {
-            return false;
-        }
-        host.hub
-            .guests
-            .iter()
-            .filter(|g| g.vehicle == Some(vehicle))
-            .min_by_key(|g| g.vehicle_order)
-            .is_some_and(|g| g.conn == conn)
+        self.riding != Some(vehicle)
+            && self
+                .lan
+                .as_ref()
+                .is_some_and(|host| vehicle_driver(&host.hub.guests, vehicle) == Some(conn))
     }
 
     /// `handlePaddleBoat`: the paddles of the boat the player controls
@@ -749,6 +833,42 @@ impl Game<'_> {
     }
 }
 
+/// `Entity.getControllingPassenger` of a vehicle a server player rides: a
+/// boat has two seats, and only its first player passenger drives it. The
+/// window player sits first when it rides — `guest_boarded` keeps a guest off
+/// a vehicle the window player rides — and of the server's players it is the
+/// one that got in first.
+pub(super) fn vehicle_driver(guests: &[Guest], vehicle: u32) -> Option<u32> {
+    guests
+        .iter()
+        .filter(|g| g.vehicle == Some(vehicle))
+        .min_by_key(|g| g.vehicle_order)
+        .map(|g| g.conn)
+}
+
+/// `ServerPlayer.getKnownMovement` of a rider whose vehicle one of the
+/// window's players drives: that driver's move (`Entity.getKnownSpeed`), the
+/// move its client sent for the vehicle (`handleMoveVehicle` →
+/// `handlePlayerKnownMovement`). `None` when `conn` is that driver itself, or
+/// rides nothing: then its own move is its known movement.
+///
+/// What [`vehicle_driver`] counts is the first of the server's players on the
+/// vehicle, which vanilla's `Entity.getControllingPassenger` is not whenever
+/// it hands no player the reins: a minecart (`AbstractMinecart` has none), a
+/// pig or a strider whose rider holds no carrot on a stick
+/// (`Pig.getControllingPassenger`, `Strider.getControllingPassenger`), a mount
+/// nobody saddled or anything else a `/ride` puts a player on. Vanilla reads
+/// `Entity.getKnownSpeed`'s own `lastKnownSpeed` there, the vehicle's move per
+/// tick, which the caller has to find: `Game::known_player_movement` reads a
+/// mob's with `Game::mob_speed` and keeps no source for a boat or a minecart
+/// yet. The caller must check that a player actually controls the vehicle
+/// before borrowing the first guest's client movement.
+pub(super) fn ridden_known_movement(guests: &[Guest], conn: u32, vehicle: u32) -> Option<Vec3> {
+    let driver = vehicle_driver(guests, vehicle).filter(|&driver| driver != conn)?;
+    let [x, y, z] = guests.iter().find(|g| g.conn == driver)?.known_movement;
+    Some(Vec3::new(x, y, z))
+}
+
 /// `ServerGamePacketListenerImpl.containsInvalidValues(DDDFF)`: a NaN coordinate or a rotation
 /// that is not finite. An infinite coordinate is valid there: `handleMoveVehicle` clamps it and
 /// goes on with the usual checks, so it does not disconnect.
@@ -756,11 +876,50 @@ fn contains_invalid_values([x, y, z]: [f64; 3], yaw: f32, pitch: f32) -> bool {
     x.is_nan() || y.is_nan() || z.is_nan() || !yaw.is_finite() || !pitch.is_finite()
 }
 
+/// A mob's effects as its riders' clients are told them (`ClientboundUpdateMobEffectPacket`).
+fn vehicle_effects(m: &horizon_client::mobs::Mob) -> Vec<VehicleEffect> {
+    (m.extra.effects.iter())
+        .map(|e| VehicleEffect {
+            id: e.id,
+            amplifier: e.amplifier,
+            duration: e.duration,
+            flags: i8::from(m.extra.ambient_effects.contains(&e.id))
+                | i8::from(!m.extra.hidden_effects.contains(&e.id)) << 1
+                | i8::from(e.show_icon) << 2,
+        })
+        .collect()
+}
+
+impl Game<'_> {
+    /// `ServerPlayer.startRiding` / `removeVehicle` and `LivingEntity.sendEffectToPassengers`
+    /// for the players in this level: each one's client learns the effects of the mob it rides,
+    /// which its copy of that mob moves by.
+    pub(super) fn lan_vehicle_effects(&mut self) {
+        let Some(host) = self.lan.as_mut() else {
+            return;
+        };
+        for i in 0..host.hub.guests.len() {
+            let g = &host.hub.guests[i];
+            if !host.hub.here(g) {
+                continue;
+            }
+            let ridden = g.vehicle.and_then(|id| {
+                let m = self.mob_index.get(&self.mobs, id)?;
+                (!m.removed).then(|| (id, vehicle_effects(m)))
+            });
+            host.hub
+                .sync_vehicle_effects(i, ridden.as_ref().map(|(id, e)| (*id, e.as_slice())));
+        }
+    }
+}
+
 #[cfg(test)]
 mod controller_tests {
+    use super::{ridden_known_movement, vehicle_driver};
     use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use horizon_client::chunk::Chunk;
     use horizon_client::lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig};
+    use horizon_core::geometry::Vec3;
     use horizon_core::position::ChunkPos;
     use horizon_protocol::packets::{configuration::ClientInformation, play};
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
@@ -800,6 +959,188 @@ mod controller_tests {
         (g, rx)
     }
 
+    /// `ServerPlayer.getKnownMovement` of a rider that is not at the reins: it
+    /// takes the vehicle's (`Entity.getKnownSpeed`), the move its controlling
+    /// passenger's client sent for it (`handleMoveVehicle` →
+    /// `handlePlayerKnownMovement`). A rider sends no position of its own, so
+    /// the second seat of a boat has nothing of its own to carry: a spear
+    /// charge there reads the boat's speed, as the driver's does (#17092).
+    #[test]
+    fn a_passenger_that_does_not_drive_takes_its_vehicles_move() {
+        let (mut passenger, _) = guest_with_packets(2, 21);
+        let (mut driver, _) = guest_with_packets(3, 22);
+        (driver.vehicle, driver.vehicle_order) = (Some(7), 1);
+        (passenger.vehicle, passenger.vehicle_order) = (Some(7), 2);
+        driver.known_movement = [0.3, 0.0, 0.0];
+        assert_eq!(
+            passenger.known_movement, [0.0; 3],
+            "a rider that drives nothing sent no move of its own"
+        );
+        let guests = [passenger, driver];
+        assert_eq!(
+            vehicle_driver(&guests, 7),
+            Some(3),
+            "the one that got in first drives it"
+        );
+        assert_eq!(
+            ridden_known_movement(&guests, 2, 7),
+            Some(Vec3::new(0.3, 0.0, 0.0)),
+            "the second seat carries the boat's move"
+        );
+        assert_eq!(
+            ridden_known_movement(&guests, 3, 7),
+            None,
+            "the driver's known movement is the one it sent"
+        );
+        assert_eq!(
+            ridden_known_movement(&guests, 2, 9),
+            None,
+            "a passenger of another vehicle takes nothing from it"
+        );
+    }
+
+    /// `Game::known_player_movement` of a guest on a mob: a ride vanilla hands
+    /// no player the reins of — no saddle, no carrot on a stick, whatever a
+    /// `/ride` puts a player on — takes the mount's own move of the tick
+    /// (`ServerPlayer.getKnownSpeed` → `Entity.getKnownSpeed` →
+    /// `Entity.lastKnownSpeed`), where the rider carries nothing of its own; a
+    /// ride it does steer keeps the move its client sent for the mount
+    /// (#17092). The game is built from the prepared vanilla data
+    /// `test_fixtures::vanilla` reads — `HORIZON_TEST_RESOURCES`, else the
+    /// checkout's `.local` — so it runs in the daily prepared-resource tier.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mount_nobody_steers_carries_its_rider_with_its_own_move() {
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION)
+            });
+        if !root.join("movement-properties.nbt").exists() {
+            return;
+        }
+        let settings = Settings::default();
+        let loaded = load_resources(
+            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+            Vec::new(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
+            crate::game::execution_role::ExecutionRole::IntegratedServer,
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.game_dir = Some(std::env::temp_dir().join(format!(
+            "horizon-unsaddled-mount-unit-{}",
+            std::process::id()
+        )));
+        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
+        let mut game = Game::new(
+            &loaded.resources,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                root.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        game.block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("summon minecraft:horse 4.5 200 4.5 {NoAI:1b,Tame:1b}"));
+        let horse = game.mobs[0].id;
+        // The move the horse made in the tick, `Entity.computeSpeed`'s
+        // `lastKnownSpeed`: from where it stood to where it stands now, a
+        // canter's 0.2 blocks a tick.
+        game.mobs[0].previous = Vec3::new(4.5, 200.0, 4.5);
+        game.mobs[0].position = Vec3::new(4.7, 200.0, 4.5);
+        game.lan_host(
+            super::super::lan::LanSettings {
+                port: 0,
+                guest_commands: true,
+                force_game_mode: false,
+            },
+            NetConfig {
+                announce: false,
+                ..NetConfig::loopback(0, "unsaddled-mount-test".into(), 3)
+            },
+            HubConfig {
+                default_game_mode: 0,
+                guest_commands: true,
+                force_game_mode: false,
+                hardcore: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                dimension: "minecraft:overworld".into(),
+                allow_flight: false,
+                seed: 0,
+                max_players: 3,
+                integrated: false,
+                levels: Default::default(),
+                level_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let mut host = game.lan.take().unwrap();
+        let (mut rider, _) = guest_with_packets(2, 21);
+        (rider.vehicle, rider.vehicle_order) = (Some(horse), 1);
+        // The move such a rider's client sends for its mount when it does
+        // steer it (`handleMoveVehicle`).
+        rider.known_movement = [0.3, 0.0, 0.0];
+        host.hub.guests.push(rider);
+        game.lan = Some(host);
+        // Nobody steers an unsaddled horse (`AbstractHorse.getControllingPassenger`
+        // is null), so the charge carries the horse's own move.
+        let seen = game.as_guest(2, |g| g.known_player_movement()).unwrap();
+        assert!(
+            (seen.x - 0.2).abs() < 1.0e-9 && seen.y == 0.0 && seen.z == 0.0,
+            "a mount nobody steers charges with its own move: {seen:?}"
+        );
+        // A second guest does not turn the first rider into a controlling
+        // passenger while the horse is still unsaddled.
+        let (mut passenger, _) = guest_with_packets(3, 22);
+        (passenger.vehicle, passenger.vehicle_order) = (Some(horse), 2);
+        game.lan.as_mut().unwrap().hub.guests.push(passenger);
+        let seen = game.as_guest(3, |g| g.known_player_movement()).unwrap();
+        assert!(
+            (seen.x - 0.2).abs() < 1.0e-9 && seen.y == 0.0 && seen.z == 0.0,
+            "the second passenger also takes the unsteered mount's own move: {seen:?}"
+        );
+        // Saddled, with its rider at the reins (`equine::controlled`): the move
+        // that rider's client sent, not the mount's.
+        game.mobs[0].extra.set_saddled(true);
+        game.mobs[0].rider = Some(horizon_client::mobs::equine::Rider {
+            client: true,
+            ..Default::default()
+        });
+        let seen = game.as_guest(2, |g| g.known_player_movement()).unwrap();
+        assert!(
+            (seen.x - 0.3).abs() < 1.0e-9 && seen.y == 0.0 && seen.z == 0.0,
+            "a rider at the reins charges with its own move: {seen:?}"
+        );
+        let seen = game.as_guest(3, |g| g.known_player_movement()).unwrap();
+        assert!(
+            (seen.x - 0.3).abs() < 1.0e-9 && seen.y == 0.0 && seen.z == 0.0,
+            "the second passenger takes the controlling rider's client move: {seen:?}"
+        );
+    }
+
     /// vanilla's `containsInvalidValues`: only a NaN coordinate or a non-finite rotation is invalid.
     #[test]
     fn only_a_nan_coordinate_or_a_non_finite_rotation_is_invalid() {
@@ -817,6 +1158,114 @@ mod controller_tests {
             assert!(invalid([0.0, 64.0, 0.0], bad, 0.0), "yaw {bad}");
             assert!(invalid([0.0, 64.0, 0.0], 0.0, bad), "pitch {bad}");
         }
+    }
+
+    /// `Game::known_player_movement` of a passenger that is not its vehicle's
+    /// controlling passenger: a spear charge in a boat's second seat carries
+    /// the boat's move (`ServerPlayer.getKnownMovement` →
+    /// `Entity.getKnownSpeed`), the one the driver's client sent, and not the
+    /// nothing a rider sends of its own (#17092). The game is built from the
+    /// prepared vanilla data `test_fixtures::vanilla` reads —
+    /// `HORIZON_TEST_RESOURCES`, else the checkout's `.local` — so it runs in
+    /// the daily prepared-resource tier.
+    #[test]
+    #[ignore = "daily"]
+    fn a_second_seats_charge_carries_the_boats_move() {
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION)
+            });
+        if !root.join("movement-properties.nbt").exists() {
+            return;
+        }
+        let settings = Settings::default();
+        let loaded = load_resources(
+            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+            Vec::new(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
+            crate::game::execution_role::ExecutionRole::IntegratedServer,
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.game_dir = Some(
+            std::env::temp_dir().join(format!("horizon-second-seat-unit-{}", std::process::id())),
+        );
+        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
+        let mut game = Game::new(
+            &loaded.resources,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                root.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        game.block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("summon minecraft:oak_boat 4.5 200 4.5"));
+        let boat = game.boats[0].id;
+        game.lan_host(
+            super::super::lan::LanSettings {
+                port: 0,
+                guest_commands: true,
+                force_game_mode: false,
+            },
+            NetConfig {
+                announce: false,
+                ..NetConfig::loopback(0, "second-seat-test".into(), 3)
+            },
+            HubConfig {
+                default_game_mode: 0,
+                guest_commands: true,
+                force_game_mode: false,
+                hardcore: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                dimension: "minecraft:overworld".into(),
+                allow_flight: false,
+                seed: 0,
+                max_players: 3,
+                integrated: false,
+                levels: Default::default(),
+                level_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let mut host = game.lan.take().unwrap();
+        let (mut passenger, _) = guest_with_packets(2, 21);
+        let (mut driver, _) = guest_with_packets(3, 22);
+        (passenger.vehicle, passenger.vehicle_order) = (Some(boat), 2);
+        (driver.vehicle, driver.vehicle_order) = (Some(boat), 1);
+        // What the driver's client sent for the boat (`handleMoveVehicle`).
+        driver.known_movement = [0.3, 0.0, 0.0];
+        host.hub.guests.push(passenger);
+        host.hub.guests.push(driver);
+        game.lan = Some(host);
+        let seen = game.as_guest(2, |g| g.known_player_movement()).unwrap();
+        assert!(
+            (seen.x - 0.3).abs() < 1.0e-9 && seen.y == 0.0 && seen.z == 0.0,
+            "the second seat charges with the boat's move: {seen:?}"
+        );
     }
 
     /// Two players in one boat: the one that got in first drives it
@@ -955,6 +1404,18 @@ mod controller_tests {
             (game.boats[0].position.x - (start.x + 0.3)).abs() < 1.0e-9,
             "the driver moves the boat: {:?}",
             game.boats[0].position
+        );
+        // `ServerPlayer.getKnownMovement` of the second seat: it does not
+        // drive the boat, so it takes the vehicle's (`Entity.getKnownSpeed`)
+        // — the move the driver's client sent. A rider sends no position of
+        // its own, and a spear charge reads this as the speed it stabs with
+        // (`KineticWeapon.getMotion`), so without it the second seat stabbed
+        // as if it stood still.
+        let seen = game.as_guest(2, |g| g.known_player_movement());
+        let [x, y, z] = seen.map(|m| [m.x, m.y, m.z]).unwrap();
+        assert!(
+            (x - 0.3).abs() < 1.0e-9 && y == 0.0 && z == 0.0,
+            "the second seat's charge carries the boat's move: {seen:?}"
         );
         // handleMoveVehicle's `vehicle.move` runs AbstractBoat.checkFallDamage:
         // a boat that lands on the ground (a fall loaded from its save, here)
@@ -1205,6 +1666,452 @@ mod controller_tests {
         assert_eq!(
             game.mobs[0].fall_distance, 0.0,
             "a move put back keeps the cobweb's reset"
+        );
+    }
+
+    /// handleMoveVehicle's `vehicle.move(PLAYER, ...)` runs
+    /// `Entity.applyMovementEmissionAndPlaySound` on the server for a horse
+    /// its guest's client moves: `AbstractHorse.playStepSound` plays there
+    /// and reaches every player, the rider too (#20784). A ridden horse's
+    /// first five steps are `entity.horse.step_wood` whatever it walks on.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guests_horse_steps_on_the_server() {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let settings = Settings::default();
+        let loaded = load_resources(
+            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+            Vec::new(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
+            crate::game::execution_role::ExecutionRole::IntegratedServer,
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.game_dir = Some(
+            std::env::temp_dir().join(format!("horizon-horse-steps-unit-{}", std::process::id())),
+        );
+        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
+        let mut game = Game::new(
+            &loaded.resources,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                root.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        game.build_registries();
+        game.set_allow_commands(true);
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap()
+            .0;
+        let mut chunk = Chunk::empty(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set(x, 199, z, stone);
+            }
+        }
+        game.world.chunks.insert((0, 0), Arc::new(chunk));
+        game.block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("summon minecraft:horse 1.5 200 4.5 {NoAI:1b,Tame:1b}"));
+        let horse = game.mobs[0].id;
+        game.mobs[0].extra.set_saddled(true);
+        game.mobs[0].on_ground = true;
+        game.mobs[0].rider = Some(horizon_client::mobs::equine::Rider {
+            client: true,
+            ..Default::default()
+        });
+        game.lan_host(
+            super::super::lan::LanSettings {
+                port: 0,
+                guest_commands: true,
+                force_game_mode: false,
+            },
+            NetConfig {
+                announce: false,
+                ..NetConfig::loopback(0, "horse-steps-test".into(), 3)
+            },
+            HubConfig {
+                default_game_mode: 0,
+                guest_commands: true,
+                force_game_mode: false,
+                hardcore: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                dimension: "minecraft:overworld".into(),
+                allow_flight: false,
+                seed: 0,
+                max_players: 3,
+                integrated: false,
+                levels: Default::default(),
+                level_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let (mut rider, _packets) = guest_with_packets(2, 21);
+        (rider.vehicle, rider.vehicle_order) = (Some(horse), 1);
+        game.lan.as_mut().unwrap().hub.guests.push(rider);
+        game.audio.heard.clear();
+        // Ten half-block moves east on the stone: 3 blocks of moveDist (×0.6).
+        for step in 1..=10 {
+            game.guest_move_vehicle(
+                2,
+                &play::MoveVehicleRequest {
+                    position: [1.5 + 0.5 * f64::from(step), 200.0, 4.5],
+                    yaw: -90.0,
+                    pitch: 0.0,
+                    on_ground: true,
+                },
+            );
+        }
+        assert_eq!(game.mobs[0].position.x, 6.5, "the guest moves the horse");
+        let steps = game
+            .audio
+            .heard
+            .get("minecraft:entity.horse.step_wood")
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            (2..=3).contains(&steps),
+            "the server plays the ridden horse's steps: {:?}",
+            game.audio.heard
+        );
+    }
+
+    /// handleMoveVehicle's `handlePlayerKnownMovement(clientDeltaMovement)`: the
+    /// move a rider gives its horse is that player's known movement
+    /// (`ServerPlayer.getKnownSpeed`), which a spear charge reads as the speed
+    /// it stabs with (`Player.stabAttack`'s `getMotion`): a rider sends no
+    /// position of its own, only the vehicle's. `handleClientTickEnd` keeps it
+    /// for that tick, and zeroes it without a move.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guests_horse_move_is_its_riders_known_movement() {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let settings = Settings::default();
+        let loaded = load_resources(
+            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+            Vec::new(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
+            crate::game::execution_role::ExecutionRole::IntegratedServer,
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.game_dir = Some(
+            std::env::temp_dir().join(format!("horizon-horse-move-unit-{}", std::process::id())),
+        );
+        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
+        let mut game = Game::new(
+            &loaded.resources,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                root.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        game.build_registries();
+        game.set_allow_commands(true);
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap()
+            .0;
+        let mut chunk = Chunk::empty(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set(x, 199, z, stone);
+            }
+        }
+        game.world.chunks.insert((0, 0), Arc::new(chunk));
+        game.block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("summon minecraft:horse 4.5 200 4.5 {NoAI:1b,Tame:1b}"));
+        let horse = game.mobs[0].id;
+        game.mobs[0].extra.set_saddled(true);
+        game.mobs[0].rider = Some(horizon_client::mobs::equine::Rider {
+            client: true,
+            ..Default::default()
+        });
+        game.lan_host(
+            super::super::lan::LanSettings {
+                port: 0,
+                guest_commands: true,
+                force_game_mode: false,
+            },
+            NetConfig {
+                announce: false,
+                ..NetConfig::loopback(0, "horse-move-test".into(), 3)
+            },
+            HubConfig {
+                default_game_mode: 0,
+                guest_commands: true,
+                force_game_mode: false,
+                hardcore: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                dimension: "minecraft:overworld".into(),
+                allow_flight: false,
+                seed: 0,
+                max_players: 3,
+                integrated: false,
+                levels: Default::default(),
+                level_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let mut host = game.lan.take().unwrap();
+        let (mut rider, _packets) = guest_with_packets(2, 21);
+        (rider.vehicle, rider.vehicle_order) = (Some(horse), 1);
+        host.hub.guests.push(rider);
+
+        let move_to = |x: f64| play::MoveVehicleRequest {
+            position: [x, 200.0, 4.5],
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+        };
+        // The rider's client sends its vehicle's move and its tick end in one
+        // client tick, and both go through the inbox: the hub hands the game the
+        // MoveVehicle and queues the tick-end reset behind it, so the game sets
+        // the rider's movement before the reset keeps it for the tick. Calling
+        // guest_move_vehicle directly would apply the move ahead of the drain and
+        // miss that order (#17206's review): the reset used to run inline before
+        // the queued move, leaving the flag set and a stale movement kept into the
+        // next tick.
+        host.hub.guests.update(0, |g| {
+            g.inbox.push_back(crate::lan::guest::InboxItem::Packet(
+                play::Serverbound::MoveVehicle(move_to(4.9)),
+                None,
+            ));
+            g.inbox.push_back(crate::lan::guest::InboxItem::Packet(
+                play::Serverbound::ClientTickEnd(horizon_protocol::packets::Empty),
+                None,
+            ));
+        });
+        game.lan = Some(host);
+        game.tick_lan_packets();
+        host = game.lan.take().unwrap();
+        assert_eq!(game.mobs[0].position.x, 4.9, "the guest moves the horse");
+        let moved = host.hub.guests[0].known_movement;
+        assert!(
+            (moved[0] - 0.4).abs() < 1.0e-9 && moved[1] == 0.0 && moved[2] == 0.0,
+            "the horse's move is its rider's known movement: {moved:?}"
+        );
+        assert!(
+            !host.hub.guests[0].movement_this_tick,
+            "the tick end cleared the flag after the queued move, not before it"
+        );
+        // The horse's own tick kept its position as the last one it had
+        // (`Entity.computeSpeed`'s last known position, which a mob that its
+        // rider's client moves never beats: `travelRidden` only stops it). Its
+        // rider's speed is still the move the client sent, so a spear charge
+        // on horseback carries the horse's speed instead of none.
+        game.mobs[0].previous = game.mobs[0].position;
+        game.lan = Some(host);
+        let seen = game.as_guest(2, |g| g.known_player_movement());
+        host = game.lan.take().unwrap();
+        assert_eq!(
+            seen.map(|m| [m.x, m.y, m.z]),
+            Some(moved),
+            "a spear charge on horseback carries the horse's speed"
+        );
+        // The next client tick: the level pass's packet gate opens again.
+        game.lan = Some(host);
+        game.tick_lan(false);
+        host = game.lan.take().unwrap();
+        // That tick has no move of either, so its tick end zeroes the movement
+        // the last tick kept. With the reset ahead of the queued move the flag
+        // stayed set, and this tick kept the stale move instead of zeroing it.
+        host.hub.guests.update(0, |g| {
+            g.inbox.push_back(crate::lan::guest::InboxItem::Packet(
+                play::Serverbound::ClientTickEnd(horizon_protocol::packets::Empty),
+                None,
+            ));
+        });
+        game.lan = Some(host);
+        game.tick_lan_packets();
+        host = game.lan.take().unwrap();
+        assert_eq!(
+            host.hub.guests[0].known_movement, [0.0; 3],
+            "a client tick with no move of either has none"
+        );
+        game.lan = Some(host);
+    }
+
+    /// #20756: a player is client-authoritative, so the rider's client moves a
+    /// harnessed adult happy ghast and a saddled nautilus
+    /// (`getControllingPassenger`, `travelRidden` without
+    /// `canSimulateMovement`) and `handleMoveVehicle` takes that move. The
+    /// ghast is a flying vehicle (`HappyGhast.isFlyingVehicle`): a move that
+    /// holds it in the air is not floating, so its rider is never kicked for
+    /// flying.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guest_moves_its_happy_ghast_and_its_nautilus() {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let settings = Settings::default();
+        let loaded = load_resources(
+            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+            Vec::new(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
+            crate::game::execution_role::ExecutionRole::IntegratedServer,
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.game_dir = Some(
+            std::env::temp_dir().join(format!("horizon-rider-move-unit-{}", std::process::id())),
+        );
+        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
+        let mut game = Game::new(
+            &loaded.resources,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                root.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        game.build_registries();
+        game.set_allow_commands(true);
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap()
+            .0;
+        let mut chunk = Chunk::empty(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set(x, 199, z, stone);
+            }
+        }
+        game.world.chunks.insert((0, 0), Arc::new(chunk));
+        game.block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        assert!(game.run_command("summon minecraft:happy_ghast 4.5 210 4.5 {NoAI:1b}"));
+        assert!(game.run_command("summon minecraft:nautilus 11.5 200 11.5 {NoAI:1b,Tame:1b}"));
+        let kind =
+            |game: &Game, id: &str| game.mobs.iter().position(|m| &*m.kind.id == id).unwrap();
+        let (g, n) = (
+            kind(&game, "minecraft:happy_ghast"),
+            kind(&game, "minecraft:nautilus"),
+        );
+        let (ghast, nautilus) = (game.mobs[g].id, game.mobs[n].id);
+        game.mobs[g]
+            .extra
+            .set_body(Some("minecraft:white_happy_ghast_harness".into()));
+        game.mobs[n].extra.set_saddled(true);
+        for m in &mut game.mobs {
+            m.rider = Some(horizon_client::mobs::equine::Rider {
+                client: true,
+                ..Default::default()
+            });
+        }
+        game.lan_host(
+            super::super::lan::LanSettings {
+                port: 0,
+                guest_commands: true,
+                force_game_mode: false,
+            },
+            NetConfig {
+                announce: false,
+                ..NetConfig::loopback(0, "rider-move-test".into(), 3)
+            },
+            HubConfig {
+                default_game_mode: 0,
+                guest_commands: true,
+                force_game_mode: false,
+                hardcore: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                dimension: "minecraft:overworld".into(),
+                allow_flight: false,
+                seed: 0,
+                max_players: 3,
+                integrated: false,
+                levels: Default::default(),
+                level_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        for (conn, vehicle) in [(2, ghast), (3, nautilus)] {
+            let mut rider = guest(conn, 20 + u128::from(conn));
+            (rider.vehicle, rider.vehicle_order) = (Some(vehicle), 1);
+            game.lan.as_mut().unwrap().hub.guests.push(rider);
+        }
+        let move_to = |[x, y, z]: [f64; 3], on_ground: bool| play::MoveVehicleRequest {
+            position: [x, y, z],
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground,
+        };
+        // The ghast hovers: its rider flies it up and along.
+        game.guest_move_vehicle(2, &move_to([4.9, 210.5, 4.5], false));
+        assert_eq!(
+            game.mobs[g].position,
+            Vec3::new(4.9, 210.5, 4.5),
+            "the guest moves the ghast"
+        );
+        let host = game.lan.as_ref().unwrap();
+        assert_eq!(
+            host.hub.guests[0].vehicle_good,
+            Some([4.9, 210.5, 4.5]),
+            "the ghast's move is its last good position"
+        );
+        assert!(
+            !host.hub.guests[0].vehicle_floating,
+            "a flying vehicle never floats"
+        );
+        game.guest_move_vehicle(3, &move_to([11.9, 200.0, 11.5], true));
+        assert_eq!(
+            game.mobs[n].position,
+            Vec3::new(11.9, 200.0, 11.5),
+            "the guest moves the nautilus"
         );
     }
 }

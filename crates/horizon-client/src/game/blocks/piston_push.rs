@@ -885,18 +885,29 @@ impl Game<'_> {
                         .is_some_and(|m| pos.is_some() && m.ground.supporting_block == pos),
                 })
             }
-            MoveWho::Entity(handle) => with_entity!(self, handle, entity => {
-                if !entity.is_alive() || entity.get_piston_push_reaction() == IgnoreEntity {
-                    return None;
-                }
-                Some(Body {
-                    bounds: Entity::bounds(entity),
-                    position: entity.position(),
-                    on_ground: entity.on_ground(),
-                    step_height: entity.get_step_height(),
-                    supported: pos.is_some_and(|pos| entity.is_supported_by(pos)),
+            MoveWho::Entity(handle) => {
+                // A mob's `maxUpStep` reads its attribute map, which the
+                // entity trait has no catalog for.
+                let mob_step = match handle {
+                    EntityHandle::Mob(i) => self
+                        .mobs
+                        .get(i)
+                        .map(|m| m.max_up_step(&self.motion.attributes)),
+                    _ => None,
+                };
+                with_entity!(self, handle, entity => {
+                    if !entity.is_alive() || entity.get_piston_push_reaction() == IgnoreEntity {
+                        return None;
+                    }
+                    Some(Body {
+                        bounds: Entity::bounds(entity),
+                        position: entity.position(),
+                        on_ground: entity.on_ground(),
+                        step_height: mob_step.unwrap_or_else(|| entity.get_step_height()),
+                        supported: pos.is_some_and(|pos| entity.is_supported_by(pos)),
+                    })
                 })
-            }),
+            }
         }
     }
 
@@ -956,6 +967,10 @@ impl Game<'_> {
             }
             _ => None,
         };
+        // An armor stand: the same, through its own move's multiplier step.
+        if let MoveWho::Entity(EntityHandle::ArmorStand(i)) = target {
+            self.armor_stands[i].unstick(limited, MoverType::Piston);
+        }
         // Primed TNT: a `PISTON` move uses up a pending stuck multiplier
         // without scaling the push, and powder snow reads its fall.
         let tnt = match target {
@@ -1999,7 +2014,7 @@ mod h255_mob_piston_ground_tests {
         let (bounds, at, step, ground) = (
             m.bounds(),
             [m.position.x, m.position.z],
-            m.kind.step_height as f32,
+            m.max_up_step(&game.motion.attributes),
             m.on_ground,
         );
         // Mob owns its actual piston budget; the map is for other entity kinds.
@@ -2014,6 +2029,43 @@ mod h255_mob_piston_ground_tests {
             &mut std::collections::HashMap::new(),
             &mut Vec::new(),
         );
+    }
+    /// `Entity.move(PISTON, …)` of a stand a cobweb holds: the push is not scaled, but it
+    /// uses up the multiplier and stops the stand, so its next own move is free.
+    #[test]
+    #[ignore = "daily"]
+    fn a_piston_push_of_a_stuck_stand_is_whole_and_clears_the_multiplier() {
+        with_game(|game| {
+            assert!(game.run_command("summon armor_stand 8.5 202 4.5 {Motion:[0d,0d,0d]}"));
+            let web = Vec3::new(0.25, f64::from(0.05_f32), 0.25);
+            let stand = &mut game.armor_stands[0];
+            stand.stuck = web;
+            stand.velocity = Vec3::new(0.1, 0.0, 0.0);
+            let (bounds, at, ground) = (
+                stand.bounds(),
+                [stand.position.x, stand.position.z],
+                stand.on_ground,
+            );
+            game.move_pushed(
+                MoveWho::Entity(EntityHandle::ArmorStand(0)),
+                bounds,
+                at,
+                0.0,
+                ground,
+                Vec3::new(0.3, 0.0, 0.0),
+                Direction::East,
+                &mut std::collections::HashMap::new(),
+                &mut Vec::new(),
+            );
+            let stand = &game.armor_stands[0];
+            assert!(
+                (stand.position.x - 8.8).abs() < 1.0e-9,
+                "the whole push: x {}",
+                stand.position.x
+            );
+            assert_eq!(stand.stuck, Vec3::ZERO, "the push used the multiplier");
+            assert_eq!(stand.velocity, Vec3::ZERO, "and stopped the stand");
+        });
     }
     /// `AbstractArrow.move` after a push the collisions cut to nothing: a stuck
     /// arrow with nothing within 0.06 of it starts falling all the same.
@@ -2433,5 +2485,69 @@ mod lid_push_tests {
                 "a box's lid moves the stand"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod idle_pass_tests {
+    use super::h255_mob_piston_ground_tests::with_game;
+
+    /// What the moving pistons and the blocks of a piston's row look like after each of 14 ticks of a piston that
+    /// is powered on tick 2 and unpowered on tick 8, with the level pass of `tick_moving_pistons` skipped while no
+    /// piston moves (`full` false) or always built (`full` true). Each run has a thread of its own, so its game
+    /// directory is its own.
+    fn run(full: bool) -> Vec<String> {
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            with_game(|game| {
+                for cmd in [
+                    "gamerule spawn_mobs false",
+                    "gamerule random_tick_speed 0",
+                    "gamerule advance_time false",
+                    "setblock 3 201 4 piston[facing=east]",
+                    "setblock 4 201 4 stone",
+                ] {
+                    assert!(game.run_command(cmd), "{cmd}");
+                }
+                for tick in 0..14 {
+                    match tick {
+                        2 => assert!(game.run_command("setblock 3 201 5 redstone_block")),
+                        8 => assert!(game.run_command("setblock 3 201 5 air")),
+                        _ => {}
+                    }
+                    game.world.game_time += 1;
+                    game.update_chunk_tickets();
+                    game.tick_blocks().unwrap();
+                    if full {
+                        game.tick_moving_pistons_full().unwrap();
+                    } else {
+                        game.tick_moving_pistons().unwrap();
+                    }
+                    let moving: Vec<_> = game
+                        .block_ticks
+                        .moving_pistons
+                        .iter()
+                        .map(|(p, m)| (p.x, p.y, p.z, m.progress.to_bits()))
+                        .collect();
+                    let row: Vec<_> = (3..=6).map(|x| game.world.block(x, 201, 4)).collect();
+                    seen.push(format!("moving {moving:?} row {row:?}"));
+                }
+            });
+            seen
+        })
+        .join()
+        .unwrap()
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_level_pass_skipped_for_idle_pistons_leaves_what_the_full_pass_leaves() {
+        let skipped = run(false);
+        assert_eq!(skipped, run(true));
+        assert!(skipped[0].contains("moving []"), "{}", skipped[0]);
+        assert!(
+            skipped.iter().any(|tick| tick.contains("moving [(")),
+            "the piston moved"
+        );
     }
 }

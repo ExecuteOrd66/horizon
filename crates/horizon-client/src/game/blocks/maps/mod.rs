@@ -29,14 +29,16 @@ pub(super) enum Key {
     Frame(i32),
 }
 /// A decoration (`MapDecoration`): sprite, map position (-128..127, half
-/// pixels), rotation (0..15) and name, filed under its key.
+/// pixels), rotation (0..15) and name, filed under its key. The name is the
+/// `Component` as NBT (`ComponentSerialization.CODEC`): its style and parts
+/// reach the packet and the drawn label.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Decoration {
     pub sprite: &'static str,
     pub x: i8,
     pub y: i8,
     pub rot: u8,
-    pub name: Option<String>,
+    pub name: Option<Tag>,
     pub key: Key,
 }
 
@@ -46,24 +48,32 @@ pub(super) struct MapBanner {
     pub pos: [i32; 3],
     /// `DyeColor.getName` of the banner's base colour.
     pub color: String,
-    pub name: Option<String>,
+    /// The banner's custom name, the `Component` as NBT: a string tag for a
+    /// plain literal, a compound or list for a styled, translatable or
+    /// multi-part one.
+    pub name: Option<Tag>,
 }
 impl MapBanner {
     /// `MapBanner.getDecoration`: the marker of the banner's colour.
     fn sprite(&self) -> &'static str {
         decoration_sprite(&format!("banner_{}", self.color)).unwrap_or(BANNER_WHITE)
     }
-    /// `MapBanner.CODEC`.
+    /// `MapBanner.CODEC`: the name is written back as the component it is.
     fn to_nbt(&self) -> Tag {
         let mut entries = vec![
             ("pos", Tag::IntArray(self.pos.to_vec())),
             ("color", Tag::String(self.color.as_str().into())),
         ];
         if let Some(name) = &self.name {
-            entries.push(("name", Tag::String(name.as_str().into())));
+            entries.push(("name", name.clone()));
         }
         Tag::compound(entries)
     }
+    /// `MapBanner.CODEC`: `name` is `ComponentSerialization.CODEC` read with
+    /// `lenientOptionalFieldOf`, so a string, a compound or a non-empty list
+    /// is a name and anything else is none. It is read as the banner's own
+    /// name is (`block_entity_nbt::component`), so an unstyled `{text: ...}`
+    /// is the same name as the string the banner holds and the marker stays.
     fn from_nbt(tag: &Tag) -> Option<Self> {
         // DyeColor.CODEC is read leniently: white when missing or unknown.
         let color = horizon_client::save::text(tag.get("color"))
@@ -72,8 +82,21 @@ impl MapBanner {
         Some(Self {
             pos: block_pos(tag.get("pos"))?,
             color,
-            name: horizon_client::save::text(tag.get("name")),
+            name: tag
+                .get("name")
+                .filter(|name| is_component(name))
+                .and_then(horizon_client::block_entity_nbt::component),
         })
+    }
+}
+/// Whether `tag` has the shape `ComponentSerialization.CODEC` decodes: a
+/// string, a compound, or a non-empty list (the first part with the rest as
+/// its siblings).
+fn is_component(tag: &Tag) -> bool {
+    match tag {
+        Tag::String(_) | Tag::Compound(_) => true,
+        Tag::List(parts) => !parts.is_empty(),
+        _ => false,
     }
 }
 /// `MapFrame`: an item frame a map hangs in, as `frames` saves it.
@@ -198,6 +221,10 @@ pub(super) struct MapData {
     dirty: bool,
     texture_dirty: bool,
 }
+/// Narrow to `i32`, clipping at its ends.
+fn clip_i32(v: i64) -> i32 {
+    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
 impl MapData {
     /// `MapItemSavedData.createFresh`: centred on the scale's grid cell.
     pub(super) fn fresh(x: f64, z: f64, scale: u8, dimension: &str) -> Self {
@@ -217,6 +244,14 @@ impl MapData {
             holders: Vec::new(),
             dirty: true,
             texture_dirty: true,
+        }
+    }
+    /// `MapItemSavedData.setLocked`: the flag changes and the map is marked to save. Nothing is
+    /// repainted and no holder is sent anything, as vanilla.
+    pub(super) fn set_locked(&mut self, locked: bool) {
+        if self.locked != locked {
+            self.locked = locked;
+            self.dirty = true;
         }
     }
     /// `MapItemSavedData.setColor` for every pixel of `colors` (128 by 128, row by row): each
@@ -302,7 +337,7 @@ impl MapData {
         x_pos: f64,
         z_pos: f64,
         y_rot: f64,
-        name: Option<String>,
+        name: Option<Tag>,
     ) {
         let scaling = (1 << self.scale) as f32;
         let dx = (x_pos - f64::from(self.center[0])) as f32 / scaling;
@@ -534,7 +569,7 @@ impl MapData {
                             x: d.x,
                             y: d.y,
                             rot: d.rot as i8,
-                            name: d.name.as_ref().map(|n| Tag::String(n.as_str().into())),
+                            name: d.name.clone(),
                         })
                     })
                     .collect(),
@@ -930,10 +965,7 @@ impl Game<'_> {
                         x: d.x,
                         y: d.y,
                         rot: (d.rot & 15) as u8,
-                        name: d
-                            .name
-                            .as_ref()
-                            .map(|t| horizon_client::entity_nbt::name_text(t).plain()),
+                        name: d.name.clone(),
                         key: Key::Remote,
                     })
                 })
@@ -1094,16 +1126,16 @@ impl Game<'_> {
             return;
         }
         let scale = 1i32 << m.scale;
-        let start_x = m.center[0] / scale - 64;
-        let start_z = m.center[1] / scale - 64;
+        let start_x = i64::from(m.center[0] / scale) - 64;
+        let start_z = i64::from(m.center[1] / scale) - 64;
         let sea_level = crate::game::Dim::sea_level_of_id(dim);
-        let quarts: Vec<[i32; 3]> = (0..128)
+        let quarts: Vec<[i32; 3]> = (0..128i32)
             .flat_map(|row| {
-                (0..128).map(move |column| {
+                (0..128i32).map(move |column| {
                     zoom.quart_at_block(horizon_core::position::BlockPos::new(
-                        (start_x + column) * scale,
+                        clip_i32((start_x + i64::from(column)) * i64::from(scale)),
                         sea_level,
-                        (start_z + row) * scale,
+                        clip_i32((start_z + i64::from(row)) * i64::from(scale)),
                     ))
                 })
             })
@@ -1362,6 +1394,11 @@ impl Game<'_> {
             .flatten()
             .filter_map(|s| Some((map_id(s)?, static_decorations(s))))
             .collect();
+        // No map carried or held: nothing below has anything to do, and the tag lookup for the map
+        // invisibility (a hash of its name) is for the carried maps alone.
+        if carried.is_empty() && held.is_empty() {
+            return;
+        }
         let (yaw, dim) = (self.yaw, self.dimension_id());
         let game_time = self.world.game_time;
         let invisible = self.map_invisibility_worn(&self.armor);
@@ -1549,8 +1586,16 @@ impl Game<'_> {
                 }
                 let d2 = (img_x - px).pow(2) + (img_y - pz).pow(2);
                 let dither_black = d2 > (radius - 2) * (radius - 2);
-                let min_x = (cx / scale + img_x - 64) * scale;
-                let min_z = (cz / scale + img_y - 64) * scale;
+                // Widened: a mod may centre a map where the i32 block coordinate overflows.
+                let wide_x = (i64::from(cx / scale) + i64::from(img_x) - 64) * i64::from(scale);
+                let wide_z = (i64::from(cz / scale) + i64::from(img_y) - 64) * i64::from(scale);
+                let fits = |v: i64| {
+                    i32::try_from(v).is_ok() && i32::try_from(v + i64::from(scale)).is_ok()
+                };
+                if !fits(wide_x) || !fits(wide_z) {
+                    continue;
+                }
+                let (min_x, min_z) = (wide_x as i32, wide_z as i32);
                 if !self.world.chunks.contains_key(&(min_x >> 4, min_z >> 4)) {
                     continue;
                 }
@@ -1794,7 +1839,8 @@ impl Game<'_> {
                 [[s.u0, s.v0], [s.u1, s.v0], [s.u1, s.v1], [s.u0, s.v1]],
             );
             if let Some(name) = &d.name {
-                let text = horizon_client::text::Text::literal(name);
+                // `MapRenderer` draws the component with its own style.
+                let text = horizon_client::component::name_text(name);
                 let f = self.gui.atlas.font.width_text(&text);
                 if f > 0.0 {
                     let f1 = (25.0 / f).clamp(0.0, 6.0 / 9.0);

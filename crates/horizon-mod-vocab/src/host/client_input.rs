@@ -46,6 +46,17 @@ pub trait ClientInputClientHost {
     #[access(ClientSetup)]
     fn mapping(&self, name: &str) -> Result<Option<KeyMapping>, TextFormError>;
     /// Side: client.
+    /// Every registered key mapping across Minecraft vanilla controls, Horizon built-ins,
+    /// and loaded mods, with translated labels, current/default keys, modifiers, and conflict scenes.
+    #[access(ClientSetup)]
+    fn all_keybinds(&self) -> Vec<RegisteredKeyBind>;
+    /// Side: client.
+    /// Rebinds a mapping (`owner == ""` for Vanilla/Horizon id like `"key.forward"`;
+    /// non-empty `owner` for a mod's registration id), saves settings, and syncs live bindings.
+    /// Returns `false` if `owner`/`id` is unknown or `key` is not a valid key/mouse name.
+    #[access(ClientSetup)]
+    fn set_keybind(&mut self, owner: &str, id: &str, key: &str, modifiers: u32) -> bool;
+    /// Side: client.
     /// Holds the vanilla gameplay mapping `key` down or lets it go (`KeyMapping.setDown`): the
     /// held state its key gives it, without the click a press adds. `key` is a mapping of the
     /// movement, gameplay or inventory category (`key.attack`, `key.use`, `key.sprint`,
@@ -85,16 +96,18 @@ pub trait ClientInputClientHost {
     fn modifiers(&self) -> ClientModifiers;
     /// Side: client.
     /// The clipboard's text (`KeyboardHandler.getClipboard`), empty when it holds none,
-    /// while the game handles a key, mouse or typed-text event: a mod's key or screen hook
-    /// pasting into its own field. None at any other moment (a tick, a frame, a packet),
-    /// so no mod reads the clipboard without the player doing something, and None on a
-    /// server.
+    /// while a native mod handles a key, mouse or typed-text event. None at any other
+    /// moment (a tick, a frame, a packet), on a server, or from a Wasm mod, which has
+    /// no system clipboard access even during input callbacks: a wasm build of a mod
+    /// has no such method, so calling it fails to compile.
+    #[cfg(not(target_arch = "wasm32"))]
     #[access(ClientSetup)]
     fn clipboard_text(&self) -> Option<String>;
     /// Side: client.
     /// Puts `text` on the clipboard (`KeyboardHandler.setClipboard`) on the same terms as
-    /// `native_clipboard_text` reads it. False, with nothing copied, at any other moment or
-    /// on a server; empty text copies nothing, as vanilla's.
+    /// [`Self::clipboard_text`]. False, with nothing copied, when unavailable (including
+    /// for Wasm mods, whose build has no such method); empty text copies nothing, as vanilla's.
+    #[cfg(not(target_arch = "wasm32"))]
     #[access(ClientSetup)]
     fn set_clipboard_text(&self, text: &str) -> bool;
 }

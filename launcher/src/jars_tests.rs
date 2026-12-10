@@ -465,3 +465,97 @@ fn information_requests_do_not_read_packages_or_create_a_cache() {
         assert!(!root.0.join("cache").exists());
     }
 }
+
+#[test]
+fn a_dedicated_server_never_fetches_a_jar_that_takes_no_data_while_play_does() {
+    use horizon_platform::mod_package::mod_list::{DIR, FILE};
+    use std::process::Command;
+    let root = Scratch::new();
+    let game = root.0.join("game");
+    let program = root.0.join("horizon-client");
+    fs::write(&program, b"synthetic executable placeholder: never run").unwrap();
+    let (jar, _) = source(b"assets only");
+    let path = package(&game.join(DIR), "art", Vec::new(), false);
+    let manifest = path.join("horizon-mod.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str(&format!(
+        "[[jar]]\nid='{}'\nversion='{}'\nsha512='{}'\ntake=['assets/example']\n",
+        jar.id(),
+        jar.version(),
+        jar.sha512()
+    ));
+    fs::write(&manifest, text).unwrap();
+    fs::write(game.join(FILE), "mod.art:true\n").unwrap();
+    let command = |args: &[&str]| {
+        let mut command = Command::new(&program);
+        command
+            .current_dir(&game)
+            .env("HORIZON_HOME", root.0.join("cache"))
+            .args(args);
+        command
+    };
+    for args in [&["--dedicated", "--nogui"][..], &["--headless"]] {
+        prepare_launch(
+            &mut command(args),
+            &Default::default(),
+            Permission::headless(false),
+        )
+        .unwrap();
+    }
+    assert!(!root.0.join("cache/jars").exists());
+    let error = prepare_launch(
+        &mut command(&[]),
+        &Default::default(),
+        Permission::headless(false),
+    )
+    .unwrap_err();
+    let LaunchError::Prepare(PrepareError::Refused { missing }) = error else {
+        panic!("expected play to need the client-only jar, got {error:?}");
+    };
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].jar, jar);
+}
+
+/// A native build made before an OVERWRITE mixin had to pin its target's fingerprint (#20554)
+/// still starts: the mod it compiled is not refused by the newer rule at launch (#21360). A new
+/// build reads the same package under every rule and refuses it.
+#[test]
+fn an_older_builds_unpinned_overwrite_mixin_does_not_stop_its_launch() {
+    use horizon_platform::mod_package::mod_list::NATIVE_DIR;
+    let root = Scratch::new();
+    let game = root.0.join("game");
+    let bin = root.0.join("bin");
+    fs::create_dir_all(&game).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("horizon-client");
+    fs::write(&program, b"synthetic executable placeholder: never run").unwrap();
+    let built = package(&bin.join(NATIVE_DIR), "aerobatica", Vec::new(), true);
+    let manifest = built.join("horizon-mod.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str(
+        "[[native.mixin]]
+id='turn-handler'
+target='game::Game::tick'
+kind='OVERWRITE'
+helper='src/lib.rs'
+",
+    );
+    fs::write(&manifest, text).unwrap();
+    let mut command = std::process::Command::new(&program);
+    command
+        .current_dir(&game)
+        .env("HORIZON_HOME", root.0.join("cache"));
+    prepare_launch(
+        &mut command,
+        &Default::default(),
+        Permission::headless(false),
+    )
+    .unwrap();
+    let error = horizon_platform::mod_package::Package::read(&built)
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("E_MIXIN_INVALID: aerobatica:turn-handler: invalid fingerprint"),
+        "{error}"
+    );
+}

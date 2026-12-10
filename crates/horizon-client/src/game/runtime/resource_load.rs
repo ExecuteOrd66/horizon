@@ -65,6 +65,13 @@ pub(super) fn synchronous_startup(options: &Options) -> bool {
         || std::env::var_os("HORIZON_NET_REPORT").is_some()
 }
 
+/// Whether this run owns the player's device-loss marker (`gfx::safe_start`): a visible client
+/// window an ordinary launch started. Scripted, offscreen, server and split-screen guest runs
+/// sharing the folder neither write it nor take it.
+pub(super) fn owns_device_loss_marker(options: &Options) -> bool {
+    !options.offscreen && !options.split_guest && !synchronous_startup(options)
+}
+
 /// The local world a client's launch opens at once (`--world`,
 /// `--quickPlaySingleplayer`), whose generator data can load with the game's.
 pub(super) fn launch_world(options: &Options) -> Option<&str> {
@@ -265,7 +272,7 @@ pub(super) fn load_core(
                             Biomes::load(resources)
                         }
                     })
-                        .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?,
                 );
                 // A launch that names a world: its data preload needs only the
                 // block registry and the biomes, so it starts here rather than
@@ -573,6 +580,7 @@ pub(super) fn load_resources(
     // server thread's (horizon_threads::jobs), sized before any world opens.
     horizon_threads::jobs::configure(threads);
     horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
+    horizon_client::sprites::set_pbr_budget(settings.horizon.pbr_budget_mib);
     horizon_client::sprites::set_labpbr_maps(shader_packs::picks_material_pack(settings));
     // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
     // published at once so the title screen can appear while the world bundle
@@ -718,7 +726,15 @@ pub(super) fn load_resources(
             visibility,
             api_values::mod_tint_values(assets.registry)?,
         )
-        .map(|tables| tables.with_polytone_colormaps(resolved.source(), assets.registry))
+        .map(|tables| {
+            // The packs' Polytone colormaps only tint what a client draws
+            // (terrain, particles); a server skips the scan of their files.
+            if headless {
+                tables
+            } else {
+                tables.with_polytone_colormaps(resolved.source(), assets.registry)
+            }
+        })
     })?);
     let pack_step = startup::step("pack.assemble");
     let mut pack = PackResources::assemble(
@@ -729,6 +745,7 @@ pub(super) fn load_resources(
         item_renderer,
         biomes.clone(),
         Arc::new(light),
+        !headless,
     );
     pack.additional_data = additional_data.into();
     drop(pack_step);

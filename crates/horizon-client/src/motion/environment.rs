@@ -1,6 +1,7 @@
 //! Player liquid travel and environmental damage over the shared fluid state.
 use super::*;
 use crate::breathing::{Breath, breathe, drown};
+use horizon_core::jmath::Floor;
 use horizon_core::random::RandomSource;
 use horizon_world::{
     fluid::FluidKind,
@@ -70,6 +71,7 @@ impl MotionWorld<'_, '_, '_> {
             .is_some_and(|state| state.name == "minecraft:bubble_column");
         let submerged = self.player.is_eye_in_fluid(WATER) && !bubble_column;
         let drowns = submerged
+            && !self.player.breathes_under_water
             && !self.player.status.water_breathing
             && !self.player.status.breath_of_the_nautilus
             && !self.player.invulnerable
@@ -111,6 +113,8 @@ impl MotionWorld<'_, '_, '_> {
                 self.loop_context,
                 self.player.entity_id as u32,
                 "minecraft:player",
+                self.player.air,
+                300,
                 vanilla,
             )
         };
@@ -203,9 +207,9 @@ pub(crate) fn fire_contact(
 ) -> f32 {
     let b = bounds.deflate(Vec3::new(1e-5, 1e-5, 1e-5));
     let mut damage = 0.0f32;
-    for x in b.min_position().x.floor() as i32..=b.max_position().x.floor() as i32 {
-        for y in b.min_position().y.floor() as i32..=b.max_position().y.floor() as i32 {
-            for z in b.min_position().z.floor() as i32..=b.max_position().z.floor() as i32 {
+    for x in b.min_position().x.floor_i32()..=b.max_position().x.floor_i32() {
+        for y in b.min_position().y.floor_i32()..=b.max_position().y.floor_i32() {
+            for z in b.min_position().z.floor_i32()..=b.max_position().z.floor_i32() {
                 damage = damage.max(
                     match registry
                         .state(world.block(x, y, z))
@@ -230,9 +234,9 @@ pub(crate) fn cactus_contact(
     bounds: Aabb,
 ) -> bool {
     let b = bounds.deflate(Vec3::new(1e-5, 1e-5, 1e-5));
-    for x in b.min_position().x.floor() as i32..=b.max_position().x.floor() as i32 {
-        for y in b.min_position().y.floor() as i32..=b.max_position().y.floor() as i32 {
-            for z in b.min_position().z.floor() as i32..=b.max_position().z.floor() as i32 {
+    for x in b.min_position().x.floor_i32()..=b.max_position().x.floor_i32() {
+        for y in b.min_position().y.floor_i32()..=b.max_position().y.floor_i32() {
+            for z in b.min_position().z.floor_i32()..=b.max_position().z.floor_i32() {
                 if registry
                     .state(world.block(x, y, z))
                     .is_some_and(|s| s.name == "minecraft:cactus")
@@ -279,6 +283,16 @@ impl LivingFluidWorld for MotionWorld<'_, '_, '_> {
     }
     fn can_float_while_ridden(&mut self) -> Result<bool> {
         Ok(false)
+    }
+    fn fluid_travel_listened(&self) -> bool {
+        crate::native_client_hooks::living_fluid_travel_listened()
+    }
+    fn edit_fluid_travel(
+        &mut self,
+        lava_deep: Option<bool>,
+        values: &mut horizon_world::living_fluid::FluidTravelValues,
+    ) {
+        self.edit_player_fluid_travel(lava_deep, values);
     }
 }
 impl PlayerMotion {
@@ -386,9 +400,9 @@ impl MotionWorld<'_, '_, '_> {
         Ok(())
     }
     fn has_liquid(&self, b: Aabb) -> Result<bool> {
-        for x in b.min_position().x.floor() as i32..=b.max_position().x.floor() as i32 {
-            for y in b.min_position().y.floor() as i32..=b.max_position().y.floor() as i32 {
-                for z in b.min_position().z.floor() as i32..=b.max_position().z.floor() as i32 {
+        for x in b.min_position().x.floor_i32()..=b.max_position().x.floor_i32() {
+            for y in b.min_position().y.floor_i32()..=b.max_position().y.floor_i32() {
+                for z in b.min_position().z.floor_i32()..=b.max_position().z.floor_i32() {
                     if self.fluid_at(BlockPos::new(x, y, z)).kind() != FluidKind::Empty {
                         return Ok(true);
                     }

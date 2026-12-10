@@ -81,14 +81,14 @@ Ghast.RandomFloatAroundGoal.getSuitableFlyToPosition	port	crates/horizon-client/
 Ghast.RandomFloatAroundGoal.isGoodTarget	port	crates/horizon-client/src/mobs/happy_ghast.rs::FloatAround::good
 Ghast.RandomFloatAroundGoal.chooseRandomPosition	inline	crates/horizon-client/src/mobs/happy_ghast.rs::FloatAround::start	the random point pick is in start
 Ghast.RandomFloatAroundGoal.chooseRandomPositionWithRestriction	inline	crates/horizon-client/src/mobs/happy_ghast.rs::FloatAround::start	the home check is in start; plain ghasts have no home
-Guardian.registerGoals	port	crates/horizon-client/src/mobs/guardian.rs::register	gap: minor: no MoveTowardsRestriction goal (5) and no look-at-guardian goal (8)
+Guardian.registerGoals	port	crates/horizon-client/src/mobs/guardian.rs::register
 Guardian.createAttributes	skip:data		attribute defaults come from data tables
 Guardian.defineSynchedData	skip:other		moving flag and attack target are Mob extra state read by beam
 Guardian.hasActiveAttackTarget	inline	crates/horizon-client/src/mobs/guardian.rs::beam	the beam is shown while the flag and target are set
 Guardian.getActiveAttackTarget	inline	crates/horizon-client/src/mobs/guardian.rs::beam	the target is m.ai.target
 Guardian.checkGuardianSpawnRules	port	crates/horizon-client/src/mobs/spawn_rules.rs::check_spawn_rules	the Guardian and ElderGuardian arm
 Guardian.GuardianAttackGoal.canContinueToUse	port	crates/horizon-client/src/mobs/guardian.rs::GuardianAttack::can_continue
-Guardian.GuardianAttackSelector.test	inline	crates/horizon-client/src/mobs/guardian.rs::register	the selector is the player, squid and axolotl beyond 9 filters in register
+Guardian.GuardianAttackSelector.test	inline	crates/horizon-client/src/mobs/guardian.rs::register	one Prey::PlayerOrSpecies target goal beyond 9 in register, the nearest of players, squid and axolotls
 Monster.updateNoActionTime	port	crates/horizon-client/src/mobs/ai.rs::server_ai_step	the idle counter is counted up there and read by the despawn path in raids.rs
 Monster.getProjectile	port	crates/horizon-client/src/game/items/crossbow.rs::Game::mob_vanilla_ammo	the weapon's supported stack from the off hand then the main hand, else a new arrow; the ProjectileWeaponItem guard and the per-weapon supported set are not kept (an arrow or a firework rocket for a crossbow)
 PatrollingMonster.addAdditionalSaveData	port	crates/horizon-client/src/mobs/raider.rs::write_nbt
@@ -114,7 +114,7 @@ Ravager.hasLineOfSight	missing		`ravager::immobile` knows the biting, stunned an
 Ravager.applyRoarKnockbackClient	inline	crates/horizon-client/src/mobs/ravager.rs::roar	the roar push is applied in roar
 Ravager.strongKnockback	inline	crates/horizon-client/src/mobs/ravager.rs::roar	the push of 4 along the direction is in roar
 Ravager.addRoarParticleEffects	inline	crates/horizon-client/src/mobs/ravager.rs::roar	the poof particles are emitted in roar
-Shulker.registerGoals	port	crates/horizon-client/src/mobs/shulker.rs::register	gap: minor: no defense target goal (priority 3)
+Shulker.registerGoals	port	crates/horizon-client/src/mobs/shulker.rs::register
 Shulker.defineSynchedData	skip:other		attach face, peek and colour are Mob extra fields
 Shulker.readAdditionalSaveData	inline	crates/horizon-client/src/entity_nbt.rs::mob_from_nbt	AttachFace wraps through Direction.from3DDataValue, Peek and Color are raw getByteOr bytes
 Shulker.addAdditionalSaveData	inline	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	AttachFace, Peek and Color are written there
@@ -132,7 +132,7 @@ Shulker.setVariant	inline	crates/horizon-client/src/mobs/shulker.rs::register	co
 Shulker.getColor	inline	crates/horizon-client/src/mobs/shulker.rs::texture	colour is read from extra.color for the texture
 Shulker.get	skip:other		component getter; Horizon reads extra.color directly
 Shulker.applyImplicitComponent	missing		a shulker spawned from a shulker box item ignores its colour: the implicit components are applied to a mob coming out of a bucket only (`entity_nbt::bucket_components`)
-Shulker.ShulkerDefenseAttackGoal.getTargetSearchArea	missing		no defense target goal: `mobs/shulker.rs::register` gives the shulker `HurtByTarget` with `alert` (a hurt shulker wakes the targetless ones around it) and a player search box 4 deep along the attach axis, nothing that defends another shulker
+Shulker.ShulkerDefenseAttackGoal.getTargetSearchArea	port	crates/horizon-client/src/mobs/shulker.rs::defense_area	the goal is `defense_goal`, gated on a team by `on_team`; `NearestTarget` tests mob candidates against the box
 Shulker.ShulkerNearestAttackGoal.getTargetSearchArea	inline	crates/horizon-client/src/mobs/shulker.rs::register	the 4-deep search box is the when filter in register
 Shulker.ShulkerPeekGoal.canContinueToUse	port	crates/horizon-client/src/mobs/shulker.rs::Peek::can_continue
 Silverfish.registerGoals	port	crates/horizon-client/src/mobs/hostile.rs::register

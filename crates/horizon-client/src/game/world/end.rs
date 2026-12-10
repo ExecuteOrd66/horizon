@@ -40,12 +40,14 @@ pub(super) enum GatewayJob {
     Find { gateway: [i32; 3], exact: bool },
     /// A known exit (exact, or findExitPosition around it).
     Known { exit: [i32; 3], exact: bool },
+    /// No exit and not in the End: `getPortalPosition` returns null.
+    NoDestination,
 }
 
 /// An entity travelling through an End gateway: the entity and the job that
 /// finds where it lands (`TheEndGatewayBlockEntity.getPortalPosition`).
 #[derive(Clone, Debug)]
-struct GatewayArrival {
+pub(super) struct GatewayArrival {
     /// The entity, as it waits for the exit's chunks.
     traveller: Arriving,
     /// The gateway's exit, or the search for one.
@@ -68,11 +70,13 @@ impl GatewayJob {
     pub(super) fn source_chunk(self) -> Option<(i32, i32)> {
         match self {
             Self::Find { gateway, .. } => Some((gateway[0] >> 4, gateway[2] >> 4)),
-            Self::Known { .. } => None,
+            Self::Known { .. } | Self::NoDestination => None,
         }
     }
 
-    /// TheEndGatewayBlockEntity.getPortalPosition, using the gateway block entity.
+    /// TheEndGatewayBlockEntity.getPortalPosition, using the gateway block entity:
+    /// its saved exit, or the search for one (which `getPortalPosition` runs in
+    /// the End alone: see [`Game::gateway_job`]).
     fn for_gateway(gateway: [i32; 3], entity: Option<&BlockEntity>) -> Self {
         let configured = match entity {
             Some(BlockEntity::EndGateway(g)) => g.exit_portal.map(|exit| (exit, g.exact_teleport)),
@@ -80,11 +84,6 @@ impl GatewayJob {
         };
         match configured {
             Some((exit, exact)) => Self::Known { exit, exact },
-            // Worldgen return gateways (end_gateway_return) lead exactly to the End spawn.
-            None if f64::from(gateway[0]).hypot(f64::from(gateway[2])) > 512.0 => Self::Known {
-                exit: END_SPAWN,
-                exact: true,
-            },
             None => Self::Find {
                 gateway,
                 exact: exact_teleport(entity),
@@ -128,11 +127,14 @@ fn fallback_spawn(own: Option<Vec3>, world: Option<[i32; 3]>) -> Vec3 {
 pub(super) struct EndState {
     /// Ticks until the player can use a gateway again (TheEndGatewayBlockEntity cooldown).
     gateway_cooldown: u32,
-    gateways: HashMap<u32, horizon_client::end_gateway::Traveller>,
+    /// Gateway travel belongs to this level's entities, like their portal
+    /// states (`Entity.portalProcess`); `Game::swap_level` moves these four
+    /// with the level, so a gateway outside the End keeps its own travellers.
+    pub(in crate::game) gateways: HashMap<u32, horizon_client::end_gateway::Traveller>,
     /// The entities that went through a gateway, waiting for its exit.
-    arrivals: Vec<GatewayArrival>,
+    pub(super) arrivals: Vec<GatewayArrival>,
     /// The chunks kept loaded for those arrivals.
-    areas: Vec<(i32, i32)>,
+    pub(super) areas: Vec<(i32, i32)>,
     /// Every candidate chunk an exit search has tested
     /// (`findExitPortalXZPosTentative`), by the gateway whose exit it looks
     /// for: kept loaded with the areas until no traveller waits for that
@@ -141,12 +143,14 @@ pub(super) struct EndState {
     /// `Entity.placePortalTicket` of the pearls that came out of a gateway:
     /// the chunk each landed in, kept loaded for the ticks left of its
     /// `TicketType.PORTAL`, so that it can come down and take its owner there.
-    tickets: Vec<((i32, i32), u32)>,
+    pub(super) tickets: Vec<((i32, i32), u32)>,
     /// The Overworld generator, for stronghold positions (ServerLevel.findNearestMapStructure).
     locator: std::sync::Mutex<Option<Arc<VanillaTerrain>>>,
     /// Thrown eyes of ender in flight.
     eyes: Vec<EyeOfEnder>,
     flash: EndFlash,
+    /// Gateways waiting for their 3x3 footprint chunks to load before placing.
+    pub(super) pending_gateways: Vec<[i32; 3]>,
 }
 
 /// EndFlashState: a purple flash in the End sky every 600 ticks that also
@@ -215,12 +219,14 @@ impl EndState {
     pub(super) fn eye_ids(&mut self) -> impl Iterator<Item = &mut u32> {
         self.eyes.iter_mut().map(|e| &mut e.id)
     }
-    /// The numbered eyes as a server's clients track them: (id, position, motion).
-    pub(super) fn eyes_tracked(&self) -> impl Iterator<Item = (u32, [f64; 3], [f64; 3])> {
+    /// The numbered eyes as a server's clients track them: (id, position, motion, item).
+    pub(super) fn eyes_tracked(
+        &self,
+    ) -> impl Iterator<Item = (u32, [f64; 3], [f64; 3], &ItemStack)> {
         self.eyes
             .iter()
             .filter(|e| e.id != 0)
-            .map(|e| (e.id, e.position.to_array(), e.velocity.to_array()))
+            .map(|e| (e.id, e.position.to_array(), e.velocity.to_array(), &e.item))
     }
     /// `handleAddEntity` for an eye of ender on a server's client: it flies
     /// where the server says.
@@ -235,7 +241,24 @@ impl EndState {
             target: at,
             life: 0,
             survive: false,
+            item: EyeOfEnder::default_item(),
         });
+    }
+    /// `EyeOfEnder.DATA_ITEM_STACK` on a server's client: the stack the eye is
+    /// drawn as. False when `id` isn't one.
+    pub(super) fn remote_eye_item(&mut self, id: u32, stack: ItemStack) -> bool {
+        let Some(e) = self.eyes.iter_mut().find(|e| e.id == id) else {
+            return false;
+        };
+        e.item = EyeOfEnder::stack_of(&stack);
+        true
+    }
+    /// An explicit empty `DATA_ITEM_STACK` from the server: the client assigns it as it is
+    /// (`SynchedEntityData.assignValue`, not `setItem`), so the eye draws nothing.
+    pub(super) fn remote_eye_cleared(&mut self, id: u32) {
+        if let Some(e) = self.eyes.iter_mut().find(|e| e.id == id) {
+            e.item = ItemStack::new("minecraft:air", 0);
+        }
     }
     /// Where each eye in flight was last tick and is now (the hitbox view).
     pub(super) fn eye_motions(&self) -> impl Iterator<Item = (glam::DVec3, glam::DVec3)> + '_ {
@@ -363,8 +386,26 @@ struct EyeOfEnder {
     target: glam::DVec3,
     life: u32,
     survive: bool,
+    /// `DATA_ITEM_STACK`: one of the stack it was thrown from, which it is
+    /// drawn as and drops back.
+    item: ItemStack,
 }
 impl EyeOfEnder {
+    /// `EyeOfEnder.getDefaultItem`.
+    fn default_item() -> ItemStack {
+        ItemStack::new("minecraft:ender_eye", 1)
+    }
+    /// `EyeOfEnder.setItem`: one of `source` (with its components), or the
+    /// plain eye for an empty stack.
+    fn stack_of(source: &ItemStack) -> ItemStack {
+        if source.count == 0 || &*source.item == "minecraft:air" {
+            return Self::default_item();
+        }
+        ItemStack {
+            count: 1,
+            ..source.clone()
+        }
+    }
     /// EyeOfEnder.updateDeltaMovement.
     fn update_delta(old: glam::DVec3, position: glam::DVec3, target: glam::DVec3) -> glam::DVec3 {
         let horizontal = glam::DVec3::new(target.x - position.x, 0.0, target.z - position.z);
@@ -493,6 +534,16 @@ impl Game<'_> {
             .clone()
     }
 
+    /// [`Self::block_name`] without the `Arc` clone (an atomic count up and down per look), for a caller that only
+    /// compares the name.
+    pub(super) fn block_name_ref(&self, p: [i32; 3]) -> &str {
+        &self
+            .res
+            .facts()
+            .get(self.world.block(p[0], p[1], p[2]))
+            .name
+    }
+
     /// EnderEyeItem.use's `getPlayerPOVHitResult`: whether the block aimed
     /// at is an End portal frame (the use passes there).
     pub(super) fn aims_at_end_portal_frame(&self) -> bool {
@@ -520,7 +571,7 @@ impl Game<'_> {
             // lasts until the button lets go), then the eye is thrown towards
             // the nearest stronghold if there is one (CONSUME without).
             self.start_using_item();
-            self.throw_ender_eye();
+            self.throw_ender_eye(stack);
             return Ok(true);
         };
         if !use_on_block {
@@ -659,6 +710,7 @@ impl Game<'_> {
         self.tick_crystals();
         self.clear_crystal_fire();
         self.tick_eyes();
+        self.tick_pending_gateways()?;
         if self.dimension_type().has_ender_dragon_fight {
             self.ensure_exit_portal()?;
         }
@@ -666,35 +718,26 @@ impl Game<'_> {
     }
 
     /// Whether a `width` by `height` box at `position` is inside an End
-    /// portal (its entity-inside shape), and the End gateway it touches.
+    /// portal (its entity-inside shape), and the End gateway it touches: the
+    /// point the mod API publishes (docs/layers.md), kept at its four-parameter
+    /// signature. The game's own move sweeps from `Entity.oldPosition` through
+    /// [`horizon_client::end_gateway::end_portals_inside`], which this cannot
+    /// carry, so nothing calls it.
+    #[allow(dead_code)]
     pub(super) fn inside_end_portals(
         &self,
         position: Vec3,
         width: f64,
         height: f64,
     ) -> (bool, Option<[i32; 3]>) {
-        let w = width / 2.0;
-        let lo = [position.x - w, position.y, position.z - w];
-        let hi = [position.x + w, position.y + height, position.z + w];
-        let mut portal = false;
-        let mut gateway = None;
-        for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
-            for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
-                for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
-                    let name = self.block_name([x, y, z]);
-                    // EndPortalBlock entity-inside shape: y 6/16..12/16.
-                    if &*name == "minecraft:end_portal"
-                        && lo[1] < f64::from(y) + 0.75
-                        && hi[1] > f64::from(y) + 0.375
-                    {
-                        portal = true;
-                    } else if &*name == "minecraft:end_gateway" && self.dim == Dim::End {
-                        gateway = Some([x, y, z]);
-                    }
-                }
-            }
-        }
-        (portal, gateway)
+        let (portal, gateway) = horizon_client::end_gateway::end_portals_inside(
+            position,
+            position,
+            width,
+            height,
+            |p| self.block_name([p.x, p.y, p.z]),
+        );
+        (portal, gateway.map(|p| [p.x, p.y, p.z]))
     }
 
     /// EndPortalBlock.getPortalDestination for the pending enter_dimension.
@@ -811,7 +854,7 @@ impl Game<'_> {
         if self.exit_portal().is_some() {
             // The gateway may have been out of range when it was placed.
             if won
-                && self.world.loaded(gateway[0], gateway[2])
+                && self.gateway_footprint_loaded(gateway)
                 && &*self.block_name(gateway) != "minecraft:end_gateway"
                 && &*self.block_name([gateway[0], gateway[1] + 2, gateway[2]])
                     != "minecraft:bedrock"
@@ -835,7 +878,7 @@ impl Game<'_> {
         let origin = [0, y.max(1), 0];
         self.set_exit_portal(origin);
         self.place_podium(origin, won)?;
-        if won && self.world.loaded(gateway[0], gateway[2]) {
+        if won && self.gateway_footprint_loaded(gateway) {
             self.place_gateway(gateway)?;
         }
         Ok(())
@@ -879,7 +922,44 @@ impl Game<'_> {
         self.place_podium(origin, true)
     }
     pub(super) fn place_gateway_at(&mut self, pos: [i32; 3]) -> Result<()> {
+        if !self.gateway_footprint_loaded(pos) {
+            if !self.end.pending_gateways.contains(&pos) {
+                self.end.pending_gateways.push(pos);
+                self.fight.dirty = true;
+            }
+            return Ok(());
+        }
         self.place_gateway(pos)
+    }
+
+    /// Whether every chunk holding a block in the gateway's 3x3 footprint is loaded.
+    pub(super) fn gateway_footprint_loaded(&self, origin: [i32; 3]) -> bool {
+        Self::is_gateway_footprint_loaded(&self.world, origin)
+    }
+
+    pub(super) fn is_gateway_footprint_loaded(
+        world: &horizon_client::world::World,
+        origin: [i32; 3],
+    ) -> bool {
+        (-1..=1).all(|dx| (-1..=1).all(|dz| world.loaded(origin[0] + dx, origin[2] + dz)))
+    }
+
+    /// Places the queued gateways whose footprint has loaded. The queue belongs
+    /// to the End's fight, so only the level with that fight drains it.
+    pub(super) fn tick_pending_gateways(&mut self) -> Result<()> {
+        if self.end.pending_gateways.is_empty() || !self.dimension_type().has_ender_dragon_fight {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.end.pending_gateways);
+        for pos in pending {
+            if self.gateway_footprint_loaded(pos) {
+                self.place_gateway(pos)?;
+                self.fight.dirty = true;
+            } else {
+                self.end.pending_gateways.push(pos);
+            }
+        }
+        Ok(())
     }
 
     /// The first gateway of the shuffled ring (EnderDragonFight constructor
@@ -958,6 +1038,9 @@ impl Game<'_> {
 
     /// EndGatewayFeature.place: the gateway block in a bedrock cross.
     fn place_gateway(&mut self, origin: [i32; 3]) -> Result<()> {
+        if !self.gateway_footprint_loaded(origin) {
+            return Err("gateway footprint chunk is not loaded".into());
+        }
         for y in -2i32..=2 {
             for z in -1..=1 {
                 for x in -1..=1 {
@@ -1029,6 +1112,12 @@ impl Game<'_> {
                 .block_entities
                 .get(&(gateway[0], gateway[1], gateway[2])),
         );
+        // `getPortalPosition` creates a missing exit in the End alone: outside
+        // it, a gateway without a saved exit has no destination.
+        let job = match job {
+            GatewayJob::Find { .. } if self.dim != Dim::End => GatewayJob::NoDestination,
+            job => job,
+        };
         if let Some(c) = job.source_chunk()
             && !self.end.areas.contains(&c)
         {
@@ -1047,6 +1136,7 @@ impl Game<'_> {
                     * 1024.0;
                 Vec3::new(d.x, 75.0, d.y)
             }
+            GatewayJob::NoDestination => Vec3::ZERO,
         };
         (job, destination)
     }
@@ -1094,16 +1184,20 @@ impl Game<'_> {
         self.chunks_loaded_around(around, reach)
     }
 
-    /// TheEndGatewayBlockEntity.findTallestBlock.
+    /// TheEndGatewayBlockEntity.findTallestBlock: the level's own build height
+    /// (`Level.getMaxY()` down to `Level.getMinY()`), which outside the End is
+    /// not 255 to 1.
     fn tallest_block(&self, around: [i32; 3], dist: i32, allow_bedrock: bool) -> [i32; 3] {
+        let min_y = self.world.shape.min_y;
+        let max_y = min_y + self.world.shape.height - 1;
         let mut tallest: Option<[i32; 3]> = None;
         for xd in -dist..=dist {
             for zd in -dist..=dist {
                 if xd == 0 && zd == 0 && !allow_bedrock {
                     continue;
                 }
-                let floor = tallest.map_or(0, |t| t[1]);
-                let mut y = 255;
+                let floor = tallest.map_or(min_y, |t| t[1]);
+                let mut y = max_y;
                 while y > floor {
                     let p = [around[0] + xd, y, around[2] + zd];
                     let f = self.res.facts().get(self.world.block(p[0], p[1], p[2]));
@@ -1141,6 +1235,7 @@ impl Game<'_> {
                     find_exit(self, e)
                 }))))
             }
+            GatewayJob::NoDestination => Err("gateway has no destination".into()),
             GatewayJob::Find { gateway, exact } => {
                 if !self
                     .world
@@ -1351,9 +1446,9 @@ impl Game<'_> {
     }
 
     /// EnderEyeItem.use: findNearestMapStructure over the stronghold rings,
-    /// then an EyeOfEnder signalled towards it. Without a stronghold (other
-    /// dimensions) nothing is thrown.
-    fn throw_ender_eye(&mut self) {
+    /// then an EyeOfEnder signalled towards it, carrying one of `stack`
+    /// (`setItem`). Without a stronghold (other dimensions) nothing is thrown.
+    fn throw_ender_eye(&mut self, stack: &ItemStack) {
         let rings = self
             .end
             .locator
@@ -1417,6 +1512,7 @@ impl Game<'_> {
             target,
             life: 0,
             survive,
+            item: EyeOfEnder::stack_of(stack),
         });
         let r = self.world.random.next_float();
         let pitch = 0.33 + r * (0.5 - 0.33);
@@ -1453,16 +1549,11 @@ impl Game<'_> {
             self.audio
                 .play("minecraft:entity.ender_eye.death", Some(at), 1.0, 1.0);
             if eye.survive {
-                // new ItemEntity(level, x, y, z, item): random spread, 0.2 up.
+                // new ItemEntity(level, x, y, z, getItem()): the thrown
+                // stack, with a random spread and 0.2 up.
                 let vx = self.world.random.next_double() * 0.2 - 0.1;
                 let vz = self.world.random.next_double() * 0.2 - 0.1;
-                let stack = ItemStack {
-                    item: "minecraft:ender_eye".into(),
-                    count: 1,
-                    damage: 0,
-                    extra: None,
-                };
-                self.spawn_item(stack, at, [vx, 0.2, vz], 0);
+                self.spawn_item(eye.item.clone(), at, [vx, 0.2, vz], 0);
             } else {
                 shattered.push(at.map(|v| v.floor() as i32));
             }
@@ -1532,36 +1623,46 @@ impl Game<'_> {
             }
         }
     }
-    /// ThrownItemRenderer: the ender eye item facing the camera.
+    /// `ThrownItemRenderer` (scale 1, full-bright) for the eyes in flight: the
+    /// stack each carries (`ItemSupplier.getItem`, `DATA_ITEM_STACK`) as its
+    /// GROUND item model, turned to face the camera.
     fn eye_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
-        let Some(r) = self.gui.atlas.sprites.get("item/ender_eye").copied() else {
+        if self.end.eyes.is_empty() {
             return;
-        };
+        }
         let alpha = self.clock.fraction();
-        let (yaw, pitch) = (self.yaw.to_radians(), self.pitch.to_radians());
-        let right = glam::Vec3::new(-yaw.cos(), 0.0, -yaw.sin()) * 0.25;
-        let up = glam::Vec3::new(
-            -yaw.sin() * pitch.sin(),
-            pitch.cos(),
-            yaw.cos() * pitch.sin(),
-        ) * 0.25;
+        let orientation = glam::Mat4::from_quat(self.camera_orientation());
+        let light = horizon_client::block_entity_render::vertex_light(0xFF);
         for eye in &self.end.eyes {
-            let p = eye.previous + (eye.position - eye.previous) * alpha - camera;
-            out.extend(eye_quad(p.as_vec3(), right, up, r));
+            let p = eye.previous + (eye.position - eye.previous) * alpha;
+            let owner = super::item_draw::owner_at(p.to_array(), 0.0, "minecraft:eye_of_ender");
+            let state = self.resolve_item(
+                &eye.item,
+                horizon_assets::item_model::DisplayContext::Ground,
+                Some(&owner),
+                0,
+            );
+            if state.is_empty() {
+                continue;
+            }
+            let pose = glam::Mat4::from_translation((p - camera).as_vec3()) * orientation;
+            self.submit_item_world(&state, pose, light, out);
         }
     }
 
     // ---- End gateway travel for the entities ----
 
     /// `EndGatewayBlock.entityInside` for the items, mobs and thrown ender
-    /// pearls in the End: the gateway blocks their box swept through. A
-    /// gateway that is cooling down (`TheEndGatewayBlockEntity.triggerCooldown`)
-    /// takes nobody in. `entityInside` comes from the entity's own tick
+    /// pearls: the gateway blocks their box swept through. It has no dimension
+    /// test, so a gateway outside the End takes them in too (without a saved
+    /// exit it has no destination there). A gateway that is cooling down
+    /// (`TheEndGatewayBlockEntity.triggerCooldown`) takes nobody in.
+    /// `entityInside` comes from the entity's own tick
     /// (`applyEffectsFromBlocks`), and `ServerLevel.tick` ticks only the
     /// entities in entity-ticking chunks: one past the simulation distance
     /// enters none (and costs nothing here, however many lie there).
     pub(super) fn find_end_gateway_portals(&mut self) {
-        if self.remote.is_some() || self.dim != Dim::End {
+        if self.remote.is_some() {
             return;
         }
         let is_gateway = |game: &Self, p: BlockPos| {
@@ -1681,7 +1782,7 @@ impl Game<'_> {
 
     fn handle_end_gateway_portals_phase(&mut self, after_move: bool) {
         // Nobody in a gateway: nothing to look up.
-        if self.remote.is_some() || self.dim != Dim::End || self.end.gateways.is_empty() {
+        if self.remote.is_some() || self.end.gateways.is_empty() {
             return;
         }
         // `handlePortal` runs in the entity's tick: one past the simulation
@@ -1771,6 +1872,9 @@ impl Game<'_> {
             )
         ) {
             let (job, target) = self.gateway_job([gateway.x, gateway.y, gateway.z]);
+            if job == GatewayJob::NoDestination {
+                return;
+            }
             let arrival = GatewayArrival {
                 traveller: Arriving::Live(id),
                 job,
@@ -1782,9 +1886,12 @@ impl Game<'_> {
             return;
         }
         if let Some(i) = self.creatures.projectiles.iter().position(|p| p.id == id) {
+            let (job, target) = self.gateway_job([gateway.x, gateway.y, gateway.z]);
+            if job == GatewayJob::NoDestination {
+                return;
+            }
             let pearl = Box::new(self.creatures.projectiles.remove(i));
             self.native_leave_skip(id);
-            let (job, target) = self.gateway_job([gateway.x, gateway.y, gateway.z]);
             let arrival = GatewayArrival {
                 traveller: Arriving::Pearl(pearl),
                 job,
@@ -1800,7 +1907,7 @@ impl Game<'_> {
     /// The entities that reached a gateway's exit: they land where the
     /// gateway leads, once its chunks have loaded.
     pub(super) fn resolve_end_gateway_arrivals(&mut self) -> Result<()> {
-        if self.remote.is_some() || self.dim != Dim::End {
+        if self.remote.is_some() {
             return Ok(());
         }
         for arrival in std::mem::take(&mut self.end.arrivals) {
@@ -1882,19 +1989,17 @@ impl Game<'_> {
                 .chain(self.gateway_trip_jobs())
                 .filter_map(|job| match job {
                     GatewayJob::Find { gateway, .. } => Some(gateway),
-                    GatewayJob::Known { .. } => None,
+                    GatewayJob::Known { .. } | GatewayJob::NoDestination => None,
                 })
                 .collect();
             self.end.search.retain(|(g, _)| waiting.contains(g));
         }
-        // The pearls' portal tickets hold End chunks, and run out there
+        // The pearls' portal tickets hold their chunks, and run out there
         // (TicketType.PORTAL's timeout).
-        if in_end {
-            self.end.tickets.retain_mut(|(_, ticks)| {
-                *ticks = ticks.saturating_sub(1);
-                *ticks > 0
-            });
-        }
+        self.end.tickets.retain_mut(|(_, ticks)| {
+            *ticks = ticks.saturating_sub(1);
+            *ticks > 0
+        });
         let mut areas = Vec::new();
         let arrivals = self.end.arrivals.iter().map(|a| {
             (
@@ -1902,7 +2007,7 @@ impl Game<'_> {
                 (a.target.z.floor() as i32) >> 4,
             )
         });
-        let tickets = self.end.tickets.iter().filter(|_| in_end);
+        let tickets = self.end.tickets.iter();
         let sources = self
             .end
             .arrivals
@@ -1927,40 +2032,6 @@ impl Game<'_> {
         }
         self.end.areas = areas;
     }
-}
-
-/// item/generated's ground display `translation [0, 2, 0]` is 2/16 of a block, and
-/// ThrownItemRenderer draws the eye at scale 1.0.
-const GROUND_LIFT: f32 = 0.125;
-
-/// `ThrownItemRenderer.submit`: the four camera-facing vertices of an eye of ender at `at` (the
-/// entity's position; the quad itself is lifted above it). `right` and `up` are the camera's axes
-/// times the quad's 0.25 half extent.
-fn eye_quad(
-    at: glam::Vec3,
-    right: glam::Vec3,
-    up: glam::Vec3,
-    r: horizon_client::hud::Rect,
-) -> [Vertex; 4] {
-    // The lift is along the billboard's own up axis (the camera's up, so world +Y only at pitch 0):
-    // item/ender_eye parents item/generated with no display override, so its ground transform's
-    // `translation [0, 2, 0]` = 0.125 blocks applies here.
-    let c = at + up.normalize() * GROUND_LIFT;
-    [
-        (c - right - up, [r.u0, r.v1]),
-        (c + right - up, [r.u1, r.v1]),
-        (c + right + up, [r.u1, r.v0]),
-        (c - right + up, [r.u0, r.v0]),
-    ]
-    .map(|(pos, uv)| Vertex {
-        normal: [0; 4],
-        pos: pos.to_array(),
-        uv,
-        layer: 0,
-        color: 0xFFFF_FFFF,
-        light: (15 * 16) | ((15 * 16) << 8),
-        glint_uv: [0.0, 0.0],
-    })
 }
 
 #[cfg(test)]
@@ -2095,11 +2166,14 @@ mod tests {
         }
         let empty = BlockEntity::EndGateway(EndGateway::default());
         for entity in [None, Some(&empty)] {
+            // A gateway without an exit searches outward, however far out it is;
+            // `getPortalPosition` runs that search only in the End
+            // (`Game::gateway_job` refuses it elsewhere).
             assert_eq!(
                 GatewayJob::for_gateway(gateway, entity),
-                GatewayJob::Known {
-                    exit: END_SPAWN,
-                    exact: true
+                GatewayJob::Find {
+                    gateway,
+                    exact: false
                 }
             );
             let nearby = [96, 75, 0];
@@ -2124,49 +2198,56 @@ mod tests {
         }
     }
 
-    /// The eye sprite's atlas region; only its UVs are used here.
-    fn eye_rect() -> horizon_client::hud::Rect {
-        horizon_client::hud::Rect {
-            u0: 0.0,
-            v0: 0.0,
-            u1: 1.0,
-            v1: 1.0,
-            w: 16,
-            h: 16,
-        }
-    }
-
+    /// `EnderEyeItem.use` gives the eye one of the thrown stack
+    /// (`EyeOfEnder.setItem`), and `EyeOfEnder.tick` drops that stack back
+    /// when the eye survives: a renamed eye comes back with its name.
     #[test]
-    fn a_thrown_eye_is_lifted_by_the_item_ground_transform() {
-        let right = glam::Vec3::X * 0.25;
-        let up = glam::Vec3::Y * 0.25;
-        let quad = eye_quad(glam::Vec3::new(0.0, 100.0, 0.0), right, up, eye_rect());
-        let corners = quad.map(|v| glam::Vec3::from_array(v.pos));
-        let centre = corners.iter().copied().sum::<glam::Vec3>() / 4.0;
-        let low = corners.iter().copied().reduce(glam::Vec3::min).unwrap();
-        let high = corners.iter().copied().reduce(glam::Vec3::max).unwrap();
-        // The eye at y = 100 + item/generated's 0.125 lift.
-        assert!(
-            centre.abs_diff_eq(glam::Vec3::new(0.0, 100.125, 0.0), 1e-5),
-            "{centre}"
-        );
-        assert_eq!((low.x, high.x), (-0.25, 0.25));
-        assert_eq!((high.x - low.x) * 0.5, 0.25);
-        assert_eq!((high.y - low.y) * 0.5, 0.25);
-        // ThrownItemRenderer draws the eye full-bright.
-        assert!(quad.iter().all(|v| v.light == 0xF0F0));
-    }
-
-    #[test]
-    fn a_thrown_eye_is_lifted_along_the_cameras_up_axis() {
-        // A camera tilted down 45 degrees: its up axis is (0, 1, 1)/sqrt(2), so the lift must
-        // move the quad along that axis, not straight up world Y.
-        let up_dir = glam::Vec3::new(0.0, 1.0, 1.0).normalize();
-        let at = glam::Vec3::new(0.0, 100.0, 0.0);
-        let quad = eye_quad(at, glam::Vec3::X * 0.25, up_dir * 0.25, eye_rect());
-        let corners = quad.map(|v| glam::Vec3::from_array(v.pos));
-        let centre = corners.iter().copied().sum::<glam::Vec3>() / 4.0;
-        assert!((centre - at).abs_diff_eq(up_dir * 0.125, 1e-5), "{centre}");
+    #[ignore = "daily"]
+    fn a_thrown_eye_drops_back_the_stack_it_was_thrown_from() {
+        use horizon_core::nbt::Tag;
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let root =
+                std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+            let terrain = VanillaTerrain::new(
+                horizon_client::vanillagen::TerrainResources {
+                    dir: &root.join("worldgen"),
+                    data: Some(&game.pack.data_changes),
+                    registry: game.pack.assets.registry,
+                    biomes: &game.res.core.biomes,
+                    item_data: &game.res.core.item_data,
+                },
+                1234,
+            )
+            .unwrap();
+            game.end.set_locator(Some(Arc::new(terrain)));
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    Vec3::new(10.5, 64.0, -3.25),
+                )
+                .unwrap(),
+            );
+            let components =
+                Tag::compound([("minecraft:custom_name", Tag::String("Seeker".into()))]);
+            let (damage, extra) = horizon_client::item_data::decode_components(Some(&components));
+            let thrown = ItemStack {
+                item: "minecraft:ender_eye".into(),
+                count: 3,
+                damage,
+                extra,
+            };
+            *game.held_mut() = Some(thrown.clone());
+            assert!(game.use_ender_eye(&thrown, false).unwrap());
+            assert_eq!(game.end.eyes.len(), 1, "the eye is thrown");
+            game.end.eyes[0].survive = true;
+            let before = game.dropped.len();
+            for _ in 0..81 {
+                game.tick_eyes();
+            }
+            assert!(game.end.eyes.is_empty(), "the eye dies on tick 81");
+            let dropped: Vec<_> = game.dropped.iter().skip(before).map(|d| &d.stack).collect();
+            assert_eq!(dropped, [&ItemStack { count: 1, ..thrown }]);
+        });
     }
 
     /// `endFlashPosition`'s direction: the flash sprite's centre, 100 blocks away.
@@ -2181,8 +2262,28 @@ mod tests {
             assert!((at(x, y).length() - 100.0).abs() < 1e-3);
         }
     }
+
+    #[test]
+    fn gateway_footprint_loaded_requires_all_boundary_chunks() {
+        use horizon_client::chunk::Chunk;
+        use horizon_world::registry::BlockStateId;
+
+        let mut world = horizon_client::world::World::new(BlockStateId(0), 0);
+        world.chunks.insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+
+        let origin = [15, 75, 8];
+        assert!(world.loaded(origin[0], origin[2]));
+        assert!(!Game::is_gateway_footprint_loaded(&world, origin));
+
+        world.chunks.insert((1, 0), Arc::new(Chunk::empty(1, 0)));
+        assert!(Game::is_gateway_footprint_loaded(&world, origin));
+    }
 }
 
 #[cfg(test)]
 #[path = "end/gateway_cooldown_tests.rs"]
 mod cooldown_tests;
+
+#[cfg(test)]
+#[path = "end/pending_gateway_tests.rs"]
+mod pending_gateway_tests;

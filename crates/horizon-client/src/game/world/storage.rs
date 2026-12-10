@@ -12,6 +12,35 @@ use horizon_core::random::RandomSource;
 pub(super) fn is_shulker_box(name: &str) -> bool {
     name.ends_with("shulker_box")
 }
+/// The custom statistic a container block's `useWithoutItem` awards when it
+/// opens: `ChestBlock.getOpenChestStat` is `Stats.OPEN_CHEST` for every chest
+/// block (`CopperChestBlock` extends `ChestBlock` and does not override it),
+/// with `TrappedChestBlock`'s `TRIGGER_TRAPPED_CHEST` the only override;
+/// `BarrelBlock` awards `OPEN_BARREL`, `ShulkerBoxBlock` `OPEN_SHULKER_BOX`,
+/// and a hopper, dropper or dispenser `INSPECT_HOPPER`/`_DROPPER`/`_DISPENSER`.
+/// The ender chest's `OPEN_ENDERCHEST` comes from its own path.
+pub(super) fn open_stat(name: &str) -> Option<&'static str> {
+    match name {
+        "minecraft:trapped_chest" => Some("trigger_trapped_chest"),
+        "minecraft:barrel" => Some("open_barrel"),
+        "minecraft:hopper" => Some("inspect_hopper"),
+        "minecraft:dropper" => Some("inspect_dropper"),
+        "minecraft:dispenser" => Some("inspect_dispenser"),
+        n if is_chest_block(n) => Some("open_chest"),
+        n if is_shulker_box(n) => Some("open_shulker_box"),
+        _ => None,
+    }
+}
+/// Why a container's menu did not open.
+pub(super) enum ContainerRefusal {
+    /// A carrier transfer holds this cell: its block entity's container
+    /// does not open while the operation runs. Horizon's own fence, so
+    /// no vanilla `useWithoutItem` follows.
+    CarrierFence,
+    /// `BaseContainerBlockEntity.createMenu`: the opener cannot unlock
+    /// the container, and `sendChestLockedNotifications` named it.
+    Locked,
+}
 impl Game<'_> {
     /// `ServerPlayerGameMode.useItemOn` for a spectator: the block's menu
     /// (`BlockState.getMenuProvider`) opens, and nothing else happens. The
@@ -34,11 +63,10 @@ impl Game<'_> {
             .name
             .clone();
         let container = is_shulker_box(&name)
+            || is_chest_block(&name)
             || matches!(
                 name.trim_start_matches("minecraft:"),
-                "chest"
-                    | "trapped_chest"
-                    | "barrel"
+                "barrel"
                     | "hopper"
                     | "dispenser"
                     | "dropper"
@@ -55,13 +83,15 @@ impl Game<'_> {
         // BaseContainerBlockEntity.canOpen: a spectator opens no container that still
         // has a loot table to unpack (it clears while it rolls, on first open).
         // ServerPlayer.openMenu sends the refused spectator a red action bar.
-        if self
-            .world
-            .chunks
-            .get(&(key.0 >> 4, key.2 >> 4))
-            .and_then(|c| c.saved.as_ref())
-            .is_some_and(|s| s.pending_loot.contains_key(&key))
-        {
+        let has_pending_loot = |k: (i32, i32, i32)| {
+            self.world
+                .chunks
+                .get(&(k.0 >> 4, k.2 >> 4))
+                .and_then(|c| c.saved.as_ref())
+                .is_some_and(|s| s.pending_loot.contains_key(&k))
+        };
+        let partner = self.chest_partner(key).map(|(other, _)| other);
+        if has_pending_loot(key) || partner.is_some_and(has_pending_loot) {
             self.send_overlay_message(
                 Text::translate("container.spectatorCantOpen", &[])
                     .with_color(horizon_client::text::RED),
@@ -90,16 +120,18 @@ impl Game<'_> {
     /// a double chest, which asks both halves' `canOpen`): a `lock` the opener
     /// cannot unlock refuses the menu with `sendChestLockedNotifications` -
     /// the action bar names the container and one chest-locked sound plays.
-    /// True when the open is refused.
-    pub(super) fn refuse_locked_container(&mut self, key: (i32, i32, i32), name: &str) -> bool {
+    /// `Some` when the open is refused.
+    pub(super) fn refuse_locked_container(
+        &mut self,
+        key: (i32, i32, i32),
+        name: &str,
+    ) -> Option<ContainerRefusal> {
         // A carrier transfer fence holds this cell: its block entity's
         // container does not open while the operation runs.
         if self.world.carrier_fences.locks_cell(&[key.0, key.1, key.2]) {
-            return true;
+            return Some(ContainerRefusal::CarrierFence);
         }
-        let Some(default_key) = horizon_client::containers::default_name_key(name) else {
-            return false;
-        };
+        let default_key = horizon_client::containers::default_name_key(name)?;
         // `LockCode.canUnlock` reads `Player.getMainHandItem`, whichever
         // hand the click came from.
         let hand = self.stack_in(self.selected).cloned();
@@ -115,7 +147,7 @@ impl Game<'_> {
             .flatten()
             .any(|&half| self.container_locked_for(half, spectator, hand.as_ref()))
         {
-            return false;
+            return None;
         }
         // The display name of the provider the player tried to open: a double
         // chest is named by its right half, else its left, else
@@ -151,7 +183,7 @@ impl Game<'_> {
         };
         self.audio
             .play("minecraft:block.chest.locked", Some(at), 1.0, 1.0);
-        true
+        Some(ContainerRefusal::Locked)
     }
     /// ShulkerBoxSlot.mayPlace: no shulker box inside a shulker box.
     pub(super) fn refuses(&self, slot: usize, stack: &ItemStack) -> bool {
@@ -517,12 +549,13 @@ impl Game<'_> {
             .as_deref()
             .is_some_and(is_shulker_box)
         {
-            batch.sprite_region(
+            // `ShulkerBoxScreen.extractBackground`.
+            batch.texture_blit(
                 atlas,
                 "gui/container/shulker_box",
                 [ox, oy, 176.0, 167.0],
-                256.0,
-                256.0,
+                [0.0; 2],
+                [256.0; 2],
             );
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
             // ShulkerBoxScreen draws the menu's title: the box's custom name
@@ -541,21 +574,17 @@ impl Game<'_> {
         }
         let rows = self.chest_rows().unwrap_or(3);
         let top = rows as f32 * 18.0 + 17.0;
-        batch.sprite_region(
+        // `ContainerScreen.extractBackground`: two blits of the original texture;
+        // the player inventory starts at v = 126 even for fewer container rows.
+        let texture = "gui/container/generic_54";
+        batch.texture_blit(atlas, texture, [ox, oy, 176.0, top], [0.0; 2], [256.0; 2]);
+        batch.texture_blit_baked(
             atlas,
-            "gui/container/generic_54",
-            [ox, oy, 176.0, top],
-            256.0,
-            256.0,
+            texture,
+            [ox, oy + top, 176.0, 96.0],
+            [0.0, 126.0],
+            [256.0; 2],
         );
-        // The player half of the texture starts at v = 126.
-        if let Some(mut r) = atlas.sprites.get("gui/container/generic_54").copied() {
-            let (du, dv) = ((r.u1 - r.u0) / r.w as f32, (r.v1 - r.v0) / r.h as f32);
-            r.v0 += 126.0 * dv;
-            r.v1 = r.v0 + 96.0 * dv;
-            r.u1 = r.u0 + 176.0 * du;
-            batch.rect_uv(ox, oy + top, 176.0, 96.0, r, u32::MAX);
-        }
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
         let title = self.chest_title(rows);
         super::screen_info::name_container(|| title.plain());
@@ -615,6 +644,34 @@ mod tests {
                 "{block}"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn spectator_opens_copper_chest_and_sees_contents() {
+        let mut resources = None;
+        let mut game = super::super::game_tests::tests::server_game(&mut resources);
+        let state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:copper_chest")
+            .unwrap();
+        let pos = (8, 64, 8);
+        game.world.set(pos.0, pos.1, pos.2, state).unwrap();
+        let mut slots = vec![None; 27];
+        slots[0] = Some(ItemStack::new("minecraft:diamond", 3));
+        game.world
+            .block_entities
+            .insert(pos, BlockEntity::Chest(slots));
+
+        game.spectator_open_menu([pos.0, pos.1, pos.2]);
+
+        assert_eq!(game.container, Some(pos));
+        assert_eq!(
+            game.container_slot(0).as_ref().map(|s| (&*s.item, s.count)),
+            Some(("minecraft:diamond", 3))
+        );
     }
 
     #[test]
@@ -819,3 +876,7 @@ mod lock_tests {
         assert!(game.titles.overlay.is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/container_open_stat_tests.rs"]
+mod container_open_stat_tests;

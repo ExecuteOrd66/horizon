@@ -1,7 +1,7 @@
 //! Shader API 0.2's kept resources (#16011 item 4): every manifest rule of `[kept]`,
 //! `[[resource]]`, a kept `output` and options' `resets`.
 use horizon_shader_api::kept::{Element, Format, Keep, Shape};
-use horizon_shader_api::{MANIFEST, Manifest, Pack, check};
+use horizon_shader_api::{MANIFEST, Manifest, Pack, StageKind, check, compose};
 
 const HEAD: &str = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n";
 /// The pass that draws the picture, after every other entry.
@@ -394,14 +394,26 @@ fn what_four_targets_took_still_passes() {
 }
 
 /// 16 outputs at most, the bindings below the scene's, whatever they take: 17 at 0.25 are
-/// 17/16 of a texture. (Today the 12 post passes allow 11.)
+/// 17/16 of a texture.
 #[test]
 fn post_outputs_are_at_most_sixteen() {
-    let e = parse(&outputs(&[Some(0.25); 16])).unwrap_err();
-    assert!(e.contains("post passes; a pack may chain 12"), "{e}");
+    parse(&outputs(&[Some(0.25); 16])).unwrap();
     refused(
         &outputs(&[Some(0.25); 17]),
         "17 [[post]] outputs; a pack may write 16",
+    );
+}
+
+/// A pack may chain 40 post passes: a traced GI chain (bloom, AO, ReSTIR, a temporal denoise,
+/// light probes and bounced light, each with its kept copy) takes about 32.
+#[test]
+fn a_pack_chains_forty_post_passes() {
+    let pass = |i: usize| format!("[[post]]\nfile = \"p{i}.wgsl\"\n");
+    // `parse` adds the pass that draws the picture.
+    parse(&(0..39).map(pass).collect::<String>()).unwrap();
+    refused(
+        &(0..40).map(pass).collect::<String>(),
+        "41 post passes; a pack may chain 40",
     );
 }
 
@@ -453,6 +465,41 @@ fn an_output_writes_a_kept_texture_at_its_size() {
         last.unwrap_err()
             .contains("the last [[post]] pass draws the picture")
     );
+}
+
+/// A pass with an `output` keeps its alpha, whether it writes a target of the pack's own or a kept
+/// texture: the pack reads the data it stores there back. The pass that draws the next `previous`
+/// (and the last, which draws the picture) still gets alpha 1.
+#[test]
+fn an_output_keeps_the_pass_s_alpha() {
+    // `tex` is rgba16float here, not RES's r32float, so the alpha it keeps is a channel it has.
+    let tex =
+        "[[resource]]\nname = \"tex\"\nformat = \"rgba16float\"\nsize = [4, 4]\nkeep = \"view\"\n";
+    let manifest = format!(
+        "{HEAD}{tex}[[post]]\nfile = \"own.wgsl\"\noutput = \"own\"\n\
+         [[post]]\nfile = \"kept.wgsl\"\noutput = \"tex\"\n\
+         [[post]]\nfile = \"chain.wgsl\"\n{LAST}"
+    );
+    let post = "fn post(input: PostInput) -> vec4<f32> { return input.color; }\n";
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(MANIFEST.to_owned(), manifest.into_bytes());
+    for file in ["own.wgsl", "kept.wgsl", "chain.wgsl", "last.wgsl"] {
+        files.insert(file.to_owned(), post.as_bytes().to_vec());
+    }
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let kept = "return post(PostInput(in.uv, in.position.xy, color, depth_at(in.uv)));";
+    let opaque = ").rgb, 1.0);";
+    for (file, keeps) in [
+        ("own.wgsl", true),
+        ("kept.wgsl", true),
+        ("chain.wgsl", false),
+        ("last.wgsl", false),
+    ] {
+        let text = compose(&pack, StageKind::Post, file).text;
+        assert_eq!(text.contains(kept), keeps, "{file}");
+        assert_eq!(text.contains(opaque), !keeps, "{file}");
+    }
 }
 
 #[test]

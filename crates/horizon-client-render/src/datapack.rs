@@ -10,6 +10,7 @@ use std::{
 };
 use {
     horizon_core::nbt::Tag,
+    horizon_world::pack_filter::PackFilter,
     horizon_world::worldgen::{
         overrides,
         overrides::{PackFile, WorldgenOverrides},
@@ -90,10 +91,15 @@ impl DataPack {
             })
             .unwrap_or_default()
     }
+    /// The `filter` section of `pack.mcmeta` (`ResourceFilterSection`): what
+    /// the pack hides of every pack below it, the built-in one included.
+    pub fn filter(&self) -> Option<PackFilter> {
+        PackFilter::from_meta(&self.id, &self.mcmeta())
+    }
     /// The `pack.mcmeta` as JSON, empty when it is missing or unreadable.
     fn mcmeta(&self) -> serde_json::Value {
         self.read("pack.mcmeta")
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| crate::packs::parse_meta(&b))
             .unwrap_or_default()
     }
 }
@@ -149,27 +155,51 @@ pub(crate) fn discover_folder_with(
                 continue;
             }
         };
-        if path.is_dir() && folder_metadata_present(&path) {
-            packs.push(DataPack {
-                id: format!("file/{name}"),
-                source: ResourceSource::directory(path),
-                selection: None,
-            });
+        let id = format!("file/{name}");
+        let source = if path.is_dir() && folder_metadata_present(&path) {
+            ResourceSource::directory(path)
         } else if path
             .file_name()
             .is_some_and(|n| n.to_string_lossy().ends_with(".zip"))
             && let Ok(z) = Zip::open(&path)
             && z.contains("pack.mcmeta")
         {
+            ResourceSource::opened_archive(z)
+        } else {
+            continue;
+        };
+        if let Some(source) = with_overlays(&id, source) {
             packs.push(DataPack {
-                id: format!("file/{name}"),
-                source: ResourceSource::opened_archive(z),
+                id,
+                source,
                 selection: None,
             });
         }
     }
     packs.sort_by(|a, b| a.id.cmp(&b.id));
     packs
+}
+/// `Pack.readPackMetadata` and `Pack.open`: the pack's resources with the
+/// `overlays` entries that apply to the data pack format laid over its base
+/// (`OverlayedPackResources`), so every reader of the pack sees them. None
+/// when the overlay section does not parse: vanilla then drops the pack.
+fn with_overlays(id: &str, base: ResourceSource) -> Option<ResourceSource> {
+    let meta = base
+        .read("pack.mcmeta")
+        .ok()
+        .and_then(|bytes| crate::packs::parse_meta(&bytes))
+        .unwrap_or_default();
+    let overlays = match crate::packs::overlays_for(&meta, horizon_core::version::DATA_PACK_FORMAT)
+    {
+        Ok(overlays) => overlays,
+        Err(error) => {
+            log::warn!("Failed to read pack {id} metadata: {error}");
+            return None;
+        }
+    };
+    ResourceSource::overlaid(base, &overlays)
+        .inspect_err(|error| log::warn!("Failed to open pack {id}: {error}"))
+        .ok()
 }
 /// `Pack.readPackMetadata`: even its fallback codec requires a pack section
 /// and description. Keep this folder gate separate from format compatibility
@@ -200,9 +230,13 @@ pub fn feature_packs(resources: &Path) -> Vec<DataPack> {
     for e in entries.flatten() {
         let path = e.path();
         if path.join("pack.mcmeta").exists() {
+            let id = e.file_name().to_string_lossy().into_owned();
+            let Some(source) = with_overlays(&id, ResourceSource::directory(path)) else {
+                continue;
+            };
             let mut pack = DataPack {
-                id: e.file_name().to_string_lossy().into_owned(),
-                source: ResourceSource::directory(path),
+                id,
+                source,
                 selection: None,
             };
             let meta = pack.mcmeta();
@@ -360,70 +394,6 @@ pub fn temp_folder() -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("mcworld-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
-}
-/// `PackSelectionScreen.onFilesDrop`'s `PackDetector`: a zip is a pack; a
-/// folder is one when it holds a `pack.mcmeta`, or exactly one folder that
-/// does (a folder zipped by the system, which adds a wrapper). Copied into
-/// `dir`; false when `path` is no pack, or when part of it could not be copied.
-pub fn copy_pack(path: &Path, dir: &Path) -> bool {
-    fn copy_dir(from: &Path, at: &Path) -> bool {
-        let mut whole = true;
-        if let Err(e) = std::fs::create_dir_all(at) {
-            log::warn!("Horizon: {} is not made: {e}", at.display());
-            whole = false;
-        }
-        for entry in std::fs::read_dir(from).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let to = at.join(entry.file_name());
-            let copied = if path.is_dir() {
-                copy_dir(&path, &to)
-            } else {
-                match std::fs::copy(&path, &to) {
-                    Ok(_) => true,
-                    Err(e) => {
-                        log::warn!(
-                            "Horizon: {} is not copied into the pack: {e}",
-                            path.display()
-                        );
-                        false
-                    }
-                }
-            };
-            whole &= copied;
-        }
-        whole
-    }
-    let name = || {
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    };
-    if path.is_file() {
-        return path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-            && {
-                let _ = std::fs::create_dir_all(dir);
-                std::fs::copy(path, dir.join(name())).is_ok()
-            };
-    }
-    if !path.is_dir() {
-        return false;
-    }
-    if path.join("pack.mcmeta").is_file() {
-        return copy_dir(path, &dir.join(name()));
-    }
-    let own: Vec<PathBuf> = std::fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join("pack.mcmeta").is_file())
-        .collect();
-    match own.as_slice() {
-        [one] => copy_dir(one, &dir.join(one.file_name().unwrap_or_default())),
-        _ => false,
-    }
 }
 /// What's in a folder of packs, to notice packs added or removed while the
 /// screen shows it (`PackSelectionScreen.Watcher`).
@@ -716,6 +686,8 @@ pub struct DataStore {
     pub slot_sources: BTreeMap<String, serde_json::Value>,
     /// Slot-source tags belong to the same loaded snapshot as their definitions.
     pub slot_source_tags: BTreeMap<String, Vec<TagEntryOf>>,
+    /// Registry-definition parse errors reject the candidate, retaining the loaded snapshot.
+    pub slot_source_errors: Vec<(String, String)>,
     /// The content tables' raw files from the packs after the built-in one:
     /// Server JSON resources (recipes, loot, enchantments, songs, instruments,
     /// predicates, modifiers, advancements, registries, data maps and tags), by
@@ -724,12 +696,16 @@ pub struct DataStore {
     pub files: BTreeMap<String, Vec<Vec<u8>>>,
     /// Functions that failed to parse (id, message), for logging.
     pub errors: Vec<(String, String)>,
+    /// The loaded packs' `pack.mcmeta` filters, lowest pack first. Each has
+    /// already hidden what it matches of the packs below it here; the tables
+    /// apply them to the resource root, below every pack.
+    pub filters: Vec<PackFilter>,
 }
 /// `<kind-dir>/<ns>:<path>` for a pack file the content tables read:
 /// `recipe/`, `recipe_filter/`, `loot_table/`, `advancement/`, `trade_set/`,
 /// `villager_trade/`, `dialog/`, `damage_type/`, `dimension_type/`, `data_maps/`, enchantments, songs,
-/// instruments, predicates, item modifiers or `tags/<sub>/`, where the id keeps the sub
-/// path so a nested tag kind stays addressable.
+/// instruments, predicates, item modifiers, trim materials and patterns, or
+/// `tags/<sub>/`, where the id keeps the sub path so a nested tag kind stays addressable.
 fn content_id(file: &str) -> Option<String> {
     let rest = file.strip_prefix("data/")?;
     let (ns, rest) = rest.split_once('/')?;
@@ -737,7 +713,8 @@ fn content_id(file: &str) -> Option<String> {
     let kind = match kind {
         "recipe" | "recipe_filter" | "loot_table" | "advancement" | "trade_set"
         | "villager_trade" | "dialog" | "damage_type" | "dimension_type" | "data_maps"
-        | "enchantment" | "jukebox_song" | "instrument" | "predicate" | "item_modifier" => kind,
+        | "enchantment" | "jukebox_song" | "instrument" | "predicate" | "item_modifier"
+        | "trim_material" | "trim_pattern" => kind,
         // A tag id is `{ns}:{path-under-tags}` (`tags/worldgen/biome/
         // test:sub/mytag`), the whole path after the namespace, so nested
         // registries keep their directory (`TagLoader`'s id shape).
@@ -747,6 +724,14 @@ fn content_id(file: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("{kind}/{ns}:{}", rest.strip_suffix(".json")?))
+}
+/// Whether `filter` hides the file a [`DataStore::files`] key names:
+/// `<kind>/<ns>:<path>` is `data/<ns>/<kind>/<path>.json`, tags included
+/// (`tags/<ns>:<registry>/<path>`).
+pub fn hides_content(filter: &PackFilter, key: &str) -> bool {
+    key.split_once('/')
+        .and_then(|(kind, id)| Some((kind, id.split_once(':')?)))
+        .is_some_and(|(kind, (ns, path))| filter.hides(ns, &format!("{kind}/{path}.json")))
 }
 /// `ns:path` for a file `data/<ns>/<kind>/<path>.<ext>`.
 fn resource_id(file: &str, kind: &str, ext: &str) -> Option<String> {
@@ -859,7 +844,16 @@ impl DataStore {
         conditions: Option<&horizon_world::conditions::LoadConditions>,
     ) -> Self {
         let mut s = Self::default();
+        // Ids with an entry in `s.errors`, so an override scans the errors only
+        // when a lower pack's copy of that function failed.
+        let mut failed_functions = std::collections::BTreeSet::<String>::new();
         for pack in packs {
+            // `MultiPackResourceManager`: a pack's filter hides the matching
+            // files of every pack pushed before it.
+            if let Some(filter) = pack.filter() {
+                s.hide_lower(&filter);
+                s.filters.push(filter);
+            }
             // `tags` walks the whole tags tree, so a `tags/function` file is
             // listed by both kinds: handle every file once.
             let mut seen = std::collections::BTreeSet::new();
@@ -882,6 +876,8 @@ impl DataStore {
                 "slot_source",
                 "tags",
                 "trade_set",
+                "trim_material",
+                "trim_pattern",
                 "villager_trade",
             ]) {
                 if !seen.insert(f.clone()) {
@@ -896,14 +892,28 @@ impl DataStore {
                 {
                     s.files.entry(id).or_default().push(bytes);
                 }
-                if let Some(id) = resource_id(&f, "function", ".mcfunction")
-                    && let Some(bytes) = pack.read(&f)
-                {
-                    match parse_function(&id, &String::from_utf8_lossy(&bytes)) {
+                if let Some(id) = resource_id(&f, "function", ".mcfunction") {
+                    // `ServerFunctionLibrary.reload` compiles only the top
+                    // pack's file (`listMatchingResources`): when it cannot be
+                    // read or fails `CommandFunction.fromLines`, the function
+                    // is gone, and a lower pack's copy or error never counts.
+                    s.functions.remove(&id);
+                    if failed_functions.remove(&id) {
+                        s.errors.retain(|(old, _)| old != &id);
+                    }
+                    match pack
+                        .source
+                        .read(&f)
+                        .map_err(|error| error.to_string())
+                        .and_then(|bytes| parse_function(&id, &String::from_utf8_lossy(&bytes)))
+                    {
                         Ok(func) => {
                             s.functions.insert(id, func);
                         }
-                        Err(e) => s.errors.push((id, e)),
+                        Err(e) => {
+                            failed_functions.insert(id.clone());
+                            s.errors.push((id, e));
+                        }
                     }
                 } else if let Some(id) = resource_id(&f, "tags/function", ".json")
                     && let Some(bytes) = pack.read(&f)
@@ -949,11 +959,24 @@ impl DataStore {
                         slot.clear();
                     }
                     slot.extend(entries);
-                } else if let Some(id) = resource_id(&f, "slot_source", ".json")
-                    && let Some(bytes) = pack.read(&f)
-                    && let Ok(v) = serde_json::from_slice(&bytes)
-                {
-                    s.slot_sources.insert(id, v);
+                } else if let Some(id) = resource_id(&f, "slot_source", ".json") {
+                    // ResourceManagerRegistryLoadTask.load decodes only the
+                    // winning resource, not shadowed definitions or errors:
+                    // one it cannot read fails the load (PendingRegistration.loadFromResource).
+                    s.slot_sources.remove(&id);
+                    s.slot_source_errors.retain(|(old, _)| old != &id);
+                    match pack
+                        .source
+                        .read(&f)
+                        .map_err(|error| error.to_string())
+                        .and_then(|bytes| {
+                            serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+                        }) {
+                        Ok(value) => {
+                            s.slot_sources.insert(id, value);
+                        }
+                        Err(error) => s.slot_source_errors.push((id, error)),
+                    }
                 }
             }
         }
@@ -965,15 +988,41 @@ impl DataStore {
         }
         s
     }
+    /// Drops what the packs loaded so far hold of the files `filter` hides
+    /// (`FallbackResourceManager`'s `PackEntry.filterAll`): a filtering
+    /// pack and the packs above it start those ids afresh.
+    fn hide_lower(&mut self, filter: &PackFilter) {
+        // `ns:path` of the files `data/<ns>/<folder>/<path><ext>`.
+        let hidden = |folder: &str, id: &str, ext: &str| {
+            id.split_once(':')
+                .is_some_and(|(ns, path)| filter.hides(ns, &format!("{folder}/{path}{ext}")))
+        };
+        self.files.retain(|key, _| !hides_content(filter, key));
+        self.functions
+            .retain(|id, _| !hidden("function", id, ".mcfunction"));
+        self.errors
+            .retain(|(id, _)| !hidden("function", id, ".mcfunction"));
+        self.function_tags
+            .retain(|id, _| !hidden("tags/function", id, ".json"));
+        self.predicates
+            .retain(|id, _| !hidden("predicate", id, ".json"));
+        self.item_modifiers
+            .retain(|id, _| !hidden("item_modifier", id, ".json"));
+        self.slot_sources
+            .retain(|id, _| !hidden("slot_source", id, ".json"));
+        self.slot_source_errors
+            .retain(|(id, _)| !hidden("slot_source", id, ".json"));
+        self.slot_source_tags
+            .retain(|id, _| !hidden("tags/slot_source", id, ".json"));
+    }
     /// `ServerFunctionLibrary.getTag`: only valid function tags expand
-    /// (nested tags included, each function once).
+    /// (nested tags included, each function once, each tag resolved once).
     pub fn tag_functions(&self, id: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut seen_fns = std::collections::HashSet::new();
-        let mut seen_tags = std::collections::HashSet::new();
         let invalid = self.invalid_function_tags(id);
-        self.expand(id, &mut out, &mut seen_fns, &mut seen_tags, &invalid);
-        out
+        self.expand(id, &invalid)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     }
     /// `TagLoader.tryBuildTag`: missing required members invalidate their tag and
     /// required parents. Optional invalid children contribute nothing.
@@ -1017,72 +1066,236 @@ impl DataStore {
         }
         invalid
     }
-    /// Depth-first walk keeping first-seen order. Each tag is expanded at most
-    /// once, so reference cycles end and nesting depth is not capped.
+    /// Expands a tag keeping first-seen order, as if every reference were expanded afresh
+    /// with the tags being expanded at that moment (the stack of open tags) disabled: a tag
+    /// that is open again contributes nothing, which ends reference cycles.
+    ///
+    /// The walk uses an explicit stack, so a long chain cannot overflow the call stack, and a
+    /// finished tag is remembered so that a shared tag is not walked again, with two limits:
+    /// - Only a tag that is on no cycle is remembered: its walk reaches no tag that can be
+    ///   open when it is asked for again (such a tag would reach it back), so its list is the
+    ///   same whenever it is built. A tag on a cycle (its list can be cut short by the tags
+    ///   open above it) is handed to the entry that asked for it and walked again by the
+    ///   next one.
+    /// - A remembered list is freed once its last reference has been applied (references are
+    ///   counted in a first pass), and what stays is charged by the storage it holds, capped
+    ///   at `cache_cap` list slots: a list that would pass the cap is not remembered, and
+    ///   its tag is walked again, so the result is the same, only slower.
+    ///
+    /// A walk of more than [`MAX_EXPAND_STEPS`] entries (only a crafted pack with cycles
+    /// gets there) is refused with a warning: the tag resolves to no functions.
     fn expand<'a>(
         &'a self,
-        id: &'a str,
-        out: &mut Vec<String>,
-        seen_fns: &mut std::collections::HashSet<&'a str>,
-        seen_tags: &mut std::collections::HashSet<&'a str>,
+        root: &'a str,
         invalid: &std::collections::HashSet<&'a str>,
-    ) {
-        if invalid.contains(id) || !seen_tags.insert(id) {
-            return;
+    ) -> Vec<&'a str> {
+        self.expand_with(root, invalid, MAX_RETAINED_TAG_MEMBERS)
+    }
+    fn expand_with<'a>(
+        &'a self,
+        root: &'a str,
+        invalid: &std::collections::HashSet<&'a str>,
+        cache_cap: usize,
+    ) -> Vec<&'a str> {
+        use std::collections::{HashMap, HashSet};
+        struct Frame<'a> {
+            id: &'a str,
+            entries: &'a [TagEntryOf],
+            next: usize,
+            out: Vec<&'a str>,
+            seen: HashSet<&'a str>,
         }
-        let Some(entries) = self.function_tags.get(id) else {
-            return;
-        };
-        for (e, required, remove) in entries {
+        struct Finished<'a> {
+            id: &'a str,
+            list: Vec<&'a str>,
+        }
+        // How many entries still have to read each tag's finished members, and which tags
+        // are on a cycle (Tarjan's strongly connected components, without recursion).
+        let mut refs: HashMap<&'a str, usize> = HashMap::new();
+        let mut cyclic: HashSet<&'a str> = HashSet::new();
+        if !invalid.contains(root)
+            && let Some(entries) = self.function_tags.get(root)
+        {
+            let mut index: HashMap<&'a str, usize> = HashMap::from([(root, 0)]);
+            let mut low: HashMap<&'a str, usize> = HashMap::from([(root, 0)]);
+            let mut members: Vec<&'a str> = vec![root];
+            let mut on_members: HashSet<&'a str> = HashSet::from([root]);
+            let mut calls: Vec<(&'a str, &'a [TagEntryOf], usize)> = vec![(root, entries, 0)];
+            while let Some(top) = calls.last_mut() {
+                let (tag, entries, at) = (top.0, top.1, top.2);
+                top.2 += 1;
+                let Some((e, _, _)) = entries.get(at) else {
+                    calls.pop();
+                    if low[tag] == index[tag] {
+                        let mut component = Vec::new();
+                        while let Some(n) = members.pop() {
+                            on_members.remove(n);
+                            component.push(n);
+                            if n == tag {
+                                break;
+                            }
+                        }
+                        if component.len() > 1 {
+                            cyclic.extend(component);
+                        }
+                    }
+                    if let Some(&(parent, _, _)) = calls.last() {
+                        let lowest = low[parent].min(low[tag]);
+                        low.insert(parent, lowest);
+                    }
+                    continue;
+                };
+                let Some(inner) = e.strip_prefix('#').filter(|inner| !invalid.contains(inner))
+                else {
+                    continue;
+                };
+                let Some(inner_entries) = self.function_tags.get(inner) else {
+                    continue;
+                };
+                *refs.entry(inner).or_default() += 1;
+                if inner == tag {
+                    cyclic.insert(tag);
+                } else if let Some(&seen_at) = index.get(inner) {
+                    if on_members.contains(inner) {
+                        let lowest = low[tag].min(seen_at);
+                        low.insert(tag, lowest);
+                    }
+                } else {
+                    let n = index.len();
+                    index.insert(inner, n);
+                    low.insert(inner, n);
+                    members.push(inner);
+                    on_members.insert(inner);
+                    calls.push((inner, inner_entries, 0));
+                }
+            }
+        }
+        let mut done: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        let mut retained = 0usize;
+        // Open tags and where they are on the stack.
+        let mut open: HashMap<&'a str, usize> = HashMap::new();
+        let mut stack: Vec<Frame<'a>> = Vec::new();
+        let start =
+            |id: &'a str, stack: &mut Vec<Frame<'a>>, open: &mut HashMap<&'a str, usize>| {
+                if let Some(entries) = self.function_tags.get(id) {
+                    open.insert(id, stack.len());
+                    stack.push(Frame {
+                        id,
+                        entries,
+                        next: 0,
+                        out: Vec::new(),
+                        seen: HashSet::new(),
+                    });
+                }
+            };
+        if !invalid.contains(root) {
+            start(root, &mut stack, &mut open);
+        }
+        let mut finished: Option<Finished<'a>> = None;
+        let mut steps = 0usize;
+        let mut result = Vec::new();
+        while let Some(frame) = stack.last_mut() {
+            let Some((e, _required, remove)) = frame.entries.get(frame.next) else {
+                let frame = stack.pop().expect("frame was just borrowed");
+                open.remove(frame.id);
+                if stack.is_empty() {
+                    result = frame.out;
+                } else {
+                    finished = Some(Finished {
+                        id: frame.id,
+                        list: frame.out,
+                    });
+                }
+                continue;
+            };
+            steps += 1;
+            if steps > MAX_EXPAND_STEPS {
+                log::warn!(
+                    "Horizon: function tag {root} takes more than {MAX_EXPAND_STEPS} steps to \
+                     expand; it resolves to no functions"
+                );
+                return Vec::new();
+            }
+            let inner = e.strip_prefix('#').filter(|inner| !invalid.contains(inner));
+            let mut taken: Option<Finished<'a>> = None;
+            if let Some(inner) = inner {
+                if finished.as_ref().is_some_and(|f| f.id == inner) {
+                    taken = finished.take();
+                } else if open.contains_key(inner) {
+                    // Open again: contributes nothing.
+                } else if !done.contains_key(inner) && self.function_tags.contains_key(inner) {
+                    // Expand the child first; this entry is revisited afterwards.
+                    start(inner, &mut stack, &mut open);
+                    continue;
+                }
+            }
+            let members: &[&'a str] = match (&taken, inner) {
+                (Some(f), _) => &f.list,
+                (None, Some(inner)) => done.get(inner).map_or(&[], Vec::as_slice),
+                (None, None) => &[],
+            };
             // A removal (a `remove` list's entry, after the file's values)
             // takes an id or a tag's members out of the set built so far; it
             // is optional: an unknown id removes nothing and never
             // invalidates the tag.
             if *remove {
-                match e.strip_prefix('#') {
-                    Some(inner) => {
-                        let mut members = Vec::new();
-                        self.expand(
-                            inner,
-                            &mut members,
-                            &mut Default::default(),
-                            seen_tags,
-                            invalid,
-                        );
-                        out.retain(|f| !members.contains(f));
-                        seen_fns.retain(|f| !members.iter().any(|member| member.as_str() == *f));
-                    }
-                    None => {
-                        out.retain(|f| f.as_str() != e.as_str());
-                        seen_fns.remove(e.as_str());
+                if e.starts_with('#') {
+                    let gone: HashSet<&str> = members.iter().copied().collect();
+                    frame.out.retain(|f| !gone.contains(f));
+                    frame.seen.retain(|f| !gone.contains(f));
+                } else if frame.seen.remove(e.as_str()) {
+                    frame.out.retain(|f| *f != e.as_str());
+                }
+            } else if e.starts_with('#') {
+                for &member in members {
+                    if frame.seen.insert(member) {
+                        frame.out.push(member);
                     }
                 }
-                continue;
+            } else if let Some((key, _)) = self.functions.get_key_value(e)
+                && frame.seen.insert(key)
+            {
+                frame.out.push(key);
             }
-            let _ = required;
-            match e.strip_prefix('#') {
-                Some(inner) => {
-                    let mut members = Vec::new();
-                    let mut member_ids = Default::default();
-                    self.expand(inner, &mut members, &mut member_ids, seen_tags, invalid);
-                    for member in members {
-                        if let Some(&id) = member_ids.get(member.as_str())
-                            && seen_fns.insert(id)
-                        {
-                            out.push(member);
-                        }
+            frame.next += 1;
+            // The last entry that reads a tag's members frees them; until then they are kept
+            // when they fit the cache.
+            let Some(inner) = inner else { continue };
+            let left = refs.get_mut(inner).map(|n| {
+                *n = n.saturating_sub(1);
+                *n
+            });
+            match taken {
+                Some(Finished { mut list, .. })
+                    if !cyclic.contains(inner) && left.is_some_and(|n| n > 0) =>
+                {
+                    // `retain` leaves the allocation; the cache is charged what it holds.
+                    list.shrink_to_fit();
+                    if retained + list.capacity() <= cache_cap {
+                        retained += list.capacity();
+                        done.insert(inner, list);
                     }
                 }
+                Some(_) => {}
                 None => {
-                    if self.functions.contains_key(e) && seen_fns.insert(e) {
-                        out.push(e.clone());
+                    if left == Some(0)
+                        && let Some(list) = done.remove(inner)
+                    {
+                        retained -= list.capacity();
                     }
                 }
             }
         }
-        seen_tags.remove(id);
+        result
     }
 }
+/// Most list slots the expansion of one function tag keeps for tags still to be read (4 Mi,
+/// 64 MiB): real tags keep a few; only a crafted pack gets near it. Past it a list is not kept
+/// and its tag is walked again.
+const MAX_RETAINED_TAG_MEMBERS: usize = 1 << 22;
+/// Most tag entries one expansion walks (8 Mi). Real packs walk thousands; only cycles that
+/// make shared tags depend on the open tags need more than a few times the entries.
+const MAX_EXPAND_STEPS: usize = 1 << 23;
 fn normalize(id: &str) -> String {
     if id.contains(':') {
         id.to_owned()
@@ -1138,9 +1351,9 @@ fn features_enabled(pack: &DataPack, enabled_features: &[String]) -> bool {
 /// features the world enables is forced on however the world's selection
 /// feels about it (`MinecraftServer.enableForcedFeaturePacks`).
 pub fn enabled_ids(world: &Path, packs: &[DataPack], enabled_features: &[String]) -> Vec<String> {
-    let saved: Option<serde_json::Value> = std::fs::read(world.join("datapacks.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
+    let file = std::fs::read(world.join("datapacks.json")).ok();
+    let saved: Option<serde_json::Value> =
+        file.as_deref().and_then(|b| serde_json::from_slice(b).ok());
     let list = |key: &str| -> Vec<String> {
         saved
             .as_ref()
@@ -1152,8 +1365,14 @@ pub fn enabled_ids(world: &Path, packs: &[DataPack], enabled_features: &[String]
             })
             .unwrap_or_default()
     };
-    let disabled = list("disabled");
-    let mut enabled: Vec<String> = list("enabled")
+    // A world that has no `datapacks.json` yet (one another server saved) keeps the
+    // selection of its level.dat: a pack listed as disabled there is not a new pack.
+    let (listed, disabled) = if file.is_some() {
+        (list("enabled"), list("disabled"))
+    } else {
+        level_selection(world)
+    };
+    let mut enabled: Vec<String> = listed
         .into_iter()
         .filter(|id| packs.iter().any(|p| &p.id == id))
         .filter(|id| {
@@ -1185,6 +1404,79 @@ pub fn enabled_ids(world: &Path, packs: &[DataPack], enabled_features: &[String]
         }
     }
     selected_ids(packs.iter(), &enabled)
+}
+
+/// `MinecraftServer.configurePackRepository`'s safe mode (a dedicated server's `--safeMode`):
+/// this load selects `vanilla` alone, then the feature packs the world's saved flags force
+/// (`enableForcedFeaturePacks`) and the packs a source requires. Writes the `datapacks.json`
+/// that makes `enabled_ids` give exactly that (every pack of `packs` disabled, the world's
+/// own selection ignored) and returns what the file held before, `None` when there was none,
+/// for the caller to put back if the load fails: vanilla saves nothing then.
+pub fn select_safe_mode(world: &Path, packs: &[DataPack]) -> std::io::Result<Option<Vec<u8>>> {
+    let file = world.join("datapacks.json");
+    let before = match std::fs::read(&file) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let disabled: Vec<&str> = packs.iter().map(|p| p.id.as_str()).collect();
+    std::fs::create_dir_all(world)?;
+    replace_file(
+        &file,
+        serde_json::json!({"enabled": [], "disabled": disabled})
+            .to_string()
+            .as_bytes(),
+    )?;
+    Ok(before)
+}
+
+/// Write `file` through a sibling and rename it over, so a failed write leaves the old
+/// file whole.
+fn replace_file(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, file))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+/// `Main.main`'s `access.saveDataTag` after a safe-mode load: the selection that loaded
+/// (`enabled`, as `enabled_ids` gave it) with no pack disabled, because safe mode's
+/// `getSelectedPacks` runs with `disableInactive = false`. The next normal start therefore finds
+/// the world's own packs as new ones and loads them again (`configurePackRepository`'s
+/// "Found new data pack"), while a feature pack only the old selection had stays off.
+pub fn save_safe_mode_selection(world: &Path, enabled: &[String]) -> std::io::Result<()> {
+    let empty: [&str; 0] = [];
+    replace_file(
+        &world.join("datapacks.json"),
+        serde_json::json!({"enabled": enabled, "disabled": empty})
+            .to_string()
+            .as_bytes(),
+    )
+}
+
+/// The `DataPacks` of level.dat (`WorldDataConfiguration.dataPacks`): its `Enabled` and
+/// `Disabled` ids. Both empty when the world has no level.dat or no such lists.
+fn level_selection(world: &Path) -> (Vec<String>, Vec<String>) {
+    let root = horizon_world::datafix::files::read_dat(&world.join("level.dat"))
+        .ok()
+        .flatten();
+    let packs = root
+        .as_ref()
+        .and_then(|root| root.get("Data"))
+        .and_then(|data| data.get("DataPacks"));
+    let ids = |key: &str| match packs.and_then(|packs| packs.get(key)) {
+        Some(Tag::List(ids)) => ids
+            .iter()
+            .filter_map(|id| match id {
+                Tag::String(id) => id.to_string().ok(),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    (ids("Enabled"), ids("Disabled"))
 }
 
 /// Rebuild a data-pack selection, preserving its order and inserting required packs.
@@ -1302,6 +1594,168 @@ pub fn worldgen_overrides_over(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `MultiPackResourceManager`: a pack's `filter` hides the matching files
+    /// of the packs below it, never its own.
+    #[test]
+    fn a_higher_packs_filter_hides_the_lower_packs_files() {
+        let root = std::env::temp_dir().join(format!("hz-pack-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, text: &str| {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write("a_lower/pack.mcmeta", r#"{"pack":{"description":"lower"}}"#);
+        write("a_lower/data/test/function/lower.mcfunction", "say lower");
+        write("a_lower/data/test/recipe/lower.json", "{}");
+        write(
+            "a_lower/data/test/tags/function/load.json",
+            r#"{"values":["test:lower"]}"#,
+        );
+        // With a byte order mark, which the metadata reader skips as discovery's does.
+        write(
+            "b_higher/pack.mcmeta",
+            concat!(
+                "\u{FEFF}",
+                r#"{"pack":{"description":"higher"},
+                "filter":{"block":[{"namespace":"test","path":"^function/|^recipe/"}]}}"#
+            ),
+        );
+        write(
+            "b_higher/data/test/function/higher.mcfunction",
+            "say higher",
+        );
+        let packs = discover_folder(&root);
+        let store = DataStore::load(&packs.iter().collect::<Vec<_>>());
+        assert_eq!(store.functions.keys().collect::<Vec<_>>(), ["test:higher"]);
+        assert!(!store.files.contains_key("recipe/test:lower"));
+        // `tags/function/` doesn't match `^function/`: the tag stays.
+        assert!(store.function_tags.contains_key("test:load"));
+        assert_eq!(store.filters.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A winning definition that cannot be read fails the load: the lower pack's is no fallback.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_winning_slot_source_is_a_load_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("hz-slot-source-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for name in ["lower", "higher"] {
+            let dir = root.join(name).join("data/test/slot_source");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                root.join(name).join("pack.mcmeta"),
+                r#"{"pack":{"description":"slot-source read test"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("one.json"),
+                r#"{"type":"minecraft:slot_range","slots":"container.0"}"#,
+            )
+            .unwrap();
+        }
+        let packs = discover_folder(&root);
+        let higher = root.join("higher/data/test/slot_source/one.json");
+        std::fs::set_permissions(&higher, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads any file, so the case cannot be built there.
+        if std::fs::read(&higher).is_err() {
+            let lower_pack = packs.iter().find(|p| p.id == "file/lower").unwrap();
+            let higher_pack = packs.iter().find(|p| p.id == "file/higher").unwrap();
+            let store = DataStore::load(&[lower_pack, higher_pack]);
+            assert!(!store.slot_sources.contains_key("test:one"));
+            assert_eq!(store.slot_source_errors.len(), 1);
+            assert_eq!(store.slot_source_errors[0].0, "test:one");
+        }
+        std::fs::set_permissions(&higher, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slot_source_parse_errors_follow_the_winning_pack() {
+        let root =
+            std::env::temp_dir().join(format!("hz-slot-source-priority-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for name in ["lower", "higher"] {
+            let pack = root.join(name);
+            std::fs::create_dir_all(pack.join("data/test/slot_source")).unwrap();
+            std::fs::write(
+                pack.join("pack.mcmeta"),
+                r#"{"pack":{"description":"slot-source priority test"}}"#,
+            )
+            .unwrap();
+        }
+        let lower = root.join("lower/data/test/slot_source/one.json");
+        let higher = root.join("higher/data/test/slot_source/one.json");
+        let valid = r#"{"type":"minecraft:slot_range","slots":"container.0"}"#;
+        let packs = discover_folder(&root);
+        let lower_pack = packs.iter().find(|p| p.id == "file/lower").unwrap();
+        let higher_pack = packs.iter().find(|p| p.id == "file/higher").unwrap();
+        for (low, high, accepted) in [("{", valid, true), (valid, "{", false), ("{", "[", false)] {
+            std::fs::write(&lower, low).unwrap();
+            std::fs::write(&higher, high).unwrap();
+            let store = DataStore::load(&[lower_pack, higher_pack]);
+            if accepted {
+                assert!(store.slot_source_errors.is_empty());
+                assert_eq!(
+                    store.slot_sources["test:one"],
+                    serde_json::from_str::<serde_json::Value>(valid).unwrap()
+                );
+            } else {
+                assert!(!store.slot_sources.contains_key("test:one"));
+                assert_eq!(store.slot_source_errors.len(), 1);
+                assert_eq!(store.slot_source_errors[0].0, "test:one");
+                let error = serde_json::from_str::<serde_json::Value>(high).unwrap_err();
+                assert_eq!(store.slot_source_errors[0].1, error.to_string());
+            }
+        }
+        // Overriding one resource must not erase another resource's error.
+        std::fs::write(lower.with_file_name("other.json"), "{").unwrap();
+        std::fs::write(&higher, valid).unwrap();
+        let store = DataStore::load(&[lower_pack, higher_pack]);
+        assert!(store.slot_sources.contains_key("test:one"));
+        assert_eq!(store.slot_source_errors.len(), 1);
+        assert_eq!(store.slot_source_errors[0].0, "test:other");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `--safeMode` loads `vanilla` alone whatever the world selected, then saves that selection
+    /// with nothing disabled, so a normal start loads the world's packs again (vanilla's
+    /// `configurePackRepository` with `disableInactive = false` in safe mode).
+    #[test]
+    fn safe_mode_loads_no_world_pack_and_saves_nothing_disabled() {
+        let dir = std::env::temp_dir().join(format!("horizon-safe-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for name in ["broken", "fine"] {
+            let pack = dir.join("datapacks").join(name);
+            std::fs::create_dir_all(&pack).unwrap();
+            std::fs::write(
+                pack.join("pack.mcmeta"),
+                r#"{"pack":{"description":"","pack_format":15}}"#,
+            )
+            .unwrap();
+        }
+        let saved = r#"{"enabled":["file/fine","file/broken"],"disabled":[]}"#;
+        std::fs::write(dir.join("datapacks.json"), saved).unwrap();
+        let packs = discover(&dir);
+        assert_eq!(enabled_ids(&dir, &packs, &[]), ["file/fine", "file/broken"]);
+
+        let before = select_safe_mode(&dir, &packs).unwrap();
+        assert_eq!(before.as_deref(), Some(saved.as_bytes()));
+        let loaded = enabled_ids(&dir, &packs, &[]);
+        assert!(loaded.is_empty(), "{loaded:?}");
+
+        save_safe_mode_selection(&dir, &loaded).unwrap();
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("datapacks.json")).unwrap()).unwrap();
+        assert_eq!(file, serde_json::json!({"enabled": [], "disabled": []}));
+        // The next normal start finds both packs as new ones, in name order.
+        assert_eq!(enabled_ids(&dir, &packs, &[]), ["file/broken", "file/fine"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_pack_level_outside_the_worlds_folder_is_not_a_level() {
@@ -1607,9 +2061,13 @@ mod tests {
         // A file where the pack's folder goes: every copy under it fails.
         let blocked = root.join("blocked");
         std::fs::write(&blocked, "").unwrap();
-        assert!(!copy_pack(&pack, &blocked));
+        let validator = crate::packs::DirectoryValidator::default();
+        let failed =
+            crate::packs::import_dropped(std::slice::from_ref(&pack), &blocked, &validator);
+        assert!(failed.copied && failed.copy_failed);
         let dir = root.join("packs");
-        assert!(copy_pack(&pack, &dir));
+        let copied = crate::packs::import_dropped(&[pack], &dir, &validator);
+        assert!(copied.copied && !copied.copy_failed && copied.rejected.is_empty());
         assert!(dir.join("pack/pack.mcmeta").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1707,6 +2165,45 @@ mod tests {
             o.level_height("minecraft:overworld").map(|h| h.height),
             Some(2096)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A world as a vanilla server saved it: the selection is in level.dat, and the world
+    /// has no `datapacks.json`.
+    #[test]
+    fn a_world_without_a_selection_file_keeps_the_selection_of_its_level_dat() {
+        let dir =
+            std::env::temp_dir().join(format!("hz-datapack-level-dat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for pack in ["new", "off", "on"] {
+            let path = dir.join("datapacks").join(pack);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("pack.mcmeta"),
+                r#"{"pack":{"description":"fixture"}}"#,
+            )
+            .unwrap();
+        }
+        let ids =
+            |ids: &[&str]| Tag::List(ids.iter().map(|id| Tag::String((*id).into())).collect());
+        let packs = Tag::compound([
+            ("Enabled", ids(&["vanilla", "file/on", "file/gone"])),
+            ("Disabled", ids(&["file/off", "trade_rebalance"])),
+        ]);
+        horizon_world::datafix::files::write_dat(
+            &dir.join("level.dat"),
+            &Tag::compound([("Data", Tag::compound([("DataPacks", packs)]))]),
+        )
+        .unwrap();
+        let packs = discover(&dir);
+        // The enabled pack, then the one neither list names; the disabled one stays off.
+        assert_eq!(enabled_ids(&dir, &packs, &[]), ["file/on", "file/new"]);
+        // Horizon's own selection file, once written, is the selection.
+        std::fs::write(
+            dir.join("datapacks.json"),
+            r#"{"enabled":["file/off"],"disabled":["file/on","file/new"]}"#,
+        )
+        .unwrap();
+        assert_eq!(enabled_ids(&dir, &packs, &[]), ["file/off"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
     use horizon_core::nbt::parse_snbt;
@@ -1812,6 +2309,151 @@ mod tests {
         let dollar = &store.functions["t:dollar"];
         assert_eq!(dollar.parameters, ["who"]);
         assert!(store.functions.contains_key("t:plain"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlays_that_match_the_data_format_lie_over_the_pack() {
+        // `Pack.readPackMetadata` keeps the `overlays` entries for the data pack
+        // format, and `OverlayedPackResources` reads the last of them first.
+        let dir = tempfile::tempdir().unwrap();
+        let write = |p: &str, t: &str| {
+            let path = dir.path().join("datapacks").join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, t).unwrap();
+        };
+        write(
+            "ov/pack.mcmeta",
+            r#"{"pack":{"description":"base","min_format":[94,0],"max_format":[200,0]},
+                "overlays":{"entries":[
+                    {"min_format":[94,0],"max_format":[200,0],"directory":"new"},
+                    {"min_format":[95,0],"max_format":[100,0],"directory":"old"},
+                    {"min_format":121,"max_format":121,"directory":"newer"}]}}"#,
+        );
+        write("ov/data/ov/function/hello.mcfunction", "say base");
+        write("ov/data/ov/function/kept.mcfunction", "say kept");
+        write(
+            "ov/new/pack.mcmeta",
+            r#"{"pack":{"description":"overlay"}}"#,
+        );
+        write("ov/new/data/ov/function/hello.mcfunction", "say overlay");
+        write("ov/new/data/ov/function/only.mcfunction", "say only");
+        write("ov/new/data/ov/function/both.mcfunction", "say new");
+        write("ov/newer/data/ov/function/both.mcfunction", "say newer");
+        write("ov/old/data/ov/function/kept.mcfunction", "say old");
+        // An overlay section the codec refuses drops the pack.
+        write(
+            "broken/pack.mcmeta",
+            r#"{"pack":{"description":"broken","min_format":94,"max_format":200},
+                "overlays":{"entries":[{"min_format":94,"max_format":200,"directory":"a/b"}]}}"#,
+        );
+        write("broken/data/broken/function/f.mcfunction", "say broken");
+
+        let packs = discover(dir.path());
+        assert_eq!(
+            packs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["file/ov"]
+        );
+        assert_eq!(packs[0].description(), "base");
+        let store = DataStore::load(&[&packs[0]]);
+        let said = |id: &str| store.functions.get(id).map(|f| f.lines.clone());
+        let say = |text: &str| Some(vec![FunctionLine::Command(format!("say {text}"))]);
+        assert_eq!(said("ov:hello"), say("overlay"));
+        assert_eq!(said("ov:only"), say("only"));
+        assert_eq!(said("ov:both"), say("newer"));
+        assert_eq!(said("ov:kept"), say("kept"));
+        assert_eq!(store.functions.len(), 4);
+    }
+
+    #[test]
+    fn an_overlay_cannot_leave_its_pack() {
+        // `DIR_VALIDATOR` accepts `..`: the overlay must not read the folder
+        // that holds the pack.
+        let dir = tempfile::tempdir().unwrap();
+        let write = |p: &str, t: &str| {
+            let path = dir.path().join("datapacks").join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, t).unwrap();
+        };
+        write(
+            "up/pack.mcmeta",
+            r#"{"pack":{"description":"up","min_format":[94,0],"max_format":[200,0]},
+                "overlays":{"entries":[{"min_format":[94,0],"max_format":[200,0],"directory":".."}]}}"#,
+        );
+        write("up/data/up/function/own.mcfunction", "say own");
+        write("data/up/function/outside.mcfunction", "say outside");
+
+        let packs = discover(dir.path());
+        assert_eq!(
+            packs.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["file/up"]
+        );
+        let store = DataStore::load(&[&packs[0]]);
+        assert!(store.functions.contains_key("up:own"));
+        assert!(!store.functions.contains_key("up:outside"));
+    }
+
+    #[test]
+    fn only_the_top_packs_function_file_counts() {
+        let dir = std::env::temp_dir().join(format!("hz-datapack-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |pack: &str, p: &str, t: &str| {
+            let path = dir.join("datapacks").join(pack).join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, t).unwrap();
+        };
+        for pack in ["lib", "patch"] {
+            write(
+                pack,
+                "pack.mcmeta",
+                "{\"pack\":{\"description\":\"\",\"pack_format\":1}}",
+            );
+        }
+        write("lib", "data/lib/function/tick.mcfunction", "say lib\n");
+        write("lib", "data/lib/function/greet.mcfunction", "say lib\n");
+        write(
+            "lib",
+            "data/lib/function/fixed.mcfunction",
+            "say broken \\\n",
+        );
+        write(
+            "patch",
+            "data/lib/function/tick.mcfunction",
+            "say patch \\\n",
+        );
+        write("patch", "data/lib/function/greet.mcfunction", "$say hi\n");
+        write("patch", "data/lib/function/fixed.mcfunction", "say fixed\n");
+        let packs = discover(&dir);
+        let pack = |id: &str| packs.iter().find(|p| p.id == id).unwrap();
+        let store = DataStore::load(&[pack("file/lib"), pack("file/patch")]);
+        // The higher pack's broken override removes the function.
+        for (id, error) in [
+            ("lib:tick", "Line continuation at end of file"),
+            ("lib:greet", "No variables in macro"),
+        ] {
+            assert!(
+                !store.functions.contains_key(id),
+                "{id} kept the lower copy"
+            );
+            assert!(
+                store
+                    .errors
+                    .iter()
+                    .any(|(e, m)| e == id && m.contains(error)),
+                "{id} has no load error: {:?}",
+                store.errors
+            );
+        }
+        // A lower pack's broken copy, overridden, is never compiled.
+        assert_eq!(
+            store.functions["lib:fixed"].lines,
+            [FunctionLine::Command("say fixed".into())]
+        );
+        assert!(
+            !store.errors.iter().any(|(e, _)| e == "lib:fixed"),
+            "{:?}",
+            store.errors
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1954,6 +2596,234 @@ mod tests {
             .function_tags
             .insert("d:40".into(), vec![("t:deep".into(), true, false)]);
         assert_eq!(store.tag_functions("d:0"), ["t:deep"]);
+    }
+
+    #[test]
+    fn tag_resolution_expands_shared_tags_once_and_survives_long_chains() {
+        let mut store = DataStore::default();
+        for id in ["t:a", "t:b", "t:leaf"] {
+            store.functions.insert(
+                id.into(),
+                Function {
+                    id: id.into(),
+                    lines: Vec::new(),
+                    parameters: Vec::new(),
+                },
+            );
+        }
+        // Each level includes the next one twice: 2^24 visits without memoising.
+        for i in 0..24 {
+            let next = (format!("#d:{}", i + 1), true, false);
+            store
+                .function_tags
+                .insert(format!("d:{i}"), vec![next.clone(), next]);
+        }
+        store.function_tags.insert(
+            "d:24".into(),
+            vec![("t:leaf".into(), true, false), ("t:a".into(), true, false)],
+        );
+        let start = std::time::Instant::now();
+        assert_eq!(store.tag_functions("d:0"), ["t:leaf", "t:a"]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // A shared tag keeps working for a later removal of its members.
+        store.function_tags.insert(
+            "s:shared".into(),
+            vec![("t:a".into(), true, false), ("t:b".into(), true, false)],
+        );
+        store.function_tags.insert(
+            "s:top".into(),
+            vec![
+                ("#s:shared".into(), true, false),
+                ("#s:shared".into(), true, true),
+                ("t:b".into(), true, false),
+            ],
+        );
+        assert_eq!(store.tag_functions("s:top"), ["t:b"]);
+        // A chain far deeper than any thread stack could recurse through.
+        for i in 0..200_000 {
+            store.function_tags.insert(
+                format!("c:{i:06}"),
+                vec![(format!("#c:{:06}", i + 1), true, false)],
+            );
+        }
+        store
+            .function_tags
+            .insert("c:200000".into(), vec![("t:leaf".into(), true, false)]);
+        assert_eq!(store.tag_functions("c:000000"), ["t:leaf"]);
+    }
+
+    /// Every tag adds a function and includes the next: finished lists must not pile up.
+    #[test]
+    fn a_chain_of_tags_that_each_add_a_function_resolves_in_order() {
+        const N: usize = 3_000;
+        let mut store = DataStore::default();
+        for i in 0..N {
+            let id = format!("f:{i}");
+            store.functions.insert(
+                id.clone(),
+                Function {
+                    id,
+                    lines: Vec::new(),
+                    parameters: Vec::new(),
+                },
+            );
+            let mut entries = vec![(format!("f:{i}"), true, false)];
+            if i + 1 < N {
+                entries.push((format!("#c:{}", i + 1), true, false));
+            }
+            store.function_tags.insert(format!("c:{i}"), entries);
+        }
+        let got = store.tag_functions("c:0");
+        let want: Vec<String> = (0..N).map(|i| format!("f:{i}")).collect();
+        assert_eq!(got, want);
+        // A root that reads the last 200 levels one after the other (each is a suffix of the
+        // first) resolves to the same functions in first-seen order.
+        let all: Vec<TagEntryOf> = (0..200)
+            .map(|i| (format!("#c:{}", N - 200 + i), true, false))
+            .collect();
+        store.function_tags.insert("all".into(), all);
+        let got = store.tag_functions("all");
+        let want: Vec<String> = (N - 200..N).map(|i| format!("f:{i}")).collect();
+        assert_eq!(got, want);
+    }
+
+    /// Every reference expanded afresh with the open tags disabled: what a cached list must equal.
+    fn expanded_afresh(
+        store: &DataStore,
+        tag: &str,
+        open: &mut Vec<String>,
+        invalid: &std::collections::HashSet<&str>,
+    ) -> Vec<String> {
+        let Some(entries) = store.function_tags.get(tag) else {
+            return Vec::new();
+        };
+        if invalid.contains(tag) || open.iter().any(|o| o == tag) {
+            return Vec::new();
+        }
+        open.push(tag.to_owned());
+        let mut out: Vec<String> = Vec::new();
+        for (entry, _, remove) in entries {
+            if let Some(inner) = entry.strip_prefix('#') {
+                let members = if invalid.contains(inner) {
+                    Vec::new()
+                } else {
+                    expanded_afresh(store, inner, open, invalid)
+                };
+                if *remove {
+                    out.retain(|f| !members.contains(f));
+                } else {
+                    for member in members {
+                        if !out.contains(&member) {
+                            out.push(member);
+                        }
+                    }
+                }
+            } else if *remove {
+                out.retain(|f| f != entry);
+            } else if store.functions.contains_key(entry) && !out.contains(entry) {
+                out.push(entry.clone());
+            }
+        }
+        open.pop();
+        out
+    }
+
+    /// Tags that reach each other, shared tags read by several parents and removals of tags: the
+    /// cached expansion gives what expanding every reference afresh gives, whatever the cache
+    /// holds (nothing, a few lists, all of them).
+    #[test]
+    fn cached_tag_expansion_matches_expanding_every_reference_afresh() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        for _ in 0..600 {
+            let mut store = DataStore::default();
+            for i in 0..4 {
+                let id = format!("f:{i}");
+                store.functions.insert(
+                    id.clone(),
+                    Function {
+                        id,
+                        lines: Vec::new(),
+                        parameters: Vec::new(),
+                    },
+                );
+            }
+            for t in 0..6 {
+                let entries: Vec<TagEntryOf> = (0..next(6))
+                    .map(|_| {
+                        // `f:4` and `t:6` are never defined.
+                        let id = if next(5) < 2 {
+                            format!("f:{}", next(5))
+                        } else {
+                            format!("#t:{}", next(7))
+                        };
+                        (id, next(6) != 0, next(4) == 0)
+                    })
+                    .collect();
+                store.function_tags.insert(format!("t:{t}"), entries);
+            }
+            for root in 0..6 {
+                let root = format!("t:{root}");
+                let invalid = store.invalid_function_tags(&root);
+                let want = expanded_afresh(&store, &root, &mut Vec::new(), &invalid);
+                for cap in [0, 1, 2, 3, 5, 8, usize::MAX] {
+                    assert_eq!(
+                        store.expand_with(&root, &invalid, cap),
+                        want,
+                        "{root} with room for {cap}: {:?}",
+                        store.function_tags
+                    );
+                }
+            }
+        }
+    }
+
+    /// A list reused later, in a removal, while a cycle cut it short on its first walk.
+    #[test]
+    fn a_tag_cut_by_an_open_ancestor_is_not_reused_as_whole() {
+        let mut store = DataStore::default();
+        for id in ["f:1", "f:2", "f:3"] {
+            store.functions.insert(
+                id.into(),
+                Function {
+                    id: id.into(),
+                    lines: Vec::new(),
+                    parameters: Vec::new(),
+                },
+            );
+        }
+        let entry = |id: &str, remove: bool| (id.to_owned(), true, remove);
+        // `x` reaches `y`, which reaches `x` again: under `y` it is cut and gives [f:1].
+        store.function_tags.insert(
+            "t:y".into(),
+            vec![entry("#t:x", false), entry("f:2", false)],
+        );
+        store.function_tags.insert(
+            "t:x".into(),
+            vec![
+                entry("f:1", false),
+                entry("#t:y", false),
+                entry("f:3", false),
+            ],
+        );
+        store.function_tags.insert(
+            "t:root".into(),
+            vec![
+                entry("#t:y", false),
+                entry("#t:x", true),
+                entry("f:1", false),
+            ],
+        );
+        let invalid = store.invalid_function_tags("t:root");
+        let want = expanded_afresh(&store, "t:root", &mut Vec::new(), &invalid);
+        assert_eq!(store.tag_functions("t:root"), want);
+        // Reusing `x`'s first, cut list [f:1, f:3] would leave f:2 in front.
+        assert_eq!(want, ["f:1"]);
     }
 
     #[test]

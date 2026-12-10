@@ -1,8 +1,19 @@
 use super::*;
+use crate::game::is_game_master_block;
 
 impl Game<'_> {
-    /// MultiPlayerGameMode.destroyBlock: the predicted break.
+    /// `MultiPlayerGameMode.destroyBlock`: the predicted break.
     pub(super) fn predict_break(&mut self, pos: [i32; 3], state: BlockStateId, sequence: i32) {
+        // `oldBlock instanceof GameMasterBlock && !player.canUseGameMasterBlocks()`: a command,
+        // structure, jigsaw or test block stays, with no sound or particles, before
+        // playerWillDestroy and setBlock. The caller's action still goes to the server, which
+        // refuses it the same way.
+        if is_game_master_block(&self.res.facts().get(state).name)
+            && !self.can_use_game_master_blocks()
+        {
+            self.mining = None;
+            return;
+        }
         self.player_broke_block(state);
         // BlockStatePredictionHandler.retainKnownServerState.
         let here = self.player_position();
@@ -23,11 +34,15 @@ impl Game<'_> {
             self.play_break_sound(pos, state);
             self.destroy_particles(pos, state);
         }
-        // The server's block update follows (waterlogged blocks leave water).
-        let air = self.world.air;
-        if self.world.set(pos[0], pos[1], pos[2], air).is_ok() {
+        // `level.setBlock(pos, fluidState.createLegacyBlock(), 11)`: a waterlogged block,
+        // kelp or seagrass leaves its water, the state the server's update will carry.
+        let behaviours = self.res.behaviours();
+        let left = behaviours.legacy_block(behaviours.fluid(state));
+        let wrote =
+            self.with_player_block_edit(|g| g.world.set(pos[0], pos[1], pos[2], left).is_ok());
+        if wrote {
             self.world.block_entities.remove(&(pos[0], pos[1], pos[2]));
-            self.client_block_written(pos, state, air, true);
+            self.client_block_written(pos, state, left, true);
         }
         self.mining = None;
     }

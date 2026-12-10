@@ -33,11 +33,13 @@ impl Game<'_> {
         p: &horizon_client::projectiles::Projectile,
     ) -> bool {
         self.combat.piercing_hit = p.arrow.as_ref().is_some_and(|a| a.pierce > 0);
-        self.mob_hits_player(
+        let hurt = self.attack_hits_player(
             amount,
             [p.previous.x, p.previous.y, p.previous.z],
             "minecraft:arrow",
-        )
+        );
+        self.combat.arrow_hurt_player |= hurt;
+        hurt
     }
     /// The stack in an inventory slot, the off hand at `OFFHAND_SLOT`.
     pub(super) fn stack_in(&self, slot: usize) -> Option<&ItemStack> {
@@ -269,16 +271,7 @@ impl Game<'_> {
             return;
         };
         let (mx, mz) = (m.position.x, m.position.z);
-        // LivingEntity.getSecondsToDisableBlocking: the held weapon's value;
-        // Warden overrides it with a flat 5 seconds.
-        let disable = if m.species() == horizon_client::mobs::Species::Warden {
-            5.0
-        } else {
-            m.extra
-                .main_hand_id()
-                .and_then(|item| self.items().get(item))
-                .map_or(0.0, |i| i.disable_blocking_seconds)
-        };
+        let disable = horizon_client::mobs::spear_use::seconds_to_disable_blocking(m, self.items());
         // Ravager.blockedByItem: stunned half the time (the defender pushed
         // apart), else the defender flung away; no roar in progress.
         if m.species() == horizon_client::mobs::Species::Ravager {

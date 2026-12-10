@@ -19,7 +19,7 @@ impl Launcher {
         let t = self.theme;
         let instance = self.selected_instance()?;
         let (home, name) = (instance.home.clone(), instance.name.clone());
-        self.load_packs_list(home.clone());
+        self.load_packs_list(home.clone(), cx);
         let (resource, shader) = match kind {
             PackKind::Resource => (self.game_packs.resource.clone(), Vec::new()),
             PackKind::Shader => (Vec::new(), self.game_packs.shader.clone()),
@@ -60,7 +60,7 @@ impl Launcher {
                                 tr("No shaders. Find them on the Mods page under Modrinth.")
                             }
                         })
-                        .child(ui::link("packs-add", tr("Add pack…")).on_click(add())),
+                        .child(ui::link("packs-add", tr("Add pack…"), &t).on_click(add())),
                 ),
             );
         }

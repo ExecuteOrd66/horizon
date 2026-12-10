@@ -99,6 +99,31 @@ impl<W: PartialEq, D: PartialEq> EventTimings<W, D> {
     }
 }
 
+/// Every event of a step by kind: how many and their time, short or slow, in the order the kinds first came.
+/// What the capture's per-kind counters (`lan_events.count` / `lan_events.us`, label `kind`) add up, so a
+/// capture says which packets a step's time went to.
+#[derive(Default)]
+pub struct KindTotals {
+    kinds: Vec<(&'static str, u32, f32)>,
+}
+
+impl KindTotals {
+    pub fn add(&mut self, kind: &'static str, ms: f32) {
+        match self.kinds.iter_mut().find(|k| k.0 == kind) {
+            Some(k) => {
+                k.1 = k.1.saturating_add(1);
+                k.2 += ms;
+            }
+            None => self.kinds.push((kind, 1, ms)),
+        }
+    }
+
+    /// Each kind with its count and time in ms.
+    pub fn totals(&self) -> &[(&'static str, u32, f32)] {
+        &self.kinds
+    }
+}
+
 /// What a hub event is, whose connection, and the name of a player who left (no longer in the
 /// hub once it is handled): for a slow tick's notes.
 pub type EventKind = (&'static str, Option<u32>, Option<String>);
@@ -108,6 +133,7 @@ pub fn event_kind(event: &HostEvent) -> EventKind {
         HostEvent::Joined(c) => ("join", Some(*c), None),
         HostEvent::Left(g) => ("leave", None, Some(g.name.clone())),
         HostEvent::Packet(c, p) => (p.name(), Some(*c), None),
+        HostEvent::TickEnd(c) => ("tick end", Some(*c), None),
         HostEvent::InputCredits(_) => ("input credits", None, None),
         HostEvent::RawPayload(_) => ("raw payload", None, None),
         HostEvent::ClientInformation(c, _, _) => ("client settings", Some(*c), None),
@@ -115,10 +141,12 @@ pub fn event_kind(event: &HostEvent) -> EventKind {
         HostEvent::ChatSessionStarted(_) => ("chat session", None, None),
         HostEvent::Jump { conn, .. } => ("jump", Some(*conn), None),
         HostEvent::PlayerMove(c) => ("player move", Some(*c), None),
+        HostEvent::PlayerMovePacket { conn, .. } => ("player move packet", Some(*conn), None),
         HostEvent::PlayerLoaded(c) => ("loaded", Some(*c), None),
         HostEvent::RecipeBookSettings { conn, .. } => ("recipe book", Some(*conn), None),
         HostEvent::Sneak { conn, .. } => ("sneak", Some(*conn), None),
         HostEvent::Input { conn, .. } => ("input", Some(*conn), None),
+        HostEvent::Pong { conn, .. } => ("pong", Some(*conn), None),
         HostEvent::Kicked { name, .. } => ("kick", None, Some(name.clone())),
         HostEvent::Flight { conn, .. } => ("flight", Some(*conn), None),
         HostEvent::Chat { .. } => ("chat line", None, None),
@@ -155,6 +183,23 @@ impl std::fmt::Display for UseDetail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kind_totals_count_and_time_every_event_by_kind() {
+        let mut totals = KindTotals::default();
+        for (kind, ms) in [
+            ("Swing", 0.5),
+            ("Interact", 2.0),
+            ("Swing", 0.25),
+            ("Interact", 30.0),
+        ] {
+            totals.add(kind, ms);
+        }
+        assert_eq!(
+            totals.totals(),
+            &[("Swing", 2, 0.75), ("Interact", 2, 32.0)]
+        );
+    }
 
     fn bursts(
         timings: EventTimings<&'static str, &'static str>,

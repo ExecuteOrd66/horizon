@@ -306,6 +306,29 @@ fn a_gated_title_asks_for_the_multiplayer_lists_steps() {
     ));
 }
 
+/// A gated title asks for the Realms screen a Realm's disconnect screen goes back to, as for
+/// the multiplayer list's other steps: the disconnect screen stays until the game applies it.
+#[test]
+fn a_gated_title_asks_for_realms_after_a_realm_disconnect() {
+    let mut f = Fixture::new();
+    f.title.mode = Mode::Multiplayer(crate::multiplayer::Screen::Disconnected {
+        title: crate::multiplayer::DisconnectTitle::Lost,
+        reason: Text::empty(),
+        retry: None,
+        lines: std::cell::Cell::new(1),
+        back: crate::multiplayer::DisconnectBack::Realms,
+        report: None,
+        bug_report: None,
+    });
+    f.title.gated = true;
+    f.title.escape();
+    assert!(matches!(
+        f.title.mode,
+        Mode::Multiplayer(crate::multiplayer::Screen::Disconnected { .. })
+    ));
+    assert!(matches!(f.title.take_requested(), Some(Mode::Realms(_))));
+}
+
 #[test]
 #[ignore = "daily"]
 fn f5_reloads_the_server_list() {
@@ -2431,6 +2454,7 @@ fn a_button_label_wider_than_its_button_stays_inside_it() {
         label: "Create Backup and Load the World Anyway".into(),
         enabled: true,
         id: 40,
+        agent_id: None,
         icon: None,
         trailing: None,
         action: None,
@@ -2647,6 +2671,7 @@ mod text_and_icon {
             label: label.into(),
             enabled: true,
             id: 0,
+            agent_id: None,
             icon: None,
             trailing: icon,
             action: None,
@@ -2846,10 +2871,13 @@ fn the_multiplayer_screens_have_their_own_ids() {
     );
     assert_eq!(
         M::Disconnected {
+            title: Default::default(),
             reason: Text::empty(),
             retry: None,
             lines: std::cell::Cell::new(1),
-            to_title: false,
+            back: crate::multiplayer::DisconnectBack::ServerList,
+            report: None,
+            bug_report: None,
         }
         .id(),
         "disconnected"
@@ -3077,5 +3105,30 @@ mod hidden_features {
             f.title.creation_packs().map(|(_, ids)| ids),
             Some(vec!["vanilla".to_owned(), "hidden".to_owned()])
         );
+    }
+}
+
+#[test]
+fn create_world_reads_the_seed_as_java_does() {
+    let mut fixture = Fixture::new();
+    fixture.title.enter_singleplayer();
+    for (typed, expected) in [
+        // Long.parseLong takes any Unicode decimal digit.
+        ("\u{ff11}\u{ff12}\u{ff13}\u{ff14}\u{ff15}", 12345),
+        ("\u{0661}\u{0662}\u{0663}", 123),
+        // String.trim strips ASCII spaces but keeps U+3000 and U+00A0, so those hash as
+        // text: "\u{3000}123".hashCode() and "123\u{a0}".hashCode().
+        (" 123 ", 123),
+        ("\u{3000}123", 366_120_498),
+        ("123\u{a0}", 1_509_550),
+    ] {
+        let Mode::Create { seed, .. } = &mut fixture.title.mode else {
+            panic!("creation")
+        };
+        *seed = typed.into();
+        let Action::Create { seed, .. } = fixture.title.create_action() else {
+            panic!("create")
+        };
+        assert_eq!(seed, Some(expected), "{typed:?}");
     }
 }

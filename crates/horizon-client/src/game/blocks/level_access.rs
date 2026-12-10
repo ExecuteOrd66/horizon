@@ -1,6 +1,18 @@
 //! The world behaviour adapter, kept beside the block operations it serves.
 use super::*;
 
+fn scheduled_tick_in_range(
+    tickets: &horizon_client::ticket_levels::Levels,
+    command_harness_scheduled_tick_range: bool,
+    chunk: horizon_core::position::ChunkPos,
+) -> bool {
+    if command_harness_scheduled_tick_range {
+        tickets.entity_ticking(chunk.x, chunk.z)
+    } else {
+        tickets.block_ticking(chunk.x, chunk.z)
+    }
+}
+
 impl LevelAccess for GameLevel<'_> {
     fn infiniburn(&self) -> Option<&horizon_world::level::data::BlockSet> {
         self.world.infiniburn.as_deref()
@@ -194,6 +206,12 @@ impl LevelAccess for GameLevel<'_> {
         let mut cancel = false;
         self.native_block_grow_feature(self.dimension, pos, &mut feature, &mut cancel);
         feature.filter(|_| !cancel).map(std::borrow::Cow::Owned)
+    }
+    fn structure_grow(&self, source: BlockPos, placed: &[[i32; 3]]) {
+        if self.native_authoritative && mod_api::__private::listened(mod_api::HookId::StructureGrow)
+        {
+            self.native_structure_grow(self.dimension, source, placed);
+        }
     }
     fn crop_grow_pre(&mut self, pos: BlockPos, state: BlockStateId, vanilla: bool) -> bool {
         if !self.native_authoritative || !mod_api::__private::listened(mod_api::HookId::CropGrowPre)
@@ -998,7 +1016,12 @@ impl LevelAccess for GameLevel<'_> {
     /// `ServerLevel.isPositionTickingWithEntitiesLoaded`: block ticking, a
     /// ticking chunk, and its entities loaded.
     fn is_ticking_chunk(&self, chunk: horizon_core::position::ChunkPos) -> bool {
-        self.tickets.block_ticking(chunk.x, chunk.z)
+        let in_range = scheduled_tick_in_range(
+            &self.tickets,
+            self.command_harness_scheduled_tick_range,
+            chunk,
+        );
+        in_range
             && ticking_chunk(self.world, chunk.x, chunk.z)
             && !self.world.entities_pending.contains(&(chunk.x, chunk.z))
     }
@@ -1114,11 +1137,28 @@ impl LevelAccess for GameLevel<'_> {
             .get(&[pos.x, pos.y, pos.z])
             .map(|s| s.status == horizon_client::block_entity_anim::ShulkerStatus::Closed)
     }
+    fn shulker_lid_progress(&self, pos: BlockPos) -> Option<f32> {
+        self.world
+            .shulkers
+            .get(&[pos.x, pos.y, pos.z])
+            .map(|s| s.progress)
+    }
     fn remove_block_entity(&mut self, pos: BlockPos, old: BlockStateId, side_effects: bool) -> u8 {
         if let Some(change) = &mut self.command_block_transition
             && change.preserve(self.world, pos, old)
         {
             // Returning 0 skips remove_entity's side effects once; command blocks have no contents or drops.
+            return 0;
+        }
+        use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
+        // A cauldron action may already have put the incoming holder in storage
+        // so the mod could fill it within the savepoint. It is not the old holder.
+        let key = (pos.x, pos.y, pos.z);
+        if self.facts.get(old).name.as_ref() == "minecraft:cauldron"
+            && self.facts.get(self.block_state(pos)).name.as_ref() == WATER_CAULDRON
+            && matches!(self.world.block_entities.get(&key), Some(BlockEntity::Mod(entity))
+                if Some(entity.id()) == type_for(WATER_CAULDRON))
+        {
             return 0;
         }
         self.remove_entity(pos, old, side_effects)
@@ -1134,8 +1174,10 @@ impl LevelAccess for GameLevel<'_> {
         };
         let name = &block.name;
         let tag = Tag::Compound(nbt);
-        if let Some((key, entity)) = horizon_client::save::decode_block_entity_for_block(&tag, name)
+        if let Some((key, mut entity)) =
+            horizon_client::save::decode_block_entity_for_block(&tag, name)
         {
+            entity.clean_stacks(&self.items.component_defaults);
             self.world.block_entities.insert(key, entity);
             if tag.get("LootTable").is_some() {
                 self.emit(LevelEvent::ContainerLootTable { pos, tag });
@@ -1168,5 +1210,42 @@ impl LevelAccess for GameLevel<'_> {
         {
             sulfur.waiting_countdown = -1;
         }
+    }
+}
+
+#[cfg(test)]
+mod command_harness_tick_range_tests {
+    use super::scheduled_tick_in_range;
+    use horizon_client::ticket_levels::{ChunkTickets, Sources};
+    use horizon_core::position::ChunkPos;
+
+    #[test]
+    fn command_harness_bounds_scheduled_ticks_without_changing_random_ticks() {
+        let mut manager = ChunkTickets::default();
+        manager.update(Some(Sources {
+            players: vec![(0, 0)],
+            view_distance: 8,
+            simulation_distance: 2,
+            ..Sources::default()
+        }));
+        let tickets = manager.levels();
+
+        assert!(scheduled_tick_in_range(
+            &tickets,
+            true,
+            ChunkPos::new(2, 0)
+        ));
+        assert!(!scheduled_tick_in_range(
+            &tickets,
+            true,
+            ChunkPos::new(3, 0)
+        ));
+        assert!(scheduled_tick_in_range(
+            &tickets,
+            false,
+            ChunkPos::new(3, 0)
+        ));
+        assert!(tickets.random_ticking(2, 0));
+        assert!(!tickets.random_ticking(3, 0));
     }
 }

@@ -122,17 +122,108 @@ fn builder() -> ureq::AgentBuilder {
         .user_agent(&format!("horizon-launcher/{}", crate::backend::VERSION))
 }
 
+/// A sign-in request and what its agent was built with: whether it goes through the player's
+/// proxy, and the last lookup its resolver made. A failure is diagnosed from those, so from the
+/// addresses the request tried, with no second lookup.
+struct Request {
+    inner: ureq::Request,
+    proxied: bool,
+    resolved: Resolved,
+}
+
+/// A request's last lookup: the host name it was for and the addresses it returned. None after a
+/// lookup failed, so a redirect's failed lookup leaves nothing of the one before it.
+type Resolved = std::sync::Arc<Mutex<Option<(String, Vec<std::net::IpAddr>)>>>;
+
+impl Request {
+    fn set(self, header: &str, value: &str) -> Self {
+        Self {
+            inner: self.inner.set(header, value),
+            ..self
+        }
+    }
+}
+
+/// A resolver that keeps its last lookup.
+struct Recording<R>(R, Resolved);
+
+impl<R: ureq::Resolver> ureq::Resolver for Recording<R> {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let result = self.0.resolve(netloc);
+        // `netloc` is `host:port`, as ureq asks for it.
+        let host = netloc.rsplit_once(':').map_or(netloc, |(host, _)| host);
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = result
+            .as_ref()
+            .ok()
+            .map(|addrs| (host.to_owned(), addrs.iter().map(SocketAddr::ip).collect()));
+        result
+    }
+}
+
 /// A request to `url`: the launcher's user agent, a 20 s timeout, and the player's proxy when one
 /// is set (`proxy`), since a sign-in has to get out the way downloads do.
-fn request_to(method: &str, url: &str) -> ureq::Request {
-    crate::proxy::agent(builder(), url)
-        .build()
-        .request(method, url)
+fn request_to(method: &str, url: &str) -> Request {
+    request_through(Interleaved(System), crate::proxy::for_url(url), method, url)
+}
+
+/// `request_to` with its resolver and proxy given. The proxy is decided here, once: a setting
+/// changed later doesn't change what this request's failure means.
+fn request_through(
+    resolver: impl ureq::Resolver + 'static,
+    proxy: Option<ureq::Proxy>,
+    method: &str,
+    url: &str,
+) -> Request {
+    let resolved = Resolved::default();
+    let proxied = proxy.is_some();
+    let mut agent = builder().resolver(Recording(resolver, resolved.clone()));
+    if let Some(proxy) = proxy {
+        agent = agent.proxy(proxy);
+    }
+    Request {
+        inner: agent.build().request(method, url),
+        proxied,
+        resolved,
+    }
 }
 
 /// One request's result: the status and the JSON body (empty when there is none). Transport
 /// errors name the service, never the URL's query or the request.
-fn send(request: ureq::Request, body: Option<Body>, service: &str) -> Result<(u16, Value), String> {
+fn send(request: Request, body: Option<Body>, service: &str) -> Result<(u16, Value), String> {
+    send_logging_to(&mut log(), request, body, service)
+}
+
+/// The launcher's log: stderr, written fallibly (`eprintln!` panics when stderr is closed). Tests
+/// get a sink: libtest captures `eprint!`, not writes to `io::stderr()`, which would split its
+/// own lines.
+fn log() -> impl std::io::Write {
+    #[cfg(test)]
+    return std::io::sink();
+    #[cfg(not(test))]
+    return std::io::stderr();
+}
+
+/// One line in the launcher's log; a failed write is ignored.
+fn log_line(line: std::fmt::Arguments) {
+    use std::io::Write as _;
+    let _ = writeln!(log(), "{line}");
+}
+
+/// `send`, with the transport error's log line going to `log`. A failed write is ignored: the
+/// player still needs the card.
+fn send_logging_to(
+    log: &mut dyn std::io::Write,
+    request: Request,
+    body: Option<Body>,
+    service: &str,
+) -> Result<(u16, Value), String> {
+    let Request {
+        inner: request,
+        proxied,
+        resolved,
+    } = request;
+    // The service's own host, for the card; the URL itself is never shown or logged.
+    let host = request.request_url().ok().map(|u| u.host().to_owned());
     let result = match body {
         None => request.call(),
         Some(Body::Form(fields)) => request.send_form(&fields),
@@ -141,15 +232,182 @@ fn send(request: ureq::Request, body: Option<Body>, service: &str) -> Result<(u1
     let response = match result {
         Ok(r) => r,
         Err(ureq::Error::Status(_, r)) => r,
-        Err(ureq::Error::Transport(_)) => {
-            return Err(format!(
-                "Could not reach {service}. Check your internet connection."
-            ));
+        Err(ureq::Error::Transport(e)) => {
+            let (mut shown, mut logged) = transport_failure(service, &e);
+            let resolved = resolved.lock().unwrap_or_else(|e| e.into_inner()).take();
+            // Through a proxy, the addresses are the proxy's and the hosts file isn't consulted;
+            // after a redirect, the last lookup was for another host.
+            let here = |h: &String| {
+                resolved
+                    .as_ref()
+                    .is_some_and(|(looked_up, addrs)| looked_up == h && points_here(addrs))
+            };
+            if let Some(host) = host.filter(|h| !proxied && maybe_hosts_file(&e, h) && here(h)) {
+                shown = hosts_file_card(service, &host);
+                logged += "; loopback";
+            }
+            let _ = writeln!(log, "Horizon: {logged}");
+            return Err(shown);
         }
     };
     let status = response.status();
     let text = response.into_string().unwrap_or_default();
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+}
+
+/// Whether a failure to reach `host` may come from the hosts file sending it to this computer: a
+/// DNS or connect failure for a host name (an address doesn't go through the hosts file).
+/// Blockers of telemetry often add such lines for Xbox Live hosts.
+fn maybe_hosts_file(e: &ureq::Transport, host: &str) -> bool {
+    matches!(
+        e.kind(),
+        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
+    ) && host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_err()
+}
+
+/// Whether every address is this computer (`127.0.0.0/8`, `::1`) or none (`0.0.0.0`, `::`), the
+/// IPv4 ones in their IPv6-mapped form (`::ffff:127.0.0.1`) too.
+fn points_here(addrs: &[std::net::IpAddr]) -> bool {
+    !addrs.is_empty()
+        && addrs
+            .iter()
+            .map(|a| a.to_canonical())
+            .all(|a| a.is_loopback() || a.is_unspecified())
+}
+
+/// The card for a service host that resolved to this computer: what was seen and where to look.
+/// A VPN or a DNS blocker can answer so too, so nothing tells the player to remove lines.
+fn hosts_file_card(service: &str, host: &str) -> String {
+    let file = if cfg!(windows) {
+        r"C:\Windows\System32\drivers\etc\hosts"
+    } else {
+        "/etc/hosts"
+    };
+    format!(
+        "Could not reach {service}: {host} resolves to this computer. Check the hosts file \
+         ({file}) and any DNS blocker or VPN."
+    )
+}
+
+/// A request that got no answer: what the card says (the kind of failure in a few words) and what
+/// the log says. The log has fixed names only, never a dependency's text: ureq's messages and the
+/// causes' `Display` can quote header bytes, a proxy setting's query or a certificate's URI names,
+/// and `Transport`'s own `Display` starts with the URL.
+fn transport_failure(service: &str, e: &ureq::Transport) -> (String, String) {
+    let causes = causes(e);
+    let shown = match reason(e.kind(), e.message(), &causes) {
+        Some(why) => format!("Could not reach {service}: {why}. Check your internet connection."),
+        None => format!("Could not reach {service}. Check your internet connection."),
+    };
+    let mut logged = format!("could not reach {service}: {:?}", e.kind());
+    for cause in causes {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            logged += &format!("; io={:?}", io.kind());
+            if let Some(code) = io.raw_os_error() {
+                logged += &format!(" os={code}");
+            }
+        } else if let Some(tls) = cause.downcast_ref::<ureq::rustls::Error>() {
+            logged += &format!("; tls={}", tls_name(tls));
+        } else if let Some(inner) = cause.downcast_ref::<ureq::Error>() {
+            logged += &format!("; ureq={:?}", inner.kind());
+        }
+        // Anything else is left out: an io::Error made from a message wraps that text.
+    }
+    (shown, logged)
+}
+
+/// A fixed name for a TLS error: rustls's `Display` can include the certificate's names.
+fn tls_name(e: &ureq::rustls::Error) -> &'static str {
+    use ureq::rustls::{CertificateError as Cert, Error as Tls};
+    match e {
+        Tls::InvalidCertificate(cert) => match cert {
+            Cert::UnknownIssuer => "UnknownIssuer",
+            Cert::Expired | Cert::ExpiredContext { .. } => "Expired",
+            Cert::NotValidYet | Cert::NotValidYetContext { .. } => "NotValidYet",
+            Cert::NotValidForName | Cert::NotValidForNameContext { .. } => "NotValidForName",
+            Cert::Revoked => "Revoked",
+            Cert::BadSignature => "BadSignature",
+            _ => "InvalidCertificate",
+        },
+        Tls::InvalidMessage(_) => "InvalidMessage",
+        Tls::AlertReceived(_) => "AlertReceived",
+        Tls::PeerIncompatible(_) => "PeerIncompatible",
+        Tls::PeerMisbehaved(_) => "PeerMisbehaved",
+        Tls::DecryptError => "DecryptError",
+        _ => "other",
+    }
+}
+
+/// The error's causes, outermost first. `io::Error::source` skips the error it wraps (rustls's
+/// handshake errors come wrapped), so this steps into it.
+fn causes(e: &ureq::Transport) -> Vec<&(dyn std::error::Error + 'static)> {
+    let mut out = Vec::new();
+    let mut next = std::error::Error::source(e);
+    while let Some(cause) = next {
+        out.push(cause);
+        next = match cause.downcast_ref::<std::io::Error>() {
+            Some(io) => io.get_ref().map(|inner| inner as _),
+            None => cause.source(),
+        };
+    }
+    out
+}
+
+/// Why a request got no answer, for the player; None keeps the plain sentence.
+fn reason(
+    kind: ureq::ErrorKind,
+    message: Option<&str>,
+    causes: &[&(dyn std::error::Error + 'static)],
+) -> Option<&'static str> {
+    use std::io::ErrorKind as Io;
+    use ureq::rustls::{CertificateError as Cert, Error as Tls};
+    use ureq::ErrorKind as K;
+    let tls = causes.iter().find_map(|c| c.downcast_ref::<Tls>());
+    let io = causes
+        .iter()
+        .find_map(|c| c.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind);
+    // ureq's message for a failed handshake: the TCP connection was made.
+    let handshake = message == Some("tls connection init failed");
+    Some(match (kind, tls, io) {
+        (_, Some(Tls::InvalidCertificate(Cert::UnknownIssuer)), _) => {
+            "the secure connection was refused (certificate not trusted)"
+        }
+        (
+            _,
+            Some(Tls::InvalidCertificate(
+                Cert::Expired
+                | Cert::ExpiredContext { .. }
+                | Cert::NotValidYet
+                | Cert::NotValidYetContext { .. },
+            )),
+            _,
+        ) => "the secure connection was refused (certificate out of date; check your clock)",
+        (_, Some(_), _) => "the secure connection failed",
+        (K::Dns, _, _) => "the server's address could not be found (DNS)",
+        (K::ProxyConnect, _, _) => "the proxy could not connect",
+        (K::ProxyUnauthorized, _, _) => {
+            "the proxy requires authentication or rejected its credentials"
+        }
+        (K::InvalidProxyUrl, _, _) => "the proxy setting is not valid",
+        (K::ConnectionFailed | K::Io, _, Some(Io::TimedOut | Io::WouldBlock)) => {
+            "the connection timed out"
+        }
+        (K::ConnectionFailed, _, _) if handshake => "the secure connection was cut off",
+        (K::ConnectionFailed | K::Io, _, Some(Io::ConnectionRefused)) => {
+            "the connection was refused"
+        }
+        (K::ConnectionFailed | K::Io, _, Some(Io::ConnectionReset)) => "the connection was reset",
+        // ureq's error for a peer that closes before answering.
+        (K::ConnectionFailed | K::Io, _, Some(Io::ConnectionAborted)) => {
+            "the connection closed unexpectedly"
+        }
+        (K::ConnectionFailed, _, _) => "the connection failed",
+        _ => return None,
+    })
 }
 
 enum Body<'a> {
@@ -251,8 +509,8 @@ fn oauth_error(v: &Value) -> String {
         Some("invalid_client" | "unauthorized_client") => {
             "Microsoft refused this launcher's app registration (client ID).".into()
         }
-        Some(other) => format!("Microsoft sign-in failed ({other})."),
-        None => "Microsoft sign-in failed.".into(),
+        // Any other code is the server's text: it reaches neither the card nor the log.
+        Some(_) | None => "Microsoft sign-in failed.".into(),
     }
 }
 
@@ -438,12 +696,32 @@ fn minecraft_token(ep: &Endpoints, xtoken: &str) -> Result<(String, u64), String
     }
 }
 
-fn bearer(request: ureq::Request, token: &str) -> ureq::Request {
+fn bearer(request: Request, token: &str) -> Request {
     request.set("Authorization", &format!("Bearer {token}"))
 }
 
+enum ServiceError {
+    Unauthorized,
+    Other(String),
+}
+
+impl ServiceError {
+    fn into_message(self, unauthorized_msg: &str) -> String {
+        match self {
+            Self::Unauthorized => unauthorized_msg.into(),
+            Self::Other(msg) => msg,
+        }
+    }
+}
+
+impl From<String> for ServiceError {
+    fn from(msg: String) -> Self {
+        Self::Other(msg)
+    }
+}
+
 /// Whether the account owns Minecraft: Java Edition (Game Pass included).
-fn owns_game(ep: &Endpoints, token: &str) -> Result<bool, String> {
+fn owns_game(ep: &Endpoints, token: &str) -> Result<bool, ServiceError> {
     let (status, v) = send(
         bearer(
             request_to("GET", &format!("{}/entitlements/mcstore", ep.minecraft)),
@@ -452,8 +730,13 @@ fn owns_game(ep: &Endpoints, token: &str) -> Result<bool, String> {
         None,
         "the Minecraft services",
     )?;
+    if status == 401 {
+        return Err(ServiceError::Unauthorized);
+    }
     if status != 200 {
-        return Err("Could not check which games this account owns.".into());
+        return Err(ServiceError::Other(
+            "Could not check which games this account owns.".into(),
+        ));
     }
     Ok(v.get("items")
         .and_then(Value::as_array)
@@ -481,7 +764,7 @@ pub struct Account {
 }
 
 /// The profile; none when the account has none (it doesn't own the game, or never made one).
-fn profile(ep: &Endpoints, token: &str) -> Result<Option<Account>, String> {
+fn profile(ep: &Endpoints, token: &str) -> Result<Option<Account>, ServiceError> {
     let (status, v) = send(
         bearer(
             request_to("GET", &format!("{}/minecraft/profile", ep.minecraft)),
@@ -490,11 +773,16 @@ fn profile(ep: &Endpoints, token: &str) -> Result<Option<Account>, String> {
         None,
         "the Minecraft services",
     )?;
+    if status == 401 {
+        return Err(ServiceError::Unauthorized);
+    }
     if status == 404 {
         return Ok(None);
     }
     let (Some(uuid), Some(name)) = (str_field(&v, "id"), str_field(&v, "name")) else {
-        return Err("Could not read the Minecraft profile.".into());
+        return Err(ServiceError::Other(
+            "Could not read the Minecraft profile.".into(),
+        ));
     };
     let active = |key: &str| {
         v.get(key)
@@ -557,11 +845,15 @@ pub fn finish_sign_in_with_progress(
 ) -> Result<(Account, Secrets), String> {
     let mc = minecraft_login(ep, &ms.access, progress)?;
     progress(session::Phase::Ownership);
-    if !owns_game(ep, &mc.token)? {
+    if !owns_game(ep, &mc.token)
+        .map_err(|e| e.into_message("Could not check which games this account owns."))?
+    {
         return Err(DOES_NOT_OWN.into());
     }
     progress(session::Phase::Profile);
-    let account = profile(ep, &mc.token)?.ok_or(NO_PROFILE)?;
+    let account = profile(ep, &mc.token)
+        .map_err(|e| e.into_message("Could not read the Minecraft profile."))?
+        .ok_or(NO_PROFILE)?;
     Ok((account, Secrets::new(ms.refresh, mc)))
 }
 
@@ -594,6 +886,49 @@ fn check(ep: &Endpoints, client_id: Option<&str>, account: &Account, secrets: Se
     check_with(ep, client_id, account, secrets, false, &|_| {})
 }
 
+fn renew_secrets(
+    ep: &Endpoints,
+    client_id: Option<&str>,
+    secrets: &mut Secrets,
+    progress: &dyn Fn(session::Phase),
+) -> Result<(), String> {
+    progress(session::Phase::Microsoft);
+    let renewed = client_id
+        .ok_or_else(|| NOT_CONFIGURED.to_string())
+        .and_then(|id| refresh_ms(ep, id, &secrets.refresh_token));
+    let ms = match renewed {
+        Ok(ms) => ms,
+        Err(e) => {
+            secrets.sign_in_required = e == SIGN_IN_AGAIN;
+            return Err(e);
+        }
+    };
+    // Microsoft can rotate its refresh credential even if a later service fails.
+    secrets.refresh_token = ms.refresh;
+    let mc = minecraft_login(ep, &ms.access, progress)?;
+    *secrets = Secrets {
+        owns: secrets.owns,
+        ..Secrets::new(secrets.refresh_token.clone(), mc)
+    };
+    Ok(())
+}
+
+fn check_ownership_and_profile(
+    ep: &Endpoints,
+    token: &str,
+    progress: &dyn Fn(session::Phase),
+) -> Result<(Option<Account>, &'static str), ServiceError> {
+    progress(session::Phase::Ownership);
+    if !owns_game(ep, token)? {
+        return Ok((None, "Could not check which games this account owns."));
+    }
+    progress(session::Phase::Profile);
+    match profile(ep, token) {
+        Ok(p) => Ok((p, "")),
+        Err(e) => Err(e),
+    }
+}
+
 fn check_with(
     ep: &Endpoints,
     client_id: Option<&str>,
@@ -605,52 +940,38 @@ fn check_with(
     if secrets.sign_in_required {
         return Check::NoAnswer(SIGN_IN_AGAIN.into(), secrets);
     }
+    let mut refreshed = false;
     if force || secrets.minecraft_expires_at <= now() + RENEW_BEFORE {
-        progress(session::Phase::Microsoft);
-        let renewed = client_id
-            .ok_or_else(|| NOT_CONFIGURED.to_string())
-            .and_then(|id| refresh_ms(ep, id, &secrets.refresh_token));
-        let ms = match renewed {
-            Ok(ms) => ms,
-            Err(e) => {
-                secrets.sign_in_required = e == SIGN_IN_AGAIN;
-                return Check::NoAnswer(e, secrets);
-            }
-        };
-        // Microsoft can rotate its refresh credential even if a later service fails.
-        secrets.refresh_token = ms.refresh;
-        match minecraft_login(ep, &ms.access, progress) {
-            Ok(mc) => {
-                secrets = Secrets {
-                    owns: secrets.owns,
-                    ..Secrets::new(secrets.refresh_token, mc)
-                }
-            }
-            Err(e) => return Check::NoAnswer(e, secrets),
+        if let Err(e) = renew_secrets(ep, client_id, &mut secrets, progress) {
+            return Check::NoAnswer(e, secrets);
         }
+        refreshed = true;
     }
-    let token = &secrets.minecraft_token;
-    progress(session::Phase::Ownership);
-    match owns_game(ep, token).and_then(|owns| {
-        if !owns {
-            return Ok(None);
+    let mut result = check_ownership_and_profile(ep, &secrets.minecraft_token, progress);
+    if matches!(result, Err(ServiceError::Unauthorized)) && !refreshed {
+        if let Err(e) = renew_secrets(ep, client_id, &mut secrets, progress) {
+            return Check::NoAnswer(e, secrets);
         }
-        progress(session::Phase::Profile);
-        profile(ep, token)
-    }) {
-        Err(e) => Check::NoAnswer(e, secrets),
-        Ok(None) => Check::DoesNot(Secrets {
+        result = check_ownership_and_profile(ep, &secrets.minecraft_token, progress);
+    }
+    match result {
+        Err(ServiceError::Unauthorized) => Check::NoAnswer(
+            "Could not check which games this account owns.".into(),
+            secrets,
+        ),
+        Err(ServiceError::Other(e)) => Check::NoAnswer(e, secrets),
+        Ok((None, _)) => Check::DoesNot(Secrets {
             owns: false,
             ..secrets
         }),
-        Ok(Some(p)) if p.uuid != account.uuid => Check::NoAnswer(
+        Ok((Some(p), _)) if p.uuid != account.uuid => Check::NoAnswer(
             OTHER_PROFILE.into(),
             Secrets {
                 sign_in_required: true,
                 ..secrets
             },
         ),
-        Ok(Some(p)) => Check::Owns(
+        Ok((Some(p), _)) => Check::Owns(
             p,
             Secrets {
                 owns: true,
@@ -750,7 +1071,7 @@ impl Bounded {
         use std::sync::atomic::Ordering::SeqCst;
         let no_answer = || {
             let said = keyring_no_answer(self.wait);
-            eprintln!("Horizon: {said}");
+            log_line(format_args!("Horizon: {said}"));
             Err(said)
         };
         if self.stuck.load(SeqCst) > 0 {
@@ -1991,7 +2312,7 @@ pub fn launch(
                     "Can't read {name}'s sign-in: {why}",
                     &[("name", &account.name), ("why", &why)],
                 );
-                eprintln!("Horizon: {said}");
+                log_line(format_args!("Horizon: {said}"));
                 if plays {
                     pass.offline = Some(said.clone());
                 }
@@ -2331,7 +2652,7 @@ pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
         pass.session.as_ref().map(|(a, _)| a.uuid.as_str()),
     );
     if let Err(e) = accounts.save_renewed() {
-        eprintln!("Horizon: the accounts are not saved: {e}");
+        log_line(format_args!("Horizon: the accounts are not saved: {e}"));
     }
     Ok(session_file(game_home, pass, env))
 }
@@ -2350,7 +2671,7 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
         who,
     );
     if let Err(e) = accounts.save_renewed() {
-        eprintln!("Horizon: the accounts are not saved: {e}");
+        log_line(format_args!("Horizon: the accounts are not saved: {e}"));
     }
     let pass = pass?;
     let env = split_sessions(
@@ -2359,7 +2680,7 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
         pass.session.as_ref().map(|(a, _)| a.uuid.as_str()),
     );
     if let Err(e) = accounts.save_renewed() {
-        eprintln!("Horizon: the accounts are not saved: {e}");
+        log_line(format_args!("Horizon: the accounts are not saved: {e}"));
     }
     Ok(session_file(game_home, pass, env))
 }
@@ -2502,7 +2823,10 @@ fn account_sessions_until(
                 }
                 Check::DoesNot(secrets) => (None, secrets),
                 Check::NoAnswer(e, secrets) => {
-                    eprintln!("{}'s session for splitscreen: {e}", account.name);
+                    log_line(format_args!(
+                        "{}'s session for splitscreen: {e}",
+                        account.name
+                    ));
                     // Its token may still hold (no network): offered only while it does. A token
                     // for another profile is marked sign-in required, so it never is.
                     (holds(&secrets, 60).then_some(account), secrets)
@@ -2550,7 +2874,7 @@ pub fn java_player() -> Result<crate::java_launch::Player, String> {
         &mut accounts,
     );
     if let Err(e) = accounts.save_renewed() {
-        eprintln!("Horizon: the accounts are not saved: {e}");
+        log_line(format_args!("Horizon: the accounts are not saved: {e}"));
     }
     player
 }

@@ -27,6 +27,11 @@ pub(super) fn scale(m: &Mob) -> f64 {
 fn avatar(m: &Mob) -> bool {
     matches!(&*m.kind.id, "minecraft:player" | "minecraft:mannequin")
 }
+/// `instanceof Mob` for an entity in the mob list: all but players and mannequins (an
+/// `Avatar` is a `LivingEntity`, not a `Mob`).
+pub fn is_mob(m: &Mob) -> bool {
+    !avatar(m)
+}
 /// `EntityType` passenger attachment of a vehicle (before rotation): where a
 /// rider's attachment point sits relative to the vehicle's feet, in its
 /// scale (`getDimensions` scales the attachments with the box).
@@ -63,6 +68,32 @@ pub fn type_attachment(v: &Mob) -> [f64; 3] {
     let [x, y, z] = base_attachment_at(v, 0);
     let s = scale(v);
     [x * s, y * s, z * s]
+}
+/// `EntityAttachments.getAverage(PASSENGER)`: the mean of the type's passenger
+/// points in its scale, unturned (where `Mob.shearItem` drops sheared equipment).
+pub fn average_attachment(v: &Mob) -> [f64; 3] {
+    // A camel's type lists none: `EntityAttachment.PASSENGER` falls back to the
+    // top of its box (`Camel.getPassengerAttachmentPoint` places the riders).
+    if matches!(v.species(), Species::Camel | Species::CamelHusk) {
+        return [0.0, f64::from(v.height()), 0.0];
+    }
+    let count = if !v.kind.passenger_attachments.is_empty() {
+        v.kind.passenger_attachments.len()
+    } else if v.species() == Species::HappyGhast {
+        4
+    } else {
+        1
+    };
+    let s = scale(v);
+    let mut sum = [0.0; 3];
+    for i in 0..count {
+        for (total, c) in sum.iter_mut().zip(base_attachment_at(v, i)) {
+            *total += c * s;
+        }
+    }
+    // `Vec3.scale(1.0F / points.size())`: the float's widening.
+    let share = f64::from(1.0_f32 / count as f32);
+    sum.map(|c| c * share)
 }
 /// An `EntityType` attachment point from `passengerAttachments(float... offsetYs)`:
 /// the builder takes floats, so the double the position math sees is the
@@ -242,15 +273,18 @@ pub fn player_rides(m: &Mob, w: &MobWorld) -> bool {
 /// `Entity.startRiding`: the link it makes, `rider` on `vehicle` as its first
 /// passenger (`addPassenger`).
 pub fn link(mobs: &mut JoinList<Mob>, rider: u32, vehicle: u32) {
+    link_slots(mobs, rider, vehicle);
+}
+pub fn link_slots<L: super::mob_slot::MobSlots + ?Sized>(mobs: &mut L, rider: u32, vehicle: u32) {
     if rider == vehicle {
         return;
     }
-    if let Some(m) = mobs.iter_mut().find(|m| m.id == rider) {
+    if let Some(m) = mobs.mob_by_id_mut(rider) {
         super::shulker::on_start_riding(m);
         m.extra.mount = Some(vehicle);
         m.extra.passenger = true;
     }
-    if let Some(m) = mobs.iter_mut().find(|m| m.id == vehicle)
+    if let Some(m) = mobs.mob_by_id_mut(vehicle)
         && m.extra.rider.is_none()
     {
         m.extra.rider = Some(rider);
@@ -268,9 +302,13 @@ pub fn can_add_passenger(v: &Mob, aboard: usize) -> bool {
 }
 /// `Piglin.getTopPassenger`: down the chain of first passengers from
 /// `vehicle`, stopping at the `counter`th seat.
-fn top_passenger(mobs: &[Mob], vehicle: u32, counter: i32) -> u32 {
+fn top_passenger<L: super::mob_slot::MobSlots + ?Sized>(
+    mobs: &L,
+    vehicle: u32,
+    counter: i32,
+) -> u32 {
     let first = mobs
-        .iter()
+        .iter_mobs()
         .find(|m| m.id == vehicle)
         .and_then(|m| m.extra.rider);
     match first {
@@ -284,16 +322,23 @@ fn top_passenger(mobs: &[Mob], vehicle: u32, counter: i32) -> u32 {
 /// after its boarding cooldown, onto a vehicle with no passenger
 /// (`canRide`, `canAddPassenger`). Returns whether it boarded.
 pub fn start_riding(mobs: &mut JoinList<Mob>, rider: u32, vehicle: u32) -> bool {
+    start_riding_slots(mobs, rider, vehicle)
+}
+pub fn start_riding_slots<L: super::mob_slot::MobSlots + ?Sized>(
+    mobs: &mut L,
+    rider: u32,
+    vehicle: u32,
+) -> bool {
     // `Shulker.startRiding` puts its attach face back before the ride is
     // decided, so a shulker that is refused still ends up lid up.
-    if let Some(m) = mobs.iter_mut().find(|m| m.id == rider) {
+    if let Some(m) = mobs.mob_by_id_mut(rider) {
         super::shulker::on_start_riding(m);
     }
-    let Some(r) = mobs.iter().find(|m| m.id == rider) else {
+    let Some(r) = mobs.iter_mobs().find(|m| m.id == rider) else {
         return false;
     };
     let on_hoglin = mobs
-        .iter()
+        .iter_mobs()
         .any(|m| m.id == vehicle && m.species() == Species::Hoglin);
     let vehicle = if r.species() == Species::Piglin && r.is_baby() && on_hoglin {
         top_passenger(mobs, vehicle, MAX_PASSENGERS_ON_ONE_HOGLIN)
@@ -307,24 +352,27 @@ pub fn start_riding(mobs: &mut JoinList<Mob>, rider: u32, vehicle: u32) -> bool 
     // its vehicle.
     let mut up = Some(vehicle);
     while let Some(v) = up {
-        up = mobs.iter().find(|m| m.id == v).and_then(|m| m.extra.mount);
+        up = mobs
+            .iter_mobs()
+            .find(|m| m.id == v)
+            .and_then(|m| m.extra.mount);
         if up == Some(rider) {
             return false;
         }
     }
-    let Some(v) = mobs.iter().find(|m| m.id == vehicle) else {
+    let Some(v) = mobs.iter_mobs().find(|m| m.id == vehicle) else {
         return false;
     };
     let count = usize::from(v.rider.is_some())
         + mobs
-            .iter()
+            .iter_mobs()
             .filter(|m| m.extra.mount == Some(vehicle))
             .count()
             .max(usize::from(v.extra.rider.is_some()));
     if r.extra.boarding_cooldown > 0 || !can_add_passenger(v, count) {
         return false;
     }
-    link(mobs, rider, vehicle);
+    link_slots(mobs, rider, vehicle);
     true
 }
 /// `Mob.startRiding` for a brain's `StartRiding` event: link the rider, and
@@ -340,11 +388,20 @@ pub fn start_riding_event(
     rider: u32,
     vehicle: u32,
 ) -> usize {
+    start_riding_event_slots(mobs, events, i, rider, vehicle)
+}
+pub fn start_riding_event_slots<L: super::mob_slot::MobSlots + ?Sized>(
+    mobs: &mut L,
+    events: &mut Vec<super::MobEvent>,
+    i: usize,
+    rider: u32,
+    vehicle: u32,
+) -> usize {
     let leashed_at = mobs
-        .iter()
+        .iter_mobs()
         .find(|m| m.id == rider && m.extra.leash.is_some())
         .map(|m| [m.position.x, m.position.y, m.position.z]);
-    let boarded = start_riding(mobs, rider, vehicle);
+    let boarded = start_riding_slots(mobs, rider, vehicle);
     if let Some(at) = leashed_at.filter(|_| boarded) {
         events[i] = super::MobEvent::LeashBreak {
             mob: rider,
@@ -563,8 +620,13 @@ struct NavigationLoan<'a> {
 }
 
 impl<'a> NavigationLoan<'a> {
-    fn new(rider: &'a mut Mob, vehicle: &'a mut Mob) -> Self {
-        let body = vehicle.path_mob();
+    fn new(
+        rider: &'a mut Mob,
+        vehicle: &'a mut Mob,
+        catalog: &std::sync::Arc<horizon_world::attributes::entity::Catalog>,
+        difficulty: u8,
+    ) -> Self {
+        let body = vehicle.path_mob(catalog, difficulty);
         std::mem::swap(&mut rider.ai.nav, &mut vehicle.ai.nav);
         rider.ai.navigation_redirect = Some(Box::new(super::nav::Redirect {
             own: std::mem::take(&mut vehicle.ai.nav),
@@ -630,6 +692,52 @@ pub fn tick(
     tick_with(mobs, index, w, level, events, Mob::tick)
 }
 
+/// Slot-slice variant of [`tick`] for grouped mob lanes (`Group<M: MobSlot>`), which only run
+/// when no native mods are loaded.
+pub fn tick_slots<M: super::MobSlot>(
+    mobs: &mut [M],
+    index: usize,
+    w: &MobWorld,
+    level: &mut super::DamageLevel<'_>,
+    events: &mut Vec<super::MobEvent>,
+) -> bool {
+    let mut owner = index;
+    if !mobs[index].mob().no_ai {
+        for _ in 0..mobs.len() {
+            let Some(vehicle) = mobs[owner]
+                .mob()
+                .extra
+                .mount
+                .and_then(|id| mobs.iter().position(|m| m.mob().id == id))
+            else {
+                break;
+            };
+            if vehicle == index
+                || controller(mobs[vehicle].mob(), w).is_none_or(|r| r.id != mobs[owner].mob().id)
+            {
+                break;
+            }
+            owner = vehicle;
+        }
+    }
+    if owner == index {
+        return Mob::tick(mobs[index].mob_mut(), w, level, events);
+    }
+    let [rider, vehicle] = mobs.get_disjoint_mut([index, owner]).unwrap();
+    Mob::tick(
+        NavigationLoan::new(
+            rider.mob_mut(),
+            vehicle.mob_mut(),
+            w.attributes,
+            w.difficulty.id,
+        )
+        .rider,
+        w,
+        level,
+        events,
+    )
+}
+
 /// Return an inline consumption pause only after restoring a rider's navigation loan.
 pub fn tick_until_consumption(
     mobs: &mut JoinList<Mob>,
@@ -688,7 +796,12 @@ fn tick_with<R>(
             return step(&mut mobs[index], w, level, events);
         }
         let [rider, vehicle] = mobs.get_disjoint_mut([index, owner]).unwrap();
-        return step(NavigationLoan::new(rider, vehicle).rider, w, level, events);
+        return step(
+            NavigationLoan::new(rider, vehicle, w.attributes, w.difficulty.id).rider,
+            w,
+            level,
+            events,
+        );
     }
     if owner == index {
         return mobs
@@ -706,7 +819,7 @@ fn tick_with<R>(
             .expect("tick index is present");
     }
     mobs.with_two_and_rest(index, owner, |rider, vehicle, before, between, after| {
-        let loan = NavigationLoan::new(rider, vehicle);
+        let loan = NavigationLoan::new(rider, vehicle, w.attributes, w.difficulty.id);
         let live = LiveOthers {
             before,
             between,
@@ -903,8 +1016,16 @@ mod tests {
             vehicle.ai.nav.target_pos = Some([4, 5, 6]);
             vehicle.ai.nav.speed_modifier = 2.5;
             let payload = std::sync::Arc::new(17);
+            let catalog = std::sync::Arc::new(
+                horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+                    "data_version": horizon_world::DATA_VERSION,
+                    "attributes": [],
+                    "entities": {}
+                }))
+                .unwrap(),
+            );
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let loan = NavigationLoan::new(&mut rider, &mut vehicle);
+                let loan = NavigationLoan::new(&mut rider, &mut vehicle, &catalog, 2);
                 assert_eq!(loan.rider.ai.nav.target_pos, Some([4, 5, 6]));
                 loan.rider.ai.nav.target_pos = Some([7, 8, 9]);
                 loan.rider.ai.nav.speed_modifier = 3.75;

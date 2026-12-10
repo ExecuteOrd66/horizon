@@ -18,6 +18,13 @@ impl UseStart {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test sets this to copy the item's data at the start of every tick of a use, the reference the
+    /// in-place read is compared with.
+    static USE_EAGER_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Game<'_> {
     /// `Consumable.startConsuming` for a held consumable: food needs
     /// `Player.canEat` (`Consumable.canConsume`), anything else is always
@@ -54,7 +61,8 @@ impl Game<'_> {
     /// `InstrumentItem.use` for a goat horn: the player holds it up for the
     /// instrument's `use_duration`, its sound plays at the player
     /// (`SoundSource.RECORDS`, volume `range / 16`), `INSTRUMENT_PLAY` is
-    /// posted, the used statistic counts and the horn is on cooldown as long.
+    /// posted, the horn wears by the instrument's `durability_damage`, the
+    /// used statistic counts and the horn is on cooldown as long.
     /// A horn whose instrument is unknown fails, which still ends the click.
     pub(super) fn use_instrument(&mut self, stack: &ItemStack) {
         let Some(instrument) = self.res.items().instrument(stack) else {
@@ -66,6 +74,9 @@ impl Game<'_> {
             "minecraft:instrument_play",
             horizon_client::mobs::Who::Player,
         );
+        if instrument.durability_damage > 0 {
+            self.damage_held_in_slot(instrument.durability_damage as u32, self.acting_hand_slot());
+        }
         if instrument.use_duration > 0.0 {
             let group = horizon_client::cooldowns::group(stack, None);
             self.add_cooldown(group, instrument.use_ticks());
@@ -118,10 +129,21 @@ impl Game<'_> {
         }
         // ServerPlayer.updateUsingItem: USING_ITEM every tick of the use.
         self.trigger_using_item(&stack);
-        let Some(info) = self.items().get(&stack.item).cloned() else {
+        // The item's data is read in place here and copied only where a use finishes or a bundle ticks
+        // (`use_info`): a bow, a shield or a meal's tick copied all of it (every string and list of it) each tick.
+        let Some(is_bundle) = self.items().get(&stack.item).map(|info| info.bundle) else {
             self.using = None;
             return;
         };
+        // A test makes the copy here, as it was made before, to compare the two.
+        #[cfg(test)]
+        let eager = if USE_EAGER_COPY.get() {
+            self.items().get(&stack.item).cloned()
+        } else {
+            None
+        };
+        #[cfg(not(test))]
+        let eager: Option<horizon_client::items::ItemInfo> = None;
         let going_on = self.use_item_ticked(&stack, ticks);
         // A mod's tick released it: nothing of this use is left to run.
         if self.using != Some((slot, ticks)) {
@@ -131,6 +153,10 @@ impl Game<'_> {
         // for an item used on release (CrossbowItem.useOnRelease).
         if !going_on {
             if &*stack.item != "minecraft:crossbow" {
+                let Some(info) = self.use_info(&stack, &eager) else {
+                    self.using = None;
+                    return;
+                };
                 self.complete_using_item(slot, &stack, &info);
             }
             return;
@@ -170,7 +196,10 @@ impl Game<'_> {
             // completeUsingItem: finishUsingItem lowers it, and the finish hook.
             match item_use::count_down(ticks, self.use_duration) {
                 Some(ticks) => self.using = Some((slot, ticks)),
-                None => self.complete_using_item(slot, &stack, &info),
+                None => match self.use_info(&stack, &eager) {
+                    Some(info) => self.complete_using_item(slot, &stack, &info),
+                    None => self.using = None,
+                },
             }
             return;
         }
@@ -194,7 +223,11 @@ impl Game<'_> {
             self.tick_brush(&stack, slot, ticks);
             return;
         }
-        if info.bundle {
+        if is_bundle {
+            let Some(info) = self.use_info(&stack, &eager) else {
+                self.using = None;
+                return;
+            };
             self.tick_bundle(slot, ticks, &stack, &info);
             return;
         }
@@ -219,7 +252,26 @@ impl Game<'_> {
         }
         match item_use::count_down(ticks, self.use_duration) {
             Some(ticks) => self.using = Some((slot, ticks)),
-            None => self.complete_using_item(slot, &stack, &info),
+            None => match self.use_info(&stack, &eager) {
+                Some(info) => self.complete_using_item(slot, &stack, &info),
+                None => self.using = None,
+            },
+        }
+    }
+    /// The data of `stack`'s item for a use's finish or a bundle's tick: the copy `tick_used_item` took at its
+    /// start (`eager`, only in a test), else one made now (the item table does not change inside a tick).
+    fn use_info<'a>(
+        &self,
+        stack: &ItemStack,
+        eager: &'a Option<horizon_client::items::ItemInfo>,
+    ) -> Option<std::borrow::Cow<'a, horizon_client::items::ItemInfo>> {
+        match eager {
+            Some(info) => Some(std::borrow::Cow::Borrowed(info)),
+            None => self
+                .items()
+                .get(&stack.item)
+                .cloned()
+                .map(std::borrow::Cow::Owned),
         }
     }
     /// `BundleItem.onUseTick` and `getUseDuration` (200): the first tick and
@@ -252,6 +304,9 @@ impl Game<'_> {
         let (release, spyglass) = item_use::release_parts(canceled, hand_changed);
         match &*stack.item {
             "minecraft:bow" if release => self.release_bow(stack, self.ticks_held(stack, ticks)),
+            "minecraft:crossbow" if release => {
+                self.release_crossbow(stack, self.ticks_held(stack, ticks));
+            }
             "minecraft:trident" if release => self.release_trident(self.ticks_held(stack, ticks)),
             "minecraft:spyglass" if spyglass => self.stop_spyglass(),
             _ => {}
@@ -328,5 +383,139 @@ impl Game<'_> {
             stack,
             self.items().get(&stack.item).map(|i| i.interact_vibrations),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::item_use::interact_vibration_tests::with_game;
+    use horizon_core::nbt::Tag;
+
+    /// Give `stack` the durability components a horn needs to wear: the 26.3
+    /// goat horn item carries no `max_damage`, so only a stack a datapack made
+    /// damageable takes `hurtAndBreak` wear.
+    fn damageable(stack: &mut ItemStack) {
+        let data = stack.data_mut();
+        data.set_other("minecraft:max_damage", Some(Tag::Int(64)));
+        data.set_other("minecraft:damage", Some(Tag::Int(0)));
+        data.explicit_zero_damage = true;
+    }
+
+    /// A damageable goat horn carrying an inline `instrument` that wears it by
+    /// `durability_damage`.
+    fn horn(durability_damage: i32) -> ItemStack {
+        let mut stack = ItemStack::new("minecraft:goat_horn", 1);
+        damageable(&mut stack);
+        stack.data_mut().set_other(
+            "minecraft:instrument",
+            Some(Tag::compound([
+                (
+                    "sound_event",
+                    Tag::String("minecraft:item.goat_horn.sound.0".into()),
+                ),
+                ("use_duration", Tag::Float(1.0f32.to_bits())),
+                ("range", Tag::Float(64.0f32.to_bits())),
+                ("durability_damage", Tag::Int(durability_damage)),
+                ("description", Tag::String("Test".into())),
+            ])),
+        );
+        stack
+    }
+
+    /// `InstrumentItem.use` hurts the horn by `instrument.durabilityDamage`
+    /// after it plays and before its cooldown, every time it plays; the
+    /// built-in instruments leave the damage at 0, so a stock goat horn never
+    /// wears out from playing.
+    #[test]
+    #[ignore = "daily"]
+    fn a_horn_wears_by_its_instruments_durability_damage() {
+        with_game("minecraft:goat_horn", |game| {
+            game.creative = false;
+            // The built-in ponder horn has no durability_damage.
+            let mut stock = game.held().cloned().expect("a held goat horn");
+            damageable(&mut stock);
+            *game.held_mut() = Some(stock.clone());
+            game.use_instrument(&stock);
+            assert_eq!(game.held().map(|stack| stack.damage), Some(0));
+
+            // The break the issue predicts: a horn with 1 point left breaks on
+            // that use (`hurtAndBreak`'s count 0, through the ordinary break
+            // path), and the use still counts its statistic. The wear reads the
+            // stack's own damage, so the pre-damage goes to both the field and
+            // the component, as the item-data pipeline would leave them.
+            let mut fragile = horn(3);
+            fragile
+                .data_mut()
+                .set_other("minecraft:max_damage", Some(Tag::Int(4)));
+            fragile.damage = 3;
+            fragile
+                .data_mut()
+                .set_other("minecraft:damage", Some(Tag::Int(3)));
+
+            let horn = horn(3);
+            *game.held_mut() = Some(horn.clone());
+            let used_before = game.stats.get("used", "minecraft:goat_horn");
+            game.use_instrument(&horn);
+            assert_eq!(game.held().map(|stack| stack.damage), Some(3));
+            game.use_instrument(&horn);
+            assert_eq!(game.held().map(|stack| stack.damage), Some(6));
+            *game.held_mut() = Some(fragile.clone());
+            game.use_instrument(&fragile);
+            assert_eq!(game.held(), None, "the horn breaks at 6 of 4");
+            assert_eq!(
+                game.stats.get("used", "minecraft:goat_horn"),
+                used_before + 3
+            );
+        })
+        .expect("prepared resources");
+    }
+
+    /// A use ticked with the item's data read in place ends tick by tick exactly as one
+    /// that copied it every tick: a drawn bow, a raised shield, a meal and a drink that finish, a bundle that ticks
+    /// and finishes, a spyglass and an item with no use at all.
+    #[test]
+    #[ignore = "daily"]
+    fn a_use_ticked_with_the_item_data_borrowed_ends_as_one_with_a_copy_does() {
+        let run = |item: &str, ticks: usize, eager: bool| {
+            USE_EAGER_COPY.set(eager);
+            let mut seen = String::new();
+            with_game(item, |game| {
+                game.screen = Screen::Playing;
+                game.right = true;
+                game.lan_acting = Some(1);
+                game.creative = false;
+                if let Some(p) = game.player.as_mut() {
+                    p.health.food.food = 6;
+                }
+                let _ = game.start_using_item();
+                for tick in 0..ticks {
+                    game.tick_using();
+                    let food = game.player.as_ref().map(|p| p.health.food.food);
+                    seen.push_str(&format!(
+                        "{tick}: {:?} {:?} {food:?} {:?}\n",
+                        game.using,
+                        game.held(),
+                        game.guest_entity_events
+                    ));
+                }
+            })
+            .expect("prepared resources required");
+            USE_EAGER_COPY.set(false);
+            seen
+        };
+        for (item, ticks) in [
+            ("minecraft:bow", 30),
+            ("minecraft:shield", 30),
+            ("minecraft:cooked_beef", 40),
+            ("minecraft:potion", 40),
+            ("minecraft:bundle", 210),
+            ("minecraft:spyglass", 10),
+            ("minecraft:stone", 3),
+        ] {
+            let copy = run(item, ticks, true);
+            let borrowed = run(item, ticks, false);
+            assert_eq!(borrowed, copy, "{item}");
+        }
     }
 }

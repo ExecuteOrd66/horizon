@@ -41,10 +41,12 @@ impl Game<'_> {
         };
         // PlayerList.respawn builds a new `ServerPlayer`, whose `lastEquipmentItems` starts
         // empty: the mods hear each worn item again from empty (`native_players_equipment`).
+        // Its item cooldowns (an ender pearl's, a disabled shield's) start empty too.
         if let Some(play) = host.play.get_mut(&conn) {
             play.equipment_heard = None;
             play.inventory_heard = None;
             play.level_up_sound = Default::default();
+            play.forget_item_cooldowns();
         }
         // PlayerList.respawn: a server's player comes back in its respawn
         // point's level: the Overworld, where the world spawn and beds are,
@@ -207,6 +209,16 @@ impl Game<'_> {
                 host.hub
                     .set_game_mode(conn, to.id(), &self.world, Some(self.collision));
             }
+            // A spectator respawning stays one: no change, so no cause.
+            if !cancel && from != to {
+                self.native_player_game_mode_cause(mod_api::__private::PlayerGameModeCauseCall {
+                    player: uuid,
+                    name: &name,
+                    from,
+                    to,
+                    cause: "hardcore_death",
+                });
+            }
         }
         // PlayerList.respawn: `copyRespawnPosition` hands the new player the
         // old point through `setRespawnPosition`: none, or an Overworld forced
@@ -318,6 +330,10 @@ impl Game<'_> {
         // The killing blow, for the death hooks.
         let blow = (dying && !mod_api::__private::mods().is_empty())
             .then(|| self.guest_damage_source(conn));
+        // The hit `living_death` hears with it, for the drops too.
+        let hit = blow
+            .as_ref()
+            .and_then(|(damage_type, _)| self.guest_death_hit(gi, damage_type));
         if dying && self.guest_death_canceled(gi, conn) {
             return;
         }
@@ -330,6 +346,10 @@ impl Game<'_> {
             if let Some(play) = self.lan.as_mut().and_then(|host| host.play.get_mut(&conn)) {
                 play.hook.discard();
             }
+            // ServerPlayer.die: shoulder parrots are dropped at the death
+            // spot before the loot and the death message. `host`'s borrow
+            // ends with the condition, so as_guest may take `&mut self`.
+            self.as_guest(conn, |game| game.remove_entities_on_shoulder());
         }
         let Some(host) = self.lan.as_mut() else {
             return;
@@ -451,9 +471,24 @@ impl Game<'_> {
                 entity: id as u32,
                 kind: "minecraft:player",
                 player: Some(uuid),
-                source: killing.as_ref().map(|(damage_type, attacker)| {
-                    crate::game::creatures::death_hurt_source(damage_type, attacker.unwrap_or(0))
-                }),
+                // `dropAllDeathLoot(level, source)`: every death has a source, so
+                // with mods loaded the drops hear the blow `living_death` heard,
+                // `/kill`'s generic_kill and an unrecorded death's generic
+                // included. Without mods `blow` is `None` and the combat record's
+                // blow stays, so `drop_death_items` keeps today's draw order.
+                source: blow
+                    .as_ref()
+                    .map(|(damage_type, causing)| {
+                        super::death_state::death_source(hit.as_deref(), damage_type, *causing)
+                    })
+                    .or_else(|| {
+                        killing.as_ref().map(|(damage_type, attacker)| {
+                            crate::game::creatures::death_hurt_source(
+                                damage_type,
+                                attacker.unwrap_or(0),
+                            )
+                        })
+                    }),
                 recently_hit,
             };
             // LivingEntity.die: the death is heard, and a sculk catalyst
@@ -511,6 +546,17 @@ impl Game<'_> {
                 game.award_custom_stat("deaths", 1);
                 game.stats.reset_death_timers();
             });
+            // ServerPlayer.die, after the stats: `clearFire()`,
+            // `setTicksFrozen(0)` and `setSharedFlagOnFire(false)`. The corpse
+            // goes out and thaws, so the next sync sends shared flag 0 and
+            // `DATA_TICKS_FROZEN` cleared to the player and their trackers.
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.guests.update(gi, |g| {
+                    if let Some(m) = g.motion.as_mut() {
+                        put_out_and_thaw(m);
+                    }
+                });
+            }
             // `ServerPlayer.die`'s `broadcastEntityEvent`, after the message,
             // the loot and the experience: Fabric's AFTER_DEATH. The blow is
             // the one `living_death` heard, so a death it cancelled returns
@@ -523,36 +569,33 @@ impl Game<'_> {
         }
     }
 
-    /// `SculkCatalystBlockEntity.CatalystListener`'s trigger on a player's
-    /// death: for the player the dying guest's combat record credits
-    /// (`LivingEntity.getKillCredit`), with the death's `killing_blow`.
+    /// `SculkCatalystBlockEntity.CatalystListener.tryAwardItSpreadsAdvancement`
+    /// on a player's death: for the dying guest's `getLastHurtByMob` when that
+    /// is a player, with the death's `killing_blow`. A tame wolf's last bite
+    /// names the wolf there, so its owner, who holds the player credit
+    /// (`lastHurtByPlayer`), gets nothing.
     pub(super) fn guest_catalyst_trigger(&mut self, gi: usize, conn: u32, at: [f64; 3]) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
         let now = self.world.game_time;
         let combat = self.guest_combat.get(&conn);
-        let player_credit = combat.and_then(|c| c.player_credit(now));
-        let who = if let Some(credit) = player_credit {
-            self.resolve_player_credit(credit)
-        } else {
-            combat.and_then(|c| c.kill_credit(now)).and_then(|id| {
-                if self.lan_acting.is_none()
-                    && self
-                        .player
-                        .as_ref()
-                        .is_some_and(|p| p.entity_id as u32 == id)
-                {
-                    Some(None)
-                } else {
-                    host.hub
-                        .guests
-                        .iter()
-                        .find(|g| g.entity_id as u32 == id)
-                        .map(|g| Some(g.conn))
-                }
-            })
-        };
+        let who = combat.and_then(|c| c.kill_credit(now)).and_then(|id| {
+            if self.lan_acting.is_none()
+                && self
+                    .player
+                    .as_ref()
+                    .is_some_and(|p| p.entity_id as u32 == id)
+            {
+                Some(None)
+            } else {
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.entity_id as u32 == id)
+                    .map(|g| Some(g.conn))
+            }
+        });
         let Some(who) = who else { return };
         let (damage, attacker) = combat
             .and_then(|c| c.killing_blow())
@@ -798,3 +841,15 @@ impl Game<'_> {
         text
     }
 }
+
+/// `ServerPlayer.die`'s `clearFire()` and `setTicksFrozen(0)` on a dying
+/// player's body. `Entity.clearFire` keeps a negative count
+/// (`Math.min(0, remainingFireTicks)`); the on-fire flag follows `fire_ticks`.
+fn put_out_and_thaw(m: &mut horizon_client::motion::PlayerMotion) {
+    m.fire_ticks = m.fire_ticks.min(0);
+    m.ticks_frozen = 0;
+}
+
+#[cfg(test)]
+#[path = "tests/death_fire_frost_tests.rs"]
+mod death_fire_frost_tests;

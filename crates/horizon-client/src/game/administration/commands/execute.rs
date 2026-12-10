@@ -5,6 +5,7 @@ use super::{Arg, Context, Dim, Game, R, Target, data::DataRef, err, wrap_degrees
 use horizon_client::{command::CommandError, nbt_path::NbtPath, text::Text};
 use horizon_core::geometry::trig;
 use horizon_core::nbt::Tag;
+use horizon_world::{heightmap::HeightmapType, worldgen::terrain::TerrainBlockStates};
 
 /// `CommandSourceStack` fields Horizon models: the executing entity (None for
 /// the server), position, rotation, anchor, whether feedback is suppressed
@@ -66,6 +67,11 @@ pub(in crate::game) struct ExecState {
     /// Function IDs in execution order, with the active frame last.
     pub functions: Vec<String>,
     pub prepared_function: Option<super::super::functions::PreparedFunctionCall>,
+    /// Original input for the active parsed mod command, including any execute prefix.
+    pub native_command_input: Option<String>,
+    /// The leaf text of the mod command whose `run_mod_command` listeners run
+    /// (`ServerHost::mod_command_raw`).
+    pub native_command_raw: Option<String>,
 }
 
 /// A modifier that brings the sources to `max_command_forks` ends the chain
@@ -135,7 +141,7 @@ impl Game<'_> {
                 .armor_stands
                 .iter()
                 .find(|a| a.id == id)
-                .map_or([0.0; 2], |a| [a.yaw, 0.0]),
+                .map_or([0.0; 2], |a| [a.yaw, a.pitch]),
             Target::Boat(id) => self
                 .boats
                 .iter()
@@ -230,13 +236,17 @@ impl Game<'_> {
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let previous = self.command_source.replace(source);
-        let back = self.enter_command_level(source.dimension);
-        let out = f(self);
+        // Opening a level can call mods after the swap, before it returns.
+        let mut back = Some(self.dim);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            back = self.enter_command_level(source.dimension);
+            f(self)
+        }));
         if let Some(back) = back {
             self.enter_command_level(back);
         }
         self.command_source = previous;
-        out
+        out.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
     /// `CommandSourceStack.getLevel`: the source's own level (`execute in`,
     /// which `with_source` puts in place), the console's Overworld, or the
@@ -251,6 +261,14 @@ impl Game<'_> {
 
     // ---- running commands -----------------------------------------------
 
+    /// Standalone commands can run synchronously from a mod hook in another command.
+    pub(in crate::game) fn with_command_frame<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::take(&mut self.exec);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
+        self.exec = outer;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
     /// Run one command line with `source` (no error reporting): the entry
     /// for functions and `execute run`.
     pub(in crate::game) fn execute_line(&mut self, line: &str, source: Source) -> R<i32> {
@@ -258,8 +276,13 @@ impl Game<'_> {
         let parse = d.parse(line, &self.ui.registries);
         let (ctx, _) = parse.executable()?;
         let ctx = ctx.clone();
-        let root = parse.context.clone();
-        self.with_source(source, |g| g.run_chain(&root, &ctx))
+        let input = (ctx.command == Some("native_mod_command")).then_some(parse.input);
+        let saved = std::mem::replace(&mut self.exec.native_command_input, input);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.with_source(source, |g| g.run_chain(&parse.context, &ctx))
+        }));
+        self.exec.native_command_input = saved;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
     /// Run a parsed command (`root` is the first context; `ctx` the one with
     /// the executable node): `execute` and `return` walk their own chains.
@@ -968,32 +991,32 @@ impl Game<'_> {
             self.level_entity(i32::try_from(id).ok()?)
         })
     }
-    /// The highest block of a heightmap type at a column (`Level.getHeight`).
+    /// `Level.getHeight` for `execute positioned over <heightmap>`: one above
+    /// the highest block of the column that `Heightmap.Types`' predicate
+    /// counts. WORLD_SURFACE is `!state.isAir()`; OCEAN_FLOOR is
+    /// `#blocks_motion_in_heightmap`, MOTION_BLOCKING that or a fluid, and
+    /// MOTION_BLOCKING_NO_LEAVES `#blocks_motion_in_heightmap_no_leaves` or a
+    /// fluid. The tags, not `BlockState.isSolid()`: a cobweb or a bamboo
+    /// sapling is solid but in neither tag, so the scan passes through it.
     fn heightmap_at(&self, kind: &str, x: i32, z: i32) -> i32 {
-        let top = self.world.top_y();
+        let kind = match kind {
+            "ocean_floor" => HeightmapType::OceanFloor,
+            "motion_blocking" => HeightmapType::MotionBlocking,
+            "motion_blocking_no_leaves" => HeightmapType::MotionBlockingNoLeaves,
+            _ => HeightmapType::WorldSurface,
+        };
         let facts = self.res.facts();
-        for y in (self.world.bottom_y()..top).rev() {
+        let properties = &self.pack.assets.properties;
+        for y in (self.world.bottom_y()..self.world.top_y()).rev() {
             let state = self.world.block(x, y, z);
             // `Heightmap.NOT_AIR` is `!state.isAir()`, so cave air and void
             // air are skipped as well as air.
             if facts.is_air(state) {
                 continue;
             }
-            let facts = facts.get(state);
-            let blocks = facts.legacy_solid || facts.fluid != horizon_client::blocks::Fluid::None;
-            let leaves = self
-                .pack
-                .assets
-                .registry
-                .state(state)
-                .is_some_and(|s| s.name.ends_with("_leaves"));
-            let found = match kind {
-                "ocean_floor" => facts.legacy_solid,
-                "motion_blocking" => blocks,
-                "motion_blocking_no_leaves" => blocks && !leaves,
-                _ => true,
-            };
-            if found {
+            if kind == HeightmapType::WorldSurface
+                || kind.is_opaque(properties.heightmap_state(state))
+            {
                 return y + 1;
             }
         }
@@ -1088,10 +1111,14 @@ impl Game<'_> {
         let Some(Arg::Resource(name)) = c.get("name").cloned() else {
             return Ok((false, 0));
         };
+        // The tag stops at its first `return`, the last result; the callback
+        // tests only that one (`check.test(result)`).
         let results = self.call_function_ref(&name, None)?;
-        let keep = results.iter().any(|r| r.is_some_and(|v| (v != 0) == want));
-        let fallthrough = !results.is_empty() && results.iter().all(Option::is_none);
-        Ok((keep || (!want && fallthrough), 0))
+        Ok(match results.last() {
+            None => (false, 0),
+            Some(Some(v)) => ((*v != 0) == want, 0),
+            Some(None) => (!want, 0),
+        })
     }
     /// `ExecuteCommand.isChunkLoaded`: an entity-ticking loading status and
     /// completed entity loading, rather than merely a retained lit column.
@@ -1291,18 +1318,23 @@ impl Game<'_> {
         }
         Ok((true, count))
     }
-    /// The biome name at a block position.
-    fn biome_name_at_block(&self, p: [i32; 3]) -> Option<String> {
-        let chunk = self.world.chunks.get(&(p[0] >> 4, p[2] >> 4))?;
+    /// The stored biome id `LevelReader.getBiome(BlockPos)` reads at `p`: the
+    /// quart cell `BiomeManager.getBiome`'s zoom picks among the eight around
+    /// the block, which near a border can be a neighbouring cell. The zoom is
+    /// seeded with `BiomeManager.obfuscateSeed(seed)`. None where the picked
+    /// cell's chunk isn't loaded.
+    pub(in crate::game) fn zoomed_biome_id(&self, p: [i32; 3]) -> Option<u16> {
+        let at = horizon_core::position::BlockPos::new(p[0], p[1], p[2]);
+        let [x, y, z] = self.streaming.biome_zoom.quart_at_block(at).map(|q| q << 2);
+        Some(self.world.chunks.get(&(x >> 4, z >> 4))?.biome(x, y, z))
+    }
+    /// The biome name at a block position, as `LevelReader.getBiome` zooms it.
+    pub(in crate::game) fn biome_name_at_block(&self, p: [i32; 3]) -> Option<String> {
+        let id = self.zoomed_biome_id(p)?;
         // The world's table (`world_biomes!`): a packed biome's id is past
         // the built-in list, and `Biomes::get` would clamp it to the last
         // vanilla one.
-        Some(
-            world_biomes!(self)
-                .get(chunk.biome(p[0], p[1], p[2]))
-                .name
-                .clone(),
-        )
+        Some(world_biomes!(self).get(id).name.clone())
     }
     /// A biome id or `#tag` matched against a biome name.
     pub(in crate::game) fn biome_matches(&self, wanted: &str, biome: &str) -> bool {
@@ -1722,6 +1754,60 @@ mod terminal_fork_tests {
         );
         assert!(empty.0.is_empty() && empty.1.is_empty());
         assert_eq!(game.world.game_time, time);
+    }
+}
+
+#[cfg(test)]
+mod conditional_feedback_key_tests {
+    use super::*;
+    use crate::game::game_tests::tests::server_game;
+
+    fn key(game: &mut Game<'_>, command: &str) -> (bool, Vec<Option<String>>) {
+        game.chat_capture = Some(Vec::new());
+        let ok = game.run_command(command);
+        let said = game.chat_capture.take().unwrap_or_default();
+        (
+            ok,
+            said.iter()
+                .map(|t| t.translation_key().map(str::to_owned))
+                .collect(),
+        )
+    }
+
+    /// `ExecuteCommand`: `if entity|data|items|slots|blocks` answer
+    /// `pass_count` (`createNumericConditionalHandler`, `checkIfRegions`);
+    /// `unless` and every other test (`if block`, `if score`, ...) answer `pass`.
+    #[test]
+    #[ignore = "daily"]
+    fn terminal_conditions_answer_with_the_vanilla_key() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        assert!(game.run_command("fill 0 99 0 3 99 3 stone"));
+        assert!(game.run_command("summon minecraft:pig 1 100 1"));
+        for (command, want) in [
+            (
+                "execute if block 1 99 1 stone",
+                "commands.execute.conditional.pass",
+            ),
+            (
+                "execute unless block 1 98 1 stone",
+                "commands.execute.conditional.pass",
+            ),
+            (
+                "execute if entity @e[type=pig]",
+                "commands.execute.conditional.pass_count",
+            ),
+            (
+                "execute unless entity @e[type=cow]",
+                "commands.execute.conditional.pass",
+            ),
+        ] {
+            let (ok, said) = key(&mut game, command);
+            assert!(ok, "{command}: {said:?}");
+            assert_eq!(said, vec![Some(want.to_owned())], "{command}");
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 //! mob, and still meets them in snapshot order.
 use crate::fast_hash::FxHashMap;
 use horizon_core::geometry::{Aabb, Axis};
+use horizon_core::jmath::Floor;
 
 /// Width of a grid column, in blocks.
 const CELL: f64 = 4.0;
@@ -21,7 +22,7 @@ pub struct SeenGrid {
 }
 
 fn column(x: f64, z: f64) -> (i32, i32) {
-    ((x / CELL).floor() as i32, (z / CELL).floor() as i32)
+    ((x / CELL).floor_i32(), (z / CELL).floor_i32())
 }
 fn corner(b: Aabb) -> (i32, i32) {
     column(b.min(Axis::X), b.min(Axis::Z))
@@ -104,6 +105,22 @@ impl SeenGrid {
     pub fn in_columns(&self, i: u32, (lo, hi): ((i32, i32), (i32, i32))) -> bool {
         let c = self.cell_of[i as usize];
         lo.0 <= c.0 && c.0 <= hi.0 && lo.1 <= c.1 && c.1 <= hi.1
+    }
+    /// Whether any entry passing `hit` sits in columns overlapping `area` (zero allocations).
+    pub fn any_in(&self, area: Aabb, entries: usize, mut hit: impl FnMut(u32) -> bool) -> bool {
+        let Some((lo, hi)) = self.admission(area) else {
+            return (0..entries as u32).any(hit);
+        };
+        for x in lo.0..=hi.0 {
+            for z in lo.1..=hi.1 {
+                if let Some(list) = self.cells.get(&(x, z))
+                    && list.iter().copied().any(&mut hit)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
     /// The indices, ascending, of every entry whose box can meet `area`
     /// (a superset: callers still test it). False when the area spans more

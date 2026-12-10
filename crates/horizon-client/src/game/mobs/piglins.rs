@@ -178,11 +178,14 @@ impl Game<'_> {
     fn piglin_throw_items(&mut self, i: usize, items: Vec<ItemStack>) {
         horizon_gameplay::piglins::piglin_throw_items(self, i, items);
     }
-    /// `PiglinAi.setAngerTargetToNearestTargetablePlayerIfFound`: the nearest
-    /// visible targetable player when UNIVERSAL_ANGER is on.
-    fn nearest_targetable_player_for_piglin(&self, m: &Mob) -> Option<Option<[i32; 4]>> {
+    /// `PiglinAi.getNearestVisibleTargetablePlayer` (`NEAREST_VISIBLE_ATTACKABLE_PLAYER`)
+    /// over every player: its connection (`None`: the host) and UUID.
+    fn nearest_targetable_player_for_piglin(
+        &self,
+        m: &Mob,
+    ) -> Option<(Option<u32>, Option<[i32; 4]>)> {
         let range = m.attrs.follow_range;
-        let mut best: Option<(Option<[i32; 4]>, f64)> = None;
+        let mut best: Option<((Option<u32>, Option<[i32; 4]>), f64)> = None;
         if let Some(p) = self.player.as_ref()
             && !self.creative
             && !self.spectator()
@@ -195,12 +198,19 @@ impl Game<'_> {
                     .lan_acting_uuid
                     .map(horizon_client::lan::playerdata::uuid_ints)
                     .or(self.level.player_uuid);
-                best = Some((uuid, d2));
+                best = Some(((self.lan_acting, uuid), d2));
             }
         }
         if let Some(h) = self.lan.as_ref() {
             for g in &h.hub.guests {
-                if h.hub.here(g) && g.loaded && !g.dead && !g.spectator() && g.game_mode != 1 {
+                // The guest acted as now is `self.player` above.
+                if Some(g.conn) != self.lan_acting
+                    && h.hub.here(g)
+                    && g.loaded
+                    && !g.dead
+                    && !g.spectator()
+                    && g.game_mode != 1
+                {
                     let eye = [g.position[0], g.position[1] + 1.62, g.position[2]];
                     let pos = Vec3::new(g.position[0], g.position[1], g.position[2]);
                     let d2 = m.distance_sqr(pos);
@@ -209,12 +219,68 @@ impl Game<'_> {
                         && best.as_ref().is_none_or(|(_, bd)| d2 < *bd)
                     {
                         let uuid = horizon_client::lan::playerdata::uuid_ints(g.uuid);
-                        best = Some((Some(uuid), d2));
+                        best = Some(((Some(g.conn), Some(uuid)), d2));
                     }
                 }
             }
         }
         best.map(|(uuid, _)| uuid)
+    }
+    /// `PiglinAi.maybeRetaliate` after a player's hit under the `universal_anger`
+    /// rule, answered here because it needs every player:
+    /// `setAngerTargetToNearestTargetablePlayerIfFound(body, attacker)` for the hit
+    /// piglin `mob`, then `broadcastUniversalAnger`: each of `piglins` with a
+    /// nearest visible attackable player of its own is angered at that one,
+    /// whatever it was after (a hoglin it hunts too). `attacker`: the hitting
+    /// player's connection (`None`: the host).
+    pub(in crate::game) fn piglin_universal_anger(
+        &mut self,
+        mob: u32,
+        piglins: &[u32],
+        attacker: Option<u32>,
+    ) {
+        let Some(hit) = self.mobs.iter().find(|m| m.id == mob && m.alive()) else {
+            return;
+        };
+        let (conn, uuid) = self
+            .nearest_targetable_player_for_piglin(hit)
+            .unwrap_or_else(|| (attacker, self.connection_player_uuid(attacker)));
+        self.set_universal_anger_target(mob, conn, uuid);
+        for &other in piglins {
+            let nearest = self
+                .mobs
+                .iter()
+                .find(|m| m.id == other && m.alive() && !m.is_baby())
+                .and_then(|m| self.nearest_targetable_player_for_piglin(m));
+            if let Some((conn, uuid)) = nearest {
+                self.set_universal_anger_target(other, conn, uuid);
+            }
+        }
+    }
+    /// The UUID of the player on connection `conn` (`None`: the host).
+    fn connection_player_uuid(&self, conn: Option<u32>) -> Option<[i32; 4]> {
+        match conn {
+            Some(conn) if self.lan_acting != Some(conn) => self
+                .lan
+                .as_ref()
+                .and_then(|h| h.hub.guest(conn))
+                .map(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid)),
+            Some(_) => self
+                .lan_acting_uuid
+                .map(horizon_client::lan::playerdata::uuid_ints),
+            None => self.level.player_uuid,
+        }
+    }
+    /// `PiglinAi.setAngerTarget` with a player under the `universal_anger` rule:
+    /// the piglin's attack target and its `ANGRY_AT` and `UNIVERSAL_ANGER`.
+    fn set_universal_anger_target(&mut self, id: u32, conn: Option<u32>, uuid: Option<[i32; 4]>) {
+        use horizon_client::mobs::Who;
+        if !self.set_event_ai_target(id, Some(Who::Player), conn) {
+            return;
+        }
+        if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+            horizon_client::mobs::piglin::set_universal_anger_target(m, uuid);
+        }
     }
     /// `PiglinAi.angerNearbyPiglins`.
     pub(super) fn anger_piglins(&mut self, only_if_seen: bool) {
@@ -259,7 +325,7 @@ impl Game<'_> {
             }
             let target_uuid = if universal {
                 self.nearest_targetable_player_for_piglin(m)
-                    .unwrap_or(player_uuid)
+                    .map_or(player_uuid, |(_, uuid)| uuid)
             } else {
                 player_uuid
             };
@@ -329,6 +395,15 @@ impl Game<'_> {
 }
 
 impl PiglinLevel for Game<'_> {
+    fn piglin_barter_items(&mut self) -> Vec<ItemStack> {
+        let items = world_items!(self);
+        let table = "minecraft:gameplay/piglin_bartering";
+        let sequence = items
+            .loot_sequence(table)
+            .unwrap_or_else(|| "minecraft:gameplay/piglin_bartering".to_owned());
+        let random = self.rand_sequences.get(&sequence, self.level.seed);
+        items.loot_table(table, false, None, random)
+    }
     fn res_items(&self) -> &Items {
         self.res.items()
     }
@@ -436,5 +511,114 @@ mod tests {
         // The off hand's arm: the right one only when the piglin is left-handed.
         assert_eq!(m.extra.swing_right_arm, Some(m.main_arm_left()));
         assert_eq!(m.swing_duration(), 6, "SwingAnimation.DEFAULT's ticks");
+    }
+
+    /// `HurtByTargetGoal.alertOthers` hands each alerted mob the attacker itself
+    /// (`alertOther(other, this.mob.getLastHurtByMob())`, then `other.setTarget`). With two
+    /// players on, a zombified piglin alerted by one that player 12 hit takes player 12,
+    /// though player 13 is the player nearest to it.
+    #[test]
+    #[ignore = "daily"]
+    fn an_alerted_zombified_piglin_targets_the_attacker_not_its_nearest_player() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use crate::game::native_item_places::tests::{guest, open_to_lan};
+        use horizon_client::mobs::{Mob, MobEvent, Who};
+        use horizon_core::geometry::Vec3;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombified_piglin")
+                .unwrap()
+                .clone();
+            for (id, x) in [(9001, 0.0), (9002, 20.0)] {
+                game.mobs
+                    .push(Mob::new(id, kind.clone(), Vec3::new(x, 64.0, 0.0), 0.0));
+            }
+            open_to_lan(game);
+            for (conn, x) in [(12, 2.0), (13, 22.0)] {
+                let mut placed = guest(conn);
+                placed.loaded = true;
+                placed.position = [x, 64.0, 0.0];
+                game.lan.as_mut().unwrap().hub.guests.push(placed);
+            }
+            // Player 12 hit the first piglin, whose tick sent the alert; the second sees
+            // player 13, its nearest.
+            let host = game.lan.as_mut().unwrap();
+            host.mob_players.insert(9002, 13);
+            game.handle_mob_events(vec![MobEvent::SetTarget {
+                mob: 9002,
+                target: Who::Player,
+                player: Some(12),
+            }])
+            .unwrap();
+            let alerted = game.mobs.iter().find(|m| m.id == 9002).unwrap();
+            assert_eq!(alerted.ai.target, Some(Who::Player));
+            assert_eq!(
+                game.lan.as_ref().unwrap().mob_players.get(&9002),
+                Some(&12),
+                "the alerted piglin goes for player 12, who hit the first one"
+            );
+        });
+    }
+
+    /// `PiglinAi.maybeRetaliate` under the `universal_anger` rule (#20657): player 12 hits
+    /// piglin 9001, which stands by player 13; piglin 9002 stands by player 12 and hunts a
+    /// hoglin. Each is angered at its own nearest visible attackable player
+    /// (`setAngerTargetToNearestTargetablePlayerIfFound`, `broadcastUniversalAnger`),
+    /// the hunter included, and keeps `UNIVERSAL_ANGER`.
+    #[test]
+    #[ignore = "daily"]
+    fn universal_anger_sends_each_piglin_to_its_own_nearest_player() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use crate::game::native_item_places::tests::{guest, open_to_lan};
+        use horizon_client::mobs::{Mob, MobEvent, Who};
+        use horizon_core::geometry::Vec3;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.player = None;
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:piglin")
+                .unwrap()
+                .clone();
+            for (id, x) in [(9001, 20.0), (9002, 0.0)] {
+                game.mobs
+                    .push(Mob::new(id, kind.clone(), Vec3::new(x, 64.0, 0.0), 0.0));
+            }
+            game.mobs
+                .iter_mut()
+                .find(|m| m.id == 9002)
+                .unwrap()
+                .ai
+                .target = Some(Who::Mob(77));
+            open_to_lan(game);
+            for (conn, x) in [(12, 2.0), (13, 22.0)] {
+                let mut placed = guest(conn);
+                placed.loaded = true;
+                placed.position = [x, 64.0, 0.0];
+                game.lan.as_mut().unwrap().hub.guests.push(placed);
+            }
+            game.handle_mob_events(vec![MobEvent::PiglinUniversalAnger {
+                mob: 9001,
+                piglins: vec![9002],
+                player: Some(12),
+            }])
+            .unwrap();
+            for (id, conn) in [(9001, 13), (9002, 12)] {
+                let m = game.mobs.iter().find(|m| m.id == id).unwrap();
+                assert_eq!(m.ai.target, Some(Who::Player), "piglin {id}");
+                assert!(m.extra.piglin.universal_anger > 0, "piglin {id}");
+                assert_eq!(
+                    game.lan.as_ref().unwrap().mob_players.get(&id),
+                    Some(&conn),
+                    "piglin {id} goes for its nearest player"
+                );
+            }
+        });
     }
 }

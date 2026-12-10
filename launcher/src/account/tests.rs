@@ -19,6 +19,8 @@ struct Mock {
     launcher_login_refused: Option<u16>,
     /// Mojang's session server refuses `join` (the token was revoked since it was renewed).
     join_refused: bool,
+    /// Rejects this `Authorization` header with 401 on `mcstore` / `profile`.
+    reject_token: Option<String>,
     /// Every request: method, path and body.
     log: Vec<(String, String, String)>,
 }
@@ -111,6 +113,9 @@ fn route(mock: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> (
             )
         }
         ("GET", "/mc/entitlements/mcstore") => {
+            if mock.reject_token.as_deref() == Some(auth) {
+                return reply(401, json!({"error": "Unauthorized"}));
+            }
             assert_eq!(auth, "Bearer mc-token");
             let items = if mock.owns_game {
                 json!([{"name": "product_minecraft", "signature": "x"}, {"name": "game_minecraft", "signature": "x"}])
@@ -333,11 +338,12 @@ fn secrets(token: &str, owns: bool) -> Secrets {
 
 /// Nothing listens there: every request fails as with no network.
 fn offline() -> Endpoints {
+    let port = refused_port();
     Endpoints {
-        microsoft: "http://127.0.0.1:9/ms".into(),
-        xbox_user: "http://127.0.0.1:9/xbl".into(),
-        xsts: "http://127.0.0.1:9/xsts".into(),
-        minecraft: "http://127.0.0.1:9/mc".into(),
+        microsoft: format!("http://127.0.0.1:{port}/ms"),
+        xbox_user: format!("http://127.0.0.1:{port}/xbl"),
+        xsts: format!("http://127.0.0.1:{port}/xsts"),
+        minecraft: format!("http://127.0.0.1:{port}/mc"),
     }
 }
 
@@ -786,10 +792,15 @@ fn refusals_have_messages() {
         oauth_error(&json!({"error": "authorization_declined"})),
         "Sign-in was declined in the browser."
     );
-    // Nothing listening: a message, not a URL.
+    // Nothing listening: a message with the kind of failure, not a URL.
+    let refused = refused_port();
+    let closed = Endpoints {
+        microsoft: format!("http://127.0.0.1:{refused}/ms"),
+        ..offline()
+    };
     assert_eq!(
-        device_code(&offline(), "x").unwrap_err(),
-        "Could not reach Microsoft. Check your internet connection."
+        device_code(&closed, "x").unwrap_err(),
+        "Could not reach Microsoft: the connection was refused. Check your internet connection."
     );
 }
 
@@ -2582,4 +2593,490 @@ fn a_launch_saving_late_keeps_sign_ins_and_outs_made_meanwhile() {
         .collect();
     assert_eq!(names, [std::ffi::OsString::from("accounts.json")]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A listener that answers its one connection with `reply`, stops writing and waits for the
+/// launcher to hang up; then it and its thread end. Its port.
+fn answering(reply: &'static [u8]) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.write_all(reply);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+    });
+    port
+}
+
+/// A listener that answers a TLS handshake with plain HTTP, as a broken proxy or a captive portal
+/// would. Its port.
+fn not_tls() -> u16 {
+    answering(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+}
+
+/// A loopback port the tests own that nothing listens on: the local end of a connection held open
+/// for the whole run, so no other program can take the port. Connecting to it is refused.
+fn refused_port() -> u16 {
+    static HELD: OnceLock<(std::net::TcpStream, std::net::TcpStream)> = OnceLock::new();
+    let (client, _) = HELD.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client, listener.accept().unwrap().0)
+    });
+    client.local_addr().unwrap().port()
+}
+
+/// What a secret looks like in the log: as text, or as the decimal bytes ureq prints a cut-off
+/// header line in.
+fn leaks(text: &str) -> bool {
+    text.contains("SECRET") || text.contains("83, 69, 67, 82, 69, 84")
+}
+
+#[test]
+fn a_failed_handshake_says_the_secure_connection_failed() {
+    let url = format!("https://127.0.0.1:{}/xsts?code=SECRET", not_tls());
+    assert_eq!(
+        send(
+            request_to("POST", &url),
+            Some(Body::Json(json!({"token": "SECRET"}))),
+            "Xbox Live"
+        )
+        .unwrap_err(),
+        "Could not reach Xbox Live: the secure connection failed. Check your internet connection."
+    );
+}
+
+#[test]
+fn the_card_and_the_log_never_have_the_url() {
+    let refused = refused_port();
+    let urls = [
+        format!("https://127.0.0.1:{}/xsts?code=SECRET", not_tls()),
+        format!("http://127.0.0.1:{refused}/ms/token?code=SECRET"),
+    ];
+    for url in urls {
+        let Err(ureq::Error::Transport(e)) = request_to("GET", &url).inner.call() else {
+            panic!("{url} answered");
+        };
+        let (shown, logged) = transport_failure("Xbox Live", &e);
+        for text in [&shown, &logged] {
+            assert!(
+                !text.contains("SECRET")
+                    && !text.contains("code=")
+                    && !text.contains("/ms")
+                    && !text.contains("/xsts")
+            );
+            assert!(!text.contains("127.0.0.1"), "{text}");
+        }
+        assert!(
+            logged.starts_with("could not reach Xbox Live: "),
+            "{logged}"
+        );
+        assert!(
+            logged.len() > "could not reach Xbox Live: ".len() + 10,
+            "{logged}"
+        );
+    }
+}
+
+#[test]
+fn each_transport_failure_has_its_clause() {
+    use std::io::{Error as IoError, ErrorKind as Io};
+    use ureq::rustls::{CertificateError as Cert, Error as Tls};
+    use ureq::ErrorKind as K;
+    let tls = |e: Tls| IoError::new(Io::InvalidData, e);
+    let cases = [
+        (
+            K::Dns,
+            Some("resolve dns name 'x:443'"),
+            Some(IoError::other("no such host")),
+            Some("the server's address could not be found (DNS)"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(Io::ConnectionRefused.into()),
+            Some("the connection was refused"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(Io::ConnectionReset.into()),
+            Some("the connection was reset"),
+        ),
+        (
+            K::Io,
+            None,
+            Some(Io::ConnectionAborted.into()),
+            Some("the connection closed unexpectedly"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(Io::TimedOut.into()),
+            Some("the connection timed out"),
+        ),
+        (
+            K::Io,
+            None,
+            Some(Io::WouldBlock.into()),
+            Some("the connection timed out"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(IoError::other("unreachable")),
+            Some("the connection failed"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(Io::UnexpectedEof.into()),
+            Some("the secure connection was cut off"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(tls(Tls::InvalidCertificate(Cert::UnknownIssuer))),
+            Some("the secure connection was refused (certificate not trusted)"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(tls(Tls::InvalidCertificate(Cert::Expired))),
+            Some("the secure connection was refused (certificate out of date; check your clock)"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(tls(Tls::DecryptError)),
+            Some("the secure connection failed"),
+        ),
+        (
+            K::ProxyConnect,
+            None,
+            None,
+            Some("the proxy could not connect"),
+        ),
+        (
+            K::ProxyUnauthorized,
+            None,
+            None,
+            Some("the proxy requires authentication or rejected its credentials"),
+        ),
+        (
+            K::InvalidProxyUrl,
+            None,
+            None,
+            Some("the proxy setting is not valid"),
+        ),
+        (K::Io, None, Some(IoError::other("broken")), None),
+        (K::BadStatus, Some("Status line not ASCII"), None, None),
+        (K::TooManyRedirects, None, None, None),
+    ];
+    for (kind, message, io, clause) in cases {
+        let mut causes: Vec<&(dyn std::error::Error + 'static)> = Vec::new();
+        if let Some(io) = &io {
+            causes.push(io);
+            if let Some(inner) = io.get_ref() {
+                causes.push(inner);
+            }
+        }
+        assert_eq!(
+            reason(kind, message, &causes),
+            clause,
+            "{kind:?} {message:?} {io:?}"
+        );
+    }
+}
+
+#[test]
+fn an_untrusted_certificate_reaches_the_card_through_the_io_error() {
+    let io = std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        ureq::rustls::Error::InvalidCertificate(ureq::rustls::CertificateError::UnknownIssuer),
+    );
+    let ureq::Error::Transport(e) = ureq::Error::from(io) else {
+        unreachable!()
+    };
+    let (shown, logged) = transport_failure("Xbox Live", &e);
+    assert_eq!(
+        shown,
+        "Could not reach Xbox Live: the secure connection was refused (certificate not trusted). Check your internet connection."
+    );
+    assert_eq!(
+        logged,
+        "could not reach Xbox Live: Io; io=InvalidData; tls=UnknownIssuer"
+    );
+}
+
+/// The transport error a request to `url` through `agent` ends in.
+fn transport_error(agent: &ureq::Agent, url: &str) -> ureq::Transport {
+    match agent.post(url).call() {
+        Err(ureq::Error::Transport(e)) => e,
+        other => panic!("{url}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_cut_off_header_never_reaches_the_log() {
+    // A response that ends inside a header line: ureq quotes the line's bytes in its error.
+    let port = answering(b"HTTP/1.1 302 Found\r\nLocation: https://example.com/?code=SECRET");
+    let e = transport_error(
+        &builder().build(),
+        &format!("http://127.0.0.1:{port}/ms/token"),
+    );
+    let (shown, logged) = transport_failure("Microsoft", &e);
+    assert!(!leaks(&shown) && !leaks(&logged), "{shown} / {logged}");
+    assert_eq!(logged, "could not reach Microsoft: Io; io=InvalidInput");
+}
+
+#[test]
+fn a_certificate_for_another_name_never_reaches_the_log() {
+    use ureq::rustls::pki_types::ServerName;
+    // webpki lists the certificate's names, URI names too, and rustls prints them.
+    let mismatch = ureq::rustls::Error::InvalidCertificate(
+        ureq::rustls::CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from("xsts.auth.xboxlive.com").unwrap(),
+            presented: vec!["https://example.com/?code=SECRET".into()],
+        },
+    );
+    let io = std::io::Error::new(std::io::ErrorKind::InvalidData, mismatch);
+    let ureq::Error::Transport(e) = ureq::Error::from(io) else {
+        unreachable!()
+    };
+    let (shown, logged) = transport_failure("XSTS", &e);
+    assert!(!leaks(&shown) && !leaks(&logged), "{shown} / {logged}");
+    assert_eq!(
+        logged,
+        "could not reach XSTS: Io; io=InvalidData; tls=NotValidForName"
+    );
+}
+
+#[test]
+fn a_proxy_setting_s_query_never_reaches_the_log() {
+    // ureq keeps a port-less proxy address's query in its host, and quotes it when DNS fails.
+    let agent = builder()
+        .proxy(ureq::Proxy::new("http://proxy.invalid?code=SECRET").unwrap())
+        .resolver(|_: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
+            Err(std::io::ErrorKind::NotFound.into())
+        })
+        .build();
+    let e = transport_error(&agent, "http://example.com/xsts");
+    let (shown, logged) = transport_failure("XSTS", &e);
+    assert!(!leaks(&shown) && !leaks(&logged), "{shown} / {logged}");
+    assert_eq!(
+        shown,
+        "Could not reach XSTS: the server's address could not be found (DNS). Check your internet connection."
+    );
+    assert_eq!(logged, "could not reach XSTS: Dns; io=NotFound");
+}
+
+#[test]
+fn a_closed_stderr_still_gives_the_card() {
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let refused = refused_port();
+    let url = format!("http://127.0.0.1:{refused}/ms/token");
+    assert_eq!(
+        send_logging_to(&mut Closed, request_to("POST", &url), None, "Microsoft").unwrap_err(),
+        "Could not reach Microsoft: the connection was refused. Check your internet connection."
+    );
+}
+
+#[test]
+fn an_unknown_oauth_code_is_never_shown() {
+    let unknown = json!({"error": "SECRET_code", "error_description": "SECRET"});
+    assert_eq!(oauth_error(&unknown), "Microsoft sign-in failed.");
+    // The known codes keep their own messages.
+    assert_eq!(
+        oauth_error(&json!({"error": "expired_token"})),
+        "The sign-in code expired. Start again."
+    );
+}
+
+#[test]
+fn a_service_host_on_this_computer_points_at_the_hosts_file() {
+    // `localhost` resolves to this computer only, as a service host the hosts file sends here.
+    // The system's answer, its IPv4 addresses only: the port is held on 127.0.0.1, and on `::1`
+    // another program may listen on the same number.
+    let url = format!("http://localhost:{}/ms/token", refused_port());
+    let ipv4 = |netloc: &str| -> std::io::Result<Vec<SocketAddr>> {
+        let addrs = ureq::Resolver::resolve(&System, netloc)?;
+        Ok(addrs.into_iter().filter(SocketAddr::is_ipv4).collect())
+    };
+    let file = if cfg!(windows) {
+        r"C:\Windows\System32\drivers\etc\hosts"
+    } else {
+        "/etc/hosts"
+    };
+    assert_eq!(
+        send(request_through(ipv4, None, "POST", &url), None, "Microsoft").unwrap_err(),
+        format!(
+            "Could not reach Microsoft: localhost resolves to this computer. Check the hosts file \
+             ({file}) and any DNS blocker or VPN."
+        )
+    );
+}
+
+/// A resolver that answers every name with `addr` and counts how often it is asked.
+fn counting(addr: SocketAddr) -> (impl ureq::Resolver, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    let resolver = move |_: &str| -> std::io::Result<Vec<SocketAddr>> {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![addr])
+    };
+    (resolver, calls)
+}
+
+#[test]
+fn the_hint_comes_from_the_addresses_the_request_tried() {
+    let here = SocketAddr::from(([127, 0, 0, 1], refused_port()));
+    let (resolver, calls) = counting(here);
+    let request = request_through(resolver, None, "POST", "http://xsts.test/xsts/authorize");
+    assert_eq!(
+        send(request, None, "XSTS").unwrap_err(),
+        format!(
+            "Could not reach XSTS: xsts.test resolves to this computer. Check the hosts file \
+             ({}) and any DNS blocker or VPN.",
+            if cfg!(windows) {
+                r"C:\Windows\System32\drivers\etc\hosts"
+            } else {
+                "/etc/hosts"
+            }
+        )
+    );
+    // The request's own lookup, and none after the failure.
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_request_through_a_proxy_gets_no_hosts_file_hint() {
+    // The proxy is refused; its address is loopback, but the service's name was never looked up.
+    let port = refused_port();
+    let (resolver, _) = counting(SocketAddr::from(([127, 0, 0, 1], port)));
+    let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}")).unwrap();
+    let request = request_through(
+        resolver,
+        Some(proxy),
+        "POST",
+        "http://xsts.test/xsts/authorize",
+    );
+    assert_eq!(
+        send(request, None, "XSTS").unwrap_err(),
+        "Could not reach XSTS: the connection was refused. Check your internet connection."
+    );
+}
+
+#[test]
+fn only_a_host_name_resolving_here_alone_blames_the_hosts_file() {
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    for here in [
+        ["127.0.0.1"],
+        ["127.5.6.7"],
+        ["::1"],
+        ["0.0.0.0"],
+        ["::"],
+        ["::ffff:127.0.0.1"],
+        ["::ffff:0.0.0.0"],
+    ] {
+        assert!(points_here(&here.map(ip)), "{here:?}");
+    }
+    assert!(points_here(&[ip("127.0.0.1"), ip("::1")]));
+    // A routable address keeps the usual wording, even next to a loopback one.
+    assert!(!points_here(&[ip("20.190.160.1")]));
+    assert!(!points_here(&[ip("127.0.0.1"), ip("20.190.160.1")]));
+    assert!(!points_here(&[]));
+    // An address is used as it is: the hosts file isn't involved.
+    let refused = format!("http://127.0.0.1:{}/ms/token", refused_port());
+    assert_eq!(
+        send(request_to("POST", &refused), None, "Microsoft").unwrap_err(),
+        "Could not reach Microsoft: the connection was refused. Check your internet connection."
+    );
+}
+
+/// A request to `first.test`, whose server redirects to `other.test`; `other` is what the
+/// resolver does with that name.
+fn redirected(
+    other: impl Fn() -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+) -> Request {
+    let server = SocketAddr::from((
+        [127, 0, 0, 1],
+        answering(
+            b"HTTP/1.1 302 Found\r\nLocation: http://other.test/x\r\nContent-Length: 0\r\n\r\n",
+        ),
+    ));
+    let resolver = move |netloc: &str| -> std::io::Result<Vec<SocketAddr>> {
+        if netloc.starts_with("first.test:") {
+            Ok(vec![server])
+        } else {
+            other()
+        }
+    };
+    request_through(resolver, None, "GET", "http://first.test/start")
+}
+
+#[test]
+fn a_redirect_to_a_local_host_gives_no_hint_for_the_first() {
+    let refused = SocketAddr::from(([127, 0, 0, 1], refused_port()));
+    assert_eq!(
+        send(redirected(move || Ok(vec![refused])), None, "XSTS").unwrap_err(),
+        "Could not reach XSTS: the connection was refused. Check your internet connection."
+    );
+}
+
+#[test]
+fn a_redirect_that_fails_its_lookup_leaves_no_earlier_one() {
+    let missing = || Err(std::io::ErrorKind::NotFound.into());
+    assert_eq!(
+        send(redirected(missing), None, "XSTS").unwrap_err(),
+        "Could not reach XSTS: the server's address could not be found (DNS). Check your internet \
+         connection."
+    );
+}
+
+#[test]
+fn unexpired_token_returning_401_is_refreshed_and_retried() {
+    let (m, ep) = mock(|m| {
+        m.owns_game = true;
+        m.reject_token = Some("Bearer stale-token".into());
+    });
+    let account = Account {
+        uuid: UUID.into(),
+        name: "Notch".into(),
+        skin: None,
+        cape: None,
+    };
+    let secrets = Secrets {
+        refresh_token: "ms-refresh-1".into(),
+        sign_in_required: false,
+        minecraft_token: "stale-token".into(),
+        minecraft_expires_at: now() + 86_400,
+        xuid: Some("xuid-1".into()),
+        owns: true,
+    };
+    let Check::Owns(got, renewed) =
+        check_with(&ep, Some("test-client"), &account, secrets, false, &|_| {})
+    else {
+        panic!("expected Check::Owns after 401 refresh");
+    };
+    assert_eq!(got.uuid, UUID);
+    assert_eq!(renewed.minecraft_token, "mc-token");
+    let log = &m.lock().unwrap().log;
+    assert!(log.iter().any(|(_, p, _)| p == "/ms/token"));
+    assert_eq!(
+        log.iter()
+            .filter(|(_, p, _)| p == "/mc/entitlements/mcstore")
+            .count(),
+        2
+    );
 }

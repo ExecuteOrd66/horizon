@@ -187,15 +187,25 @@ pub(crate) fn describe_adapter(adapter: &wgpu::Adapter) {
     );
 }
 /// Whether an adapter's texture arrays hold the block textures Horizon puts
-/// in one array.
-pub(crate) fn check_layers(adapter: &wgpu::Adapter, layers: u32) -> Result<u32> {
+/// in one array: the arrays terrain.wgsl binds for them, and the layers per array.
+pub(crate) fn check_layers(adapter: &wgpu::Adapter, layers: u32) -> Result<(u32, u32)> {
     let info = adapter.get_info();
-    Ok(layer_split(
-        adapter.limits().max_texture_array_layers,
-        info.backend == wgpu::Backend::Gl,
-        adapter_requested_split(&info, requested_split(), layers),
-        layers,
-    )?)
+    let limits = adapter.limits();
+    let max = limits.max_texture_array_layers;
+    let gl = info.backend == wgpu::Backend::Gl;
+    let requested = adapter_requested_split(&info, requested_split(), layers);
+    // A pack past the arrays terrain.wgsl binds takes more, where the GPU samples enough.
+    match super::layer_split(max, gl, requested, layers) {
+        Ok(split) => Ok((super::SPRITE_ARRAYS, split)),
+        Err(_) if super::sprite_arrays_for(&limits) == super::MORE_SPRITE_ARRAYS => {
+            let more = super::MORE_SPRITE_ARRAYS;
+            Ok((
+                more,
+                super::layer_split_in(max, gl, requested, layers, more)?,
+            ))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 /// Whether the swapchain can take a window of `width` x `height`: each side from 1 to the
 /// device's `max_texture_dimension_2d` (`max`), else `Surface::configure` panics. 0 is a
@@ -277,11 +287,17 @@ pub(super) async fn open_device(
     // on it), and a watchdog ends the start instead of leaving the boot screen forever.
     let timeout = device_open_timeout();
     let searched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let effective_api = api.with_env();
+    let active_api = Arc::new(std::sync::Mutex::new(effective_api));
+    let active_for_timeout = active_api.clone();
+    let searched_for_timeout = searched.clone();
     let (disarm, _watchdog) = arm_search_watchdog(
         timeout,
         DEVICE_OPEN_GRACE,
         searched.clone(),
         move || {
+            let hung = active_for_timeout.lock().map_or(effective_api, |g| *g);
+            super::safe_start::mark_watchdog_hang(&searched_for_timeout, hung);
             log::error!("{}", device_search_timed_out(timeout));
             log::logger().flush();
         },
@@ -293,8 +309,19 @@ pub(super) async fn open_device(
             panic!("{message}");
         },
     );
-    let opened = open_device_search(window.clone(), offscreen, wgpu_backend, api, needs).await;
+    let opened = open_device_search(
+        window.clone(),
+        offscreen,
+        wgpu_backend,
+        api,
+        needs,
+        &active_api,
+    )
+    .await;
     searched.store(true, std::sync::atomic::Ordering::Release);
+    if opened.is_ok() {
+        super::safe_start::clear_watchdog_hang();
+    }
     drop(disarm);
     opened
 }
@@ -306,6 +333,7 @@ async fn open_device_search(
     wgpu_backend: bool,
     api: GraphicsApi,
     needs: surface_setup::DeviceNeeds,
+    active_api: &std::sync::Mutex<GraphicsApi>,
 ) -> Result<Opened> {
     let tries = device_search(
         api.with_env(),
@@ -316,7 +344,7 @@ async fn open_device_search(
     );
     let mut first = None;
     for (order, allow_cpu) in tries {
-        match open_device_with(&window, offscreen, &order, needs, allow_cpu).await {
+        match open_device_with(&window, offscreen, &order, needs, allow_cpu, active_api).await {
             Ok(opened) => {
                 if let Some(first) = &first {
                     log::warn!(
@@ -411,6 +439,18 @@ pub(crate) fn device_search(
     tries.push((chosen, true));
     tries
 }
+fn api_for_backends(backends: wgpu::Backends, fallback: GraphicsApi) -> GraphicsApi {
+    if backends == wgpu::Backends::VULKAN {
+        GraphicsApi::Vulkan
+    } else if backends == wgpu::Backends::DX12 {
+        GraphicsApi::Dx12
+    } else if backends == wgpu::Backends::GL {
+        GraphicsApi::OpenGl
+    } else {
+        fallback
+    }
+}
+
 /// `open_device` on `order`'s backends in turn, taking an adapter of the CPU type
 /// (software rendering) only when `allow_cpu`.
 async fn open_device_with(
@@ -419,9 +459,13 @@ async fn open_device_with(
     order: &[wgpu::Backends],
     needs: surface_setup::DeviceNeeds,
     allow_cpu: bool,
+    active_api: &std::sync::Mutex<GraphicsApi>,
 ) -> Result<Opened> {
     let mut failures = Vec::new();
     for (attempt, backends) in order.iter().copied().enumerate() {
+        if let Ok(mut guard) = active_api.lock() {
+            *guard = api_for_backends(backends, *guard);
+        }
         let name = backends_name(backends);
         if attempt > 0 {
             log::warn!("Horizon renderer: trying {name} ({})", failures.join("; "));
@@ -540,16 +584,24 @@ async fn open_backend(
             adapter.get_info().name
         )));
     }
-    // An integrated GPU on DirectX 12 compiles with DXC: the same request
-    // again, on an instance that loads the DLL beside the game. Anything that
-    // goes wrong keeps the FXC instance.
+    // An integrated GPU on DirectX 12 compiles with DXC, and so does a discrete
+    // one asked for ray queries or mesh shaders, which FXC can't compile: the
+    // same request again, on an instance that loads the DLL beside the game.
+    // Anything that goes wrong keeps the FXC instance.
     let forced = dx12_compiler::forced();
-    let dxc = if dx12_compiler::wants_dxc(&adapter.get_info(), forced) {
+    let sm_6_5 = needs.shader_model_6_5();
+    let dxc = if dx12_compiler::wants_dxc(&adapter.get_info(), forced, sm_6_5) {
         open_dxc(&adapter.get_info(), window, offscreen, open).await
     } else {
         None
     };
     let dxc_found = dxc.is_some();
+    dx12_compiler::note_fxc_until_asked(dx12_compiler::dxc_on_request(
+        &adapter.get_info(),
+        forced,
+        sm_6_5,
+        dx12_compiler::bundled_dll().is_some(),
+    ));
     let (instance, surface, adapter) = dxc.unwrap_or((instance, surface, adapter));
     if adapter.get_info().backend == wgpu::Backend::Dx12 {
         crate::crash::set_detail(
@@ -596,11 +648,14 @@ async fn open_backend(
                 kind: other.get_info().device_type,
                 presents: surface
                     .as_ref()
-                    .is_some_and(|s| !s.get_capabilities(other).formats.is_empty()),
+                    .is_none_or(|s| !s.get_capabilities(other).formats.is_empty()),
                 tried: tried.contains(&other.get_info()),
             })
             .collect();
-        let Some(next) = pick_adapter(&choices, allow_cpu) else {
+        let next = (tried.len() < others.len())
+            .then(|| pick_adapter(&choices, allow_cpu))
+            .flatten();
+        let Some(next) = next else {
             log::warn!(
                 "Horizon renderer: skipping {} on {name}: {what} ({why}), and no other {name} \
                  adapter can stand in",
@@ -619,16 +674,13 @@ async fn open_backend(
         );
     }
 }
-/// Whether `open_backend` tries another adapter of the backend after `failure`; otherwise the
-/// failure ends the backend. One that can't present to the window gives way (#13493). One whose
-/// device failed to open gives way only on the search's last, software-allowed try:
-/// `request_adapter` hands back the same GPU there, and DirectX 12 tries no other backend
-/// (`device_search`), so without this WARP never stands in for a GPU whose DirectX 12 device
-/// fails to open (#18291).
-fn gives_way(failure: &AdapterFailure, allow_cpu: bool) -> bool {
+/// Whether `open_backend` tries another untried adapter of the backend after `failure`.
+/// One that can't present gives way (#13493), and one whose device failed to open also gives
+/// way so a working integrated GPU (or WARP when `allow_cpu` is true, #18291) can stand in
+/// without looping (`tried` tracks failed adapters).
+fn gives_way(failure: &AdapterFailure, _allow_cpu: bool) -> bool {
     match failure {
-        AdapterFailure::CannotPresent(_) => true,
-        AdapterFailure::Failed(_) => allow_cpu,
+        AdapterFailure::CannotPresent(_) | AdapterFailure::Failed(_) => true,
     }
 }
 /// A surface for `window` (none `offscreen`) and the adapter `open_backend`
@@ -684,8 +736,9 @@ async fn open_dxc(
     let why = match surface_and_adapter(&instance, window, offscreen).await {
         Ok((surface, adapter)) if dx12_compiler::same_adapter(fxc, &adapter.get_info()) => {
             log::info!(
-                "Horizon renderer: DirectX 12 compiles shaders with DXC ({}) on this integrated GPU",
-                dll.display()
+                "Horizon renderer: DirectX 12 compiles shaders with DXC ({}) on this {:?}",
+                dll.display(),
+                fxc.device_type
             );
             return Some((instance, surface, adapter));
         }
@@ -712,16 +765,47 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon 
      (libvulkan.so.1) and a Vulkan driver for your GPU (Mesa's, or NVIDIA's), or OpenGL through EGL";
 #[cfg(test)]
 mod tests {
-    use super::{AdapterFailure, gives_way};
-    /// #18291: on DirectX 12's software-allowed last try a GPU whose device fails to open gives way
-    /// to another adapter (WARP); on the GPU tries it ends the backend as before. One that can't
-    /// present always gives way (#13493).
+    use super::{AdapterChoice, AdapterFailure, gives_way, pick_adapter};
+    /// On a hybrid system, a GPU whose device fails to open (or can't present) gives way to an
+    /// untried hardware adapter (iGPU) on the same backend, or to WARP when `allow_cpu` is true.
+    /// Already-tried adapters are skipped so the search cannot loop.
     #[test]
-    fn a_device_that_fails_to_open_gives_way_only_on_the_software_try() {
-        let failed = || AdapterFailure::Failed("E_INVALIDARG".into());
-        assert!(gives_way(&failed(), true));
-        assert!(!gives_way(&failed(), false));
+    fn failed_or_non_presenting_adapter_gives_way_without_retrying_itself() {
+        let failed = AdapterFailure::Failed("E_INVALIDARG".into());
+        assert!(gives_way(&failed, true));
+        assert!(gives_way(&failed, false));
         let cannot_present = AdapterFailure::CannotPresent("no formats".into());
         assert!(gives_way(&cannot_present, false));
+
+        // Discrete GPU failed (`tried = true`), integrated GPU untried -> picks iGPU.
+        let choices = [
+            AdapterChoice {
+                kind: wgpu::DeviceType::DiscreteGpu,
+                presents: true,
+                tried: true,
+            },
+            AdapterChoice {
+                kind: wgpu::DeviceType::IntegratedGpu,
+                presents: true,
+                tried: false,
+            },
+        ];
+        assert_eq!(pick_adapter(&choices, false), Some(1));
+
+        // Only tried dGPU and a CPU adapter when `allow_cpu = false` -> returns None.
+        let no_other_hw = [
+            AdapterChoice {
+                kind: wgpu::DeviceType::DiscreteGpu,
+                presents: true,
+                tried: true,
+            },
+            AdapterChoice {
+                kind: wgpu::DeviceType::Cpu,
+                presents: true,
+                tried: false,
+            },
+        ];
+        assert_eq!(pick_adapter(&no_other_hw, false), None);
+        assert_eq!(pick_adapter(&no_other_hw, true), Some(1));
     }
 }

@@ -55,9 +55,7 @@ impl ItemEntity {
     ) -> ItemStep {
         self.ticks += 1;
         self.previous = self.position;
-        if self.pickup_delay > 0 && !self.has_infinite_pickup_delay() {
-            self.pickup_delay -= 1;
-        }
+        self.tick_pickup_delay();
         let prior_fall = self.fall_distance;
         let old_velocity = self.velocity;
         // Entity.updateInWaterStateAndDoFluidPushing: touching water resets the fall.
@@ -88,10 +86,15 @@ impl ItemEntity {
             || horizontal > 1.0e-5
             || self.ticks.wrapping_add(self.id).is_multiple_of(4)
         {
+            // `PowderSnowBlock.getCollisionShape`: a fall over 2.5 blocks lands on the falling
+            // shape; an item never walks on powder snow.
             let scene = SceneCollisions {
                 world,
                 binding: collision,
-                subject: None,
+                subject: Some(crate::collisions::PowderSnowSubject {
+                    fall_distance: self.fall_distance,
+                    ..Default::default()
+                }),
             };
             let from = self.position;
             let wanted = self.velocity;
@@ -178,14 +181,28 @@ impl ItemEntity {
             }
             let vertical_contact = if self.vertical_collision && !no_physics {
                 let contact = self.vertical_contact(world, collision, blocks, moved);
-                let slime =
-                    self.on_ground && contact.is_some_and(|pos| slime_at(world, facts, pos));
-                self.velocity.y = vertical_collision_velocity(
+                // Entity.getBlockBounciness: the restitution of the block landed on (slime's,
+                // a bed's), none where the block suppresses bounces.
+                let restitution = match contact.filter(|_| self.on_ground) {
+                    Some(pos) => {
+                        let block = blocks
+                            .and_then(|blocks| blocks.get(world.block(pos.x, pos.y, pos.z)).ok());
+                        if block.is_some_and(|block| block.suppresses_bounce) {
+                            0.0
+                        } else if slime_at(world, facts, pos) {
+                            1.0
+                        } else {
+                            block.map_or(0.0, |block| block.coefficients.bounce_restitution)
+                        }
+                    }
+                    None => 0.0,
+                };
+                self.velocity.y = vertical_bounce_velocity(
                     wanted.y,
                     moved.y,
                     ITEM_GRAVITY,
                     self.on_ground,
-                    slime,
+                    restitution,
                 );
                 contact
             } else {
@@ -194,7 +211,7 @@ impl ItemEntity {
             return ItemStep {
                 old_velocity,
                 vertical_contact,
-                movement: Some(moved),
+                movement: Some(wanted),
                 landed,
                 prior_fall,
                 fall_move: (!no_physics).then_some((from, moved, applied)),

@@ -28,7 +28,7 @@ impl Game<'_> {
     }
 
     pub(super) fn break_block(&mut self, pos: [i32; 3]) -> Result<()> {
-        self.carrier_break_block(pos)
+        self.with_player_block_edit(|g| g.carrier_break_block(pos))
     }
 
     /// The window's own player broke a block: the tutorial's counter and the pad's tick. It runs
@@ -47,6 +47,13 @@ impl Game<'_> {
         let outer = self.lan_break_pos.replace(pos);
         let broken = self.with_player_actor(|game| game.break_block_as_player(pos));
         self.lan_break_pos = outer;
+        if matches!(broken, Ok(true))
+            && let Some(conn) = self.lan_acting
+            && let Some(host) = self.lan.as_mut()
+        {
+            host.hub
+                .reveal_terrain_after_break(conn, &mut self.world, pos);
+        }
         broken
     }
 
@@ -89,8 +96,12 @@ impl Game<'_> {
 
     /// `ServerPlayerGameMode.tick` while a player digs: level event 2020 every
     /// fourth tick since the START (the hit sound), else 2019 (the crack only),
-    /// for everyone around, the digger included (`levelEvent(null, ...)`).
+    /// for everyone around, the digger included (`levelEvent(null, ...)`). A guest's delayed
+    /// destroy takes the dig's place in that tick (`lan_dig_events_held`): no event.
     pub(super) fn destroy_progress_event(&mut self, pos: [i32; 3], face: [i32; 3], ticks: u32) {
+        if self.lan_dig_events_held {
+            return;
+        }
         let id = if ticks.is_multiple_of(4) { 2020 } else { 2019 };
         let direction = horizon_core::geometry::Direction::ALL
             .iter()

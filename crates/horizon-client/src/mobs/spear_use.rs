@@ -12,8 +12,13 @@ use super::{
     gear,
     goals::{Cx, Goal, LOOK, MOVE, goal_clone, reduced},
 };
+use crate::first_person::SwingAnimation;
 use crate::spear::{Kinetic, REACH, hits_in_reach};
 use horizon_core::geometry::{Aabb, Vec3, trig::Mth};
+
+#[cfg(test)]
+#[path = "swing_tests.rs"]
+mod swing_tests;
 
 /// The kinetic weapon in the main hand (`getMainHandItem().get(KINETIC_WEAPON)`).
 pub fn main_hand_kinetic(m: &Mob) -> Option<Kinetic> {
@@ -29,6 +34,41 @@ pub fn counts_own_timer(m: &Mob) -> bool {
         Species::Witch => m.extra.flag,
         _ => false,
     }
+}
+
+impl Mob {
+    /// `Mob.swingForAttack(hand)`: the animation is the held stack's
+    /// `attack_animation` (`ItemStack.getAttackAnimation`, the default for
+    /// everything but a spear) and the length its `getModifiedSwingDuration`.
+    pub fn swing_for_attack(&mut self, off_hand: bool) {
+        let held = if off_hand {
+            self.extra.off_hand_id()
+        } else {
+            self.extra.main_hand_id()
+        };
+        let animation = held
+            .and_then(Kinetic::of)
+            .map_or(SwingAnimation::DEFAULT, |kinetic| {
+                kinetic.attack_animation()
+            });
+        self.swing_hand_modified(off_hand, animation);
+    }
+}
+
+/// `LivingEntity.getSecondsToDisableBlocking`: the `weapon` component of the
+/// main hand's stack (a removed one disables nothing), and nothing while the
+/// mob uses its off hand (`getWeaponItem() == getActiveItem()`). `Warden`
+/// overrides it with a flat 5 seconds.
+pub fn seconds_to_disable_blocking(m: &Mob, items: &crate::items::Items) -> f32 {
+    if m.species() == Species::Warden {
+        return 5.0;
+    }
+    if is_using_item(m) && m.extra.using_off_hand {
+        return 0.0;
+    }
+    m.extra
+        .main_hand_stack()
+        .map_or(0.0, |stack| items.weapon_disable_blocking(stack))
 }
 
 /// `LivingEntity.isUsingItem`, which an admiring piglin and a drinking witch
@@ -277,6 +317,7 @@ fn stab_attack(
                 amount: damage,
                 from,
                 kind: "minecraft:spear",
+                attack: true,
             })),
             Who::Mob(id) => events.push(MobEvent::AttackMob {
                 target: id,
@@ -922,7 +963,9 @@ impl<G: Goal + Clone + 'static> Goal for NoMeleeWithSpear<G> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mob, count_use_tick, is_using_item, start_using_item};
+    use super::{
+        Mob, count_use_tick, is_using_item, seconds_to_disable_blocking, start_using_item,
+    };
     use horizon_core::geometry::Vec3;
 
     fn spear_zombie() -> Mob {
@@ -932,6 +975,38 @@ mod tests {
             Some("minecraft:iron_spear".into()),
         );
         m
+    }
+
+    /// The issue's repro (#20718): a zombie's stick given a `weapon` component
+    /// disables a shield for its seconds (the stack's component, not the
+    /// item's default), and the main hand's weapon disables nothing while the
+    /// off hand is in use.
+    #[test]
+    fn the_held_stacks_weapon_component_decides_a_shields_cooldown() {
+        let items = crate::items::Items::empty();
+        let mut m = spear_zombie();
+        let mut stick = crate::items::ItemStack::new("minecraft:stick", 1);
+        assert_eq!(seconds_to_disable_blocking(&m, &items), 0.0, "no weapon");
+        let weapon =
+            crate::item_data::command_components("[weapon={disable_blocking_for_seconds:5f}]")
+                .unwrap();
+        (stick.damage, stick.extra) = crate::item_data::decode_components(Some(&weapon));
+        m.extra.set_main_hand_stack(Some(stick));
+        assert_eq!(seconds_to_disable_blocking(&m, &items), 5.0, "the stack's");
+
+        m.extra.using_item = 1;
+        m.extra.using_off_hand = true;
+        assert_eq!(
+            seconds_to_disable_blocking(&m, &items),
+            0.0,
+            "off hand in use"
+        );
+        m.extra.using_off_hand = false;
+        assert_eq!(
+            seconds_to_disable_blocking(&m, &items),
+            5.0,
+            "main hand in use"
+        );
     }
 
     /// The counters a mod's `living_set_item_use_remaining` leaves a 72000

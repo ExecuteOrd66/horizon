@@ -3,7 +3,7 @@
 
 use super::{Frustum, SectionKey};
 use crate::fast_hash::FxHashMap;
-use crate::render_views::MAX_WORLD_VIEWS;
+use crate::render_views::MAX_DRAWN_WORLD_VIEWS;
 use glam::{DVec3, Mat4, Vec3, Vec4};
 
 /// The union of two frusta (the camera's and its water mirror's), for `Resident::visible`.
@@ -19,18 +19,22 @@ pub trait Cull {
     }
 }
 impl Cull for Frustum {
+    #[inline]
     fn intersects(&self, min: Vec3, max: Vec3) -> bool {
         Frustum::intersects(self, min, max)
     }
+    #[inline]
     fn contains(&self, min: Vec3, max: Vec3) -> bool {
         Frustum::contains(self, min, max)
     }
 }
 impl Cull for Frusta {
+    #[inline]
     fn intersects(&self, min: Vec3, max: Vec3) -> bool {
         self.0.intersects(min, max) || self.1.is_some_and(|f| f.intersects(min, max))
     }
     /// Entirely inside one of them is entirely inside the union.
+    #[inline]
     fn contains(&self, min: Vec3, max: Vec3) -> bool {
         self.0.contains(min, max) || self.1.is_some_and(|f| f.contains(min, max))
     }
@@ -41,14 +45,14 @@ impl Cull for Frusta {
 #[derive(Clone, Copy, Debug)]
 pub struct JoinedFrusta {
     camera: Frustum,
-    views: [Frustum; MAX_WORLD_VIEWS],
+    views: [Frustum; MAX_DRAWN_WORLD_VIEWS],
     len: usize,
 }
 impl JoinedFrusta {
     pub(super) fn new(camera: Frustum, views: impl IntoIterator<Item = Frustum>) -> Self {
         let mut joined = Self {
             camera,
-            views: [camera; MAX_WORLD_VIEWS],
+            views: [camera; MAX_DRAWN_WORLD_VIEWS],
             len: 0,
         };
         for (slot, view) in joined.views.iter_mut().zip(views) {
@@ -63,6 +67,10 @@ impl JoinedFrusta {
     }
     fn views(&self) -> &[Frustum] {
         &self.views[..self.len]
+    }
+    /// Whether a world view joined the camera this frame.
+    pub fn has_views(&self) -> bool {
+        self.len > 0
     }
     /// `Frustum::intersects` for the camera's frustum or a view's.
     pub fn intersects(&self, min: Vec3, max: Vec3) -> bool {

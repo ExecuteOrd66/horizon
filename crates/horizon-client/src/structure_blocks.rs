@@ -80,7 +80,7 @@ pub fn loot_item_with_components(s: &horizon_world::loot::LootStack) -> ItemStac
 
 /// The exploration map search an item still waits for, removed from it.
 pub fn take_pending_map(item: &mut ItemStack) -> Option<horizon_world::loot::ExplorationMap> {
-    let data = item.extra.as_deref_mut()?;
+    let data = item.extra.as_mut().map(std::sync::Arc::make_mut)?;
     let i = data
         .other
         .iter()
@@ -176,6 +176,7 @@ fn loot_key(root: &Path, overlay: &horizon_world::loot::PackOverlay) -> u64 {
     let mut hasher = DefaultHasher::new();
     root.hash(&mut hasher);
     overlay.files.hash(&mut hasher);
+    overlay.hidden.hash(&mut hasher);
     overlay.conditions.hash(&mut hasher);
     hasher.finish()
 }
@@ -185,6 +186,7 @@ fn load_loot(
     overlay: &horizon_world::loot::PackOverlay,
     defaults: &ItemDefaults,
 ) -> LoadedLoot {
+    let _step = crate::spans::startup::step("loot.data");
     let data = match LootData::load(root, overlay, defaults) {
         Ok(data) => Some(Arc::new(data)),
         Err(e) => {

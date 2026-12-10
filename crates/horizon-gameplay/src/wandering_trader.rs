@@ -2,10 +2,12 @@
 use crate::custom_spawner::CustomSpawnerLevel;
 use horizon_client::{
     blocks::BlockFacts,
+    collisions::SceneCollisions,
     mobs::{Species, leash::Holder, spawn_rules, trader},
     world::World,
 };
-use horizon_core::{geometry::Vec3, nbt::Tag, random::RandomSource};
+use horizon_core::{geometry::Vec3, nbt::Tag, position::BlockPos, random::RandomSource};
+use horizon_world::{block_collision::BlockCollisionRegistry, collision_context::CollisionContext};
 
 const TICK_DELAY: i32 = 1200;
 const SPAWN_DELAY: i32 = 24000;
@@ -24,7 +26,7 @@ pub trait TraderLevel: CustomSpawnerLevel {
     fn find_trader_spawn_near(&mut self, reference: [i32; 3], radius: i32) -> Option<[i32; 3]>;
     /// `hasEnoughSpace` ([`has_space`]).
     fn trader_has_space(&self, pos: [i32; 3]) -> bool;
-    /// The closest bell within `range` blocks ([`nearest_bell`]).
+    /// `PoiManager.find` of a bell within `range` blocks ([`nearest_bell`]).
     fn nearest_bell(&self, from: [i32; 3], range: i32) -> Option<[i32; 3]>;
 }
 
@@ -149,10 +151,13 @@ pub fn spawn(l: &mut impl TraderLevel) -> bool {
         f64::from(pos[1]),
         f64::from(pos[2]) + 0.5,
     ];
+    // `EntityType.spawn(level, pos, EVENT)` leaves the trader without
+    // `PersistenceRequired`: it counts toward the creature cap, stays through
+    // `removeWhenFarAway` (false) and leaves through its despawn delay.
     let Some(id) = l.spawn_mob(
         "minecraft:wandering_trader",
         at,
-        true,
+        false,
         spawn_rules::Reason::Event,
     ) else {
         return false;
@@ -224,44 +229,105 @@ pub fn find_spawn_near(
     None
 }
 
-/// `hasEnoughSpace`: no collision in the 2 by 3 by 2 box.
-pub fn has_space(world: &World, facts: &BlockFacts, pos: [i32; 3]) -> bool {
+/// `WanderingTraderSpawner.hasEnoughSpace`: every block of the 2 by 3 by 2 box from `pos` has an
+/// empty collision shape (`BlockState.getCollisionShape(level, pos)`, the empty context), so a
+/// slab, fence, carpet or bed in it refuses the spot as a full block does.
+pub fn has_space(world: &World, collision: &BlockCollisionRegistry<'_>, pos: [i32; 3]) -> bool {
+    let mut scene = SceneCollisions {
+        world,
+        binding: collision,
+        subject: None,
+    };
     (0..=1).all(|dx| {
         (0..=2).all(|dy| {
             (0..=1).all(|dz| {
-                !facts
-                    .get(world.block(pos[0] + dx, pos[1] + dy, pos[2] + dz))
-                    .full_collision
+                let p = BlockPos::new(pos[0] + dx, pos[1] + dy, pos[2] + dz);
+                collision
+                    .collision_shape_with_context(
+                        &mut scene,
+                        world.block(p.x, p.y, p.z),
+                        p,
+                        &CollisionContext::empty(false),
+                    )
+                    .is_ok_and(|shape| shape.is_empty())
             })
         })
     })
 }
 
-/// The closest bell (`PoiTypes.MEETING`) within `range` blocks.
+/// `PoiManager.find(MEETING, any, from, range, ANY)`, as `WanderingTraderSpawner.spawn` asks it:
+/// the first bell [`find_first_poi`] meets within the sphere of `range` blocks, not the closest.
 pub fn nearest_bell(
     world: &World,
     facts: &BlockFacts,
     from: [i32; 3],
     range: i32,
 ) -> Option<[i32; 3]> {
-    let mut best: Option<([i32; 3], i32)> = None;
-    for x in from[0] - range..=from[0] + range {
-        for z in from[2] - range..=from[2] + range {
-            if !world.loaded(x, z) {
-                continue;
-            }
-            for y in (from[1] - range).max(world.bottom_y())..=from[1] + range {
-                if &*facts.get(world.block(x, y, z)).name != "minecraft:bell" {
-                    continue;
-                }
-                let d = (x - from[0]).pow(2) + (y - from[1]).pow(2) + (z - from[2]).pow(2);
-                if best.is_none_or(|b| d < b.1) {
-                    best = Some(([x, y, z], d));
+    find_first_poi(from, range, |qx, qz| {
+        world.chunks.get(&(qx, qz)).map_or_else(Vec::new, |chunk| {
+            chunk
+                .blocks_where(|state| &*facts.get(state).name == "minecraft:bell")
+                .into_iter()
+                .map(|p| [p.x, p.y, p.z])
+                .collect()
+        })
+    })
+}
+
+/// `PoiManager.find` over `getInRange`: the chunks of `getInSquare`
+/// (`ChunkPos.rangeClosed`, from the north-west, x fastest), each chunk's sections from the bottom
+/// up (`getInChunk`), each section's records in its `HashSet`'s order ([`hash_set_order`]); the
+/// first with `distSqr(center) <= radius²`. `chunk_pois` lists a chunk's POIs section by section
+/// from the bottom.
+pub fn find_first_poi(
+    center: [i32; 3],
+    radius: i32,
+    mut chunk_pois: impl FnMut(i32, i32) -> Vec<[i32; 3]>,
+) -> Option<[i32; 3]> {
+    let r2 = i64::from(radius) * i64::from(radius);
+    let dist_sqr = |p: [i32; 3]| {
+        (0..3)
+            .map(|i| (i64::from(p[i]) - i64::from(center[i])).pow(2))
+            .sum::<i64>()
+    };
+    let chunks = radius.div_euclid(16) + 1;
+    let (cx, cz) = (center[0] >> 4, center[2] >> 4);
+    for qz in cz - chunks..=cz + chunks {
+        for qx in cx - chunks..=cx + chunks {
+            let pois = chunk_pois(qx, qz);
+            for section in pois.chunk_by(|a, b| a[1] >> 4 == b[1] >> 4) {
+                if let Some(p) = hash_set_order(section)
+                    .into_iter()
+                    .find(|&p| dist_sqr(p) <= r2)
+                {
+                    return Some(p);
                 }
             }
         }
     }
-    best.map(|b| b.0)
+    None
+}
+
+/// The order a `java.util.HashSet` of one section's `PoiRecord`s iterates them in (`PoiSection`'s
+/// `byType` sets, hashed by `BlockPos.hashCode`): by bucket, at the table size the set grew to for
+/// that many records, then in the order given (vanilla's insertion order, which this can't know).
+fn hash_set_order(records: &[[i32; 3]]) -> Vec<[i32; 3]> {
+    let mut capacity = 16usize;
+    while records.len() * 4 > capacity * 3 {
+        capacity *= 2;
+    }
+    let bucket = |p: &[i32; 3]| {
+        // Vec3i.hashCode, then HashMap.hash's spread.
+        let h = p[1]
+            .wrapping_add(p[2].wrapping_mul(31))
+            .wrapping_mul(31)
+            .wrapping_add(p[0]);
+        let h = h ^ ((h as u32) >> 16) as i32;
+        h as u32 as usize & (capacity - 1)
+    };
+    let mut out = records.to_vec();
+    out.sort_by_key(bucket);
+    out
 }
 
 #[cfg(test)]
@@ -270,6 +336,103 @@ mod tests {
 
     fn ticks_until_due(s: &mut Spawner, n: u32) -> Vec<(u32, i32)> {
         (1..=n).filter_map(|t| s.due().map(|c| (t, c))).collect()
+    }
+
+    /// A table of three states: air (no shape), stone (a full block) and a bottom slab.
+    fn collision_fixture() -> BlockCollisionRegistry<'static> {
+        use horizon_core::geometry::{Aabb, Axis, VoxelShape};
+        use horizon_world::{collision::CachedCollisionRegistry, registry::BlockRegistry};
+        fn shape_tag(shape: &VoxelShape) -> Tag {
+            let sizes = shape.sizes();
+            let mut bits = Vec::new();
+            for z in 0..sizes[2] {
+                for y in 0..sizes[1] {
+                    for x in 0..sizes[0] {
+                        bits.push(u8::from(shape.is_full(x as i32, y as i32, z as i32)));
+                    }
+                }
+            }
+            let (min, max) = shape.discrete_bounds();
+            let axes = shape.cube_coordinate_axes();
+            let mut fields = vec![
+                ("occupied", Tag::ByteArray(bits)),
+                ("cube", Tag::Byte(i8::from(shape.is_cube()))),
+                (
+                    "cube_axes",
+                    Tag::Byte((0..3).fold(0, |m, i| m | (i8::from(axes[i]) << i))),
+                ),
+                ("discrete_min", Tag::IntArray(min.to_vec())),
+                ("discrete_max", Tag::IntArray(max.to_vec())),
+            ];
+            for (axis, name) in [(Axis::X, "x"), (Axis::Y, "y"), (Axis::Z, "z")] {
+                let coords = shape.coordinates(axis).iter();
+                fields.push((
+                    name,
+                    Tag::LongArray(coords.map(|v| v.to_bits() as i64).collect()),
+                ));
+            }
+            Tag::compound(fields)
+        }
+        let names = ["minecraft:air", "minecraft:stone", "minecraft:oak_slab"];
+        let states = || Tag::List(names.iter().map(|n| Tag::String((*n).into())).collect());
+        // The collision table borrows the registry for the test's life.
+        let registry: &'static BlockRegistry = Box::leak(Box::new(
+            BlockRegistry::from_nbt(&Tag::compound([
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("states", states()),
+                (
+                    "defaults",
+                    Tag::Compound(
+                        names
+                            .iter()
+                            .enumerate()
+                            .map(|(i, n)| ((*n).into(), Tag::Int(i as i32)))
+                            .collect(),
+                    ),
+                ),
+            ]))
+            .unwrap(),
+        ));
+        let slab = VoxelShape::from_box(Aabb::new(Vec3::ZERO, Vec3::new(1.0, 0.5, 1.0))).unwrap();
+        let table = Tag::compound([
+            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+            ("states", states()),
+            (
+                "shapes",
+                Tag::List(
+                    [VoxelShape::empty(), VoxelShape::block(), slab]
+                        .iter()
+                        .map(shape_tag)
+                        .collect(),
+                ),
+            ),
+            ("cached_shapes", Tag::IntArray(vec![0, 1, 2])),
+        ]);
+        let cached = CachedCollisionRegistry::from_nbt(&table, registry).unwrap();
+        BlockCollisionRegistry::new(std::sync::Arc::new(cached)).unwrap()
+    }
+
+    #[test]
+    fn a_slab_in_the_box_refuses_the_spot_as_a_full_block_does() {
+        use horizon_client::chunk::Chunk;
+        use horizon_world::registry::BlockStateId;
+        let collision = collision_fixture();
+        let with = |cell: Option<([i32; 3], u32)>| {
+            let mut world = World::new(BlockStateId(0), 0);
+            world
+                .chunks
+                .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+            if let Some((p, state)) = cell {
+                world.set(p[0], p[1], p[2], BlockStateId(state)).unwrap();
+            }
+            has_space(&world, &collision, [4, 64, 4])
+        };
+        assert!(with(None));
+        // The top layer of the box, two blocks up, and the far corner of it.
+        assert!(!with(Some(([5, 66, 5], 2))), "slab");
+        assert!(!with(Some(([4, 64, 4], 1))), "stone");
+        // Outside the box.
+        assert!(with(Some(([6, 64, 4], 1))));
     }
 
     #[test]
@@ -301,5 +464,74 @@ mod tests {
         assert_eq!(data.get("spawn_chance"), Some(&Tag::Int(25)));
         s.saved();
         assert!(s.to_save().is_none());
+    }
+
+    /// The POIs of the chunk at `(qx, qz)` among `bells`, sections from the bottom.
+    fn bells_in(bells: &[[i32; 3]], qx: i32, qz: i32) -> Vec<[i32; 3]> {
+        let mut found: Vec<_> = bells
+            .iter()
+            .copied()
+            .filter(|p| (p[0] >> 4, p[2] >> 4) == (qx, qz))
+            .collect();
+        found.sort_by_key(|p| p[1] >> 4);
+        found
+    }
+
+    #[test]
+    fn the_first_bell_in_chunk_order_wins_over_a_nearer_one() {
+        let player = [8, 64, 8];
+        // 10 blocks south, and about 40 north-west in a chunk further north.
+        let bells = [[8, 64, 18], [-20, 64, -20]];
+        assert_eq!(
+            find_first_poi(player, 48, |x, z| bells_in(&bells, x, z)),
+            Some([-20, 64, -20])
+        );
+    }
+
+    #[test]
+    fn a_bell_in_the_cube_but_outside_the_sphere_is_skipped() {
+        let player = [8, 64, 8];
+        // 40 east and 40 up: √3200 ≈ 56.6 blocks, though within 48 on each axis.
+        let far = [[48, 104, 8]];
+        assert_eq!(
+            find_first_poi(player, 48, |x, z| bells_in(&far, x, z)),
+            None
+        );
+        // It doesn't hide a bell inside the sphere in a later chunk.
+        let both = [[48, 104, 8], [8, 64, 40]];
+        assert_eq!(
+            find_first_poi(player, 48, |x, z| bells_in(&both, x, z)),
+            Some([8, 64, 40])
+        );
+    }
+
+    #[test]
+    fn bells_of_one_section_come_in_java_hash_set_order() {
+        // Expected orders from java.util.HashSet over records hashed like BlockPos (jshell, JDK 25).
+        let pair = [[5, 64, 0], [0, 64, 1]];
+        assert_eq!(
+            find_first_poi([5, 64, 5], 48, |x, z| bells_in(&pair, x, z)),
+            Some([0, 64, 1])
+        );
+        let section: Vec<[i32; 3]> = (0..14).map(|i| [i * 3 % 16, 64 + i / 5, i % 4]).collect();
+        assert_eq!(
+            hash_set_order(&section),
+            vec![
+                [0, 64, 0],
+                [1, 66, 3],
+                [4, 66, 0],
+                [2, 65, 2],
+                [3, 64, 1],
+                [7, 66, 1],
+                [5, 65, 3],
+                [8, 65, 0],
+                [6, 64, 2],
+                [11, 65, 1],
+                [9, 64, 3],
+                [12, 64, 0],
+                [14, 66, 2],
+                [15, 65, 1],
+            ]
+        );
     }
 }

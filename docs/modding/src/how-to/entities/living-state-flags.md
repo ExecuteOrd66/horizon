@@ -103,6 +103,9 @@ either flag. The separately modeled dragon has no such predicate and answers `No
 its persistence flag can be read and set. A `/summon` and a spawn egg set their flags before the entity-join hook
 runs, so a mod's own write in that hook is what stays.
 
+`living.set_sprinting(host, sprinting)` (`living_set_sprinting`) sets the shared sprinting flag of a mob, the one `Entity.setSprinting` writes (a cat or ocelot dashing after its target keeps it), and sends it to the players tracking the mob. It returns `false`, changing nothing, for a player, a guest, an armor stand, the dragon or a stale handle: a player's sprint is what their own client reports, so the server could not hold it.
+`living.set_tamed(host, tamed)` (`living_set_tamed`) sets whether a tamable mob (a wolf, cat, parrot or horse) is tame, as vanilla's `TamableAnimal.setTame(tame, false)` does: the owner stays as it was, and the taming side effects (the owner's advancement, the particles, the attribute update) do not run. It returns `false`, changing nothing, for a kind that cannot be tamed, a player, an armor stand, the dragon or a stale handle. `living_is_tamed` reads the flag back.
+
 ## Riding topology and resident handles
 
 `EntityRef` names only an entity resident in the current level. A rejected Mob
@@ -133,3 +136,28 @@ riding relationships are unlinked even when a listener cancels. Each mob keeps i
 resident or off-level classification, and descendant state remains frozen.
 Cancellation can prevent ejection while the vehicle remains live, including
 underwater or activator ejection.
+
+## Behaviour switches
+
+Five switches are Horizon's own, not vanilla's, and sit on a mob: none is saved with it, so a mod sets them again
+when the mob loads. Each reads back through its own call and returns `false` (or `None` from a read) for anything
+but a mob.
+
+`entity.set_targetable(host, false)` takes the mob out of every other mob's target selection: the nearest-attackable
+and hurt-by goals skip it, a target another mob holds on it is dropped at that mob's next check, and `mob.set_target`
+on it is refused as for any invalid target. Brain-backed species pick targets through their sensors, which it does
+not reach. `entity.set_leashable(host, false)` refuses a player's lead on the mob (`Mob.canBeLeashed`); `true` gives
+the species' own rule back and does not let a species lead that vanilla refuses. `entity.leash_to` skips the rule, as
+in vanilla, and a lead the mob already holds is kept.
+
+`mob.set_navigation_ticks(host, true)` lets a `NoAI` mob follow the path or move a mod gave it: `PathNavigation.tick`,
+the move, look and jump controls and the travel they drive run, with gravity, fluids and pushes, while neither goals
+nor brains do, so it goes only where `move_to` or `move_to_path` sent it. It changes nothing without `NoAI`, and a
+mob whose AI a mod paused stays paused.
+
+`entity.set_tracking_range(host, Some(blocks))` gives the mob its own tracking distance in blocks (rounded up), in
+place of its type's: a client within it is sent the mob, still capped by the client's view distance and scaled by
+`entity-broadcast-range-percentage`. `entity.set_activation_range(host, Some(blocks))` gives it its own distance to the
+nearest player within which it runs its full AI every tick under dynamic activation of brain (`[entities] dab`); with
+that setting off every mob runs its AI at any distance and the range changes nothing. `None` restores the default for
+both. A range that is not finite or is negative is refused.

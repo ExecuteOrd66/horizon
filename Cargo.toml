@@ -11,6 +11,7 @@ members = [
     "crates/horizon-game",
     "crates/horizon-official",
     "crates/horizon-heartbeat",
+    "crates/horizon-name-tag",
 
     "crates/horizon-core",
     "crates/horizon-platform",
@@ -39,6 +40,7 @@ members = [
     "crates/horizon-java-properties",
     "crates/horizon-anticheat",
     "crates/horizon-chat-filter",
+    "crates/horizon-chunk-codec",
     # The Model Context Protocol, shared by horizon-ctl, horizon-server and the launcher.
     "crates/horizon-mcp",
     "crates/horizon-server",
@@ -62,10 +64,8 @@ members = [
     "crates/horizon-mod-dimension-game",
     "crates/horizon-hot-paths-game",
     "crates/horizon-mod-api-macros",
-    "crates/horizon-mod-point-shape",
     "crates/horizon-mod-source",
     "crates/horizon-mod-surface",
-    "crates/horizon-mod-point-emit",
     "crates/horizon-mod-api-gen/dispatch-tests",
     "crates/horizon-mod-wasm/wire-loopback",
     "crates/cargo-horizon-mod",
@@ -106,11 +106,14 @@ large_enum_variant = "allow"
 # Horizon's own change: on NVIDIA with a Wayland surface it waits for swapchain
 # images on the CPU (swapchain/native.rs, `acquire_on_cpu`): a frame that waited for
 # one on the GPU while the compositor held it (screen capture running, KDE Wayland)
-# hung the GPU until the kernel's Xid 109 timeout lost the device.
+# hung the GPU until the kernel's Xid 109 timeout lost the device. Not in Immediate,
+# where the wait cost frames and stuttered with VSync off (#20616). Its DirectX 12
+# backend also gives an intermediate texture-copy buffer's allocation back when the
+# encoder is reset, where only the resource was dropped (#20012).
 # Drop this and the folder once a wgpu release has these fixes.
 [patch.crates-io]
 wgpu-hal = { path = "third_party/wgpu-hal" }
-# naga 30.0.1, with the fixes to its GLSL frontend that shader packs need (THIRD_PARTY_NOTICES.md).
+# naga 30.0.1, with fixes to its GLSL frontend and override branch pruning in its backend pass (THIRD_PARTY_NOTICES.md).
 naga = { path = "third_party/naga" }
 # libmimalloc-sys 0.1.49 whose mimalloc v3 counts bits without POPCNT when MSVC builds it: the
 # game died before main on CPUs without it (Core 2, #7264; THIRD_PARTY_NOTICES.md). Drop this and

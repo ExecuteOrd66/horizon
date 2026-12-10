@@ -489,6 +489,20 @@ impl Game<'_> {
     pub(super) fn raiding_nearby(&self, at: [i32; 3]) -> Option<i32> {
         self.raiding.raids.nearby(at).map(|(id, _)| id)
     }
+    /// `ServerLevel.getRaidAt(blockPosition())` for `m`: an active raid within
+    /// 96 blocks of its block.
+    pub(super) fn raid_at_mob(&self, m: &Mob) -> bool {
+        self.raiding_nearby(block_of(m.position)).is_some()
+    }
+    /// The loot facts of a live mob (`drops::loot_entity`), with a raider's
+    /// whole `Raider.hasRaid`: its own raid, or an active raid at its block.
+    pub(super) fn mob_loot_entity(&self, m: &Mob) -> horizon_world::loot::LootEntity {
+        let mut e = horizon_client::mobs::drops::loot_entity(m, None);
+        if e.captain.is_some() && !e.has_raid {
+            e.has_raid = self.raid_at_mob(m);
+        }
+        e
+    }
     /// `/raid start`: a raid in the local village at the given omen level.
     /// `RaidCommand.start` reaches it through `Raids.createOrExtendRaid`, so
     /// the player's Raid Omen is absorbed (`Raid.absorbRaidOmen`) before the
@@ -859,6 +873,37 @@ impl Game<'_> {
         if self.finalize_with(&mut mob, spawn_reason, None) == Finalized::Cancelled {
             return None;
         }
+        let id = mob.id;
+        self.mobs.push(mob);
+        self.native_mobs_joined(self.mobs.len() - 1, false);
+        Some(id)
+    }
+
+    /// `VillageSiege.trySpawn`'s zombie. `new Zombie(level)` stands at the
+    /// world origin and `finalizeSpawn` runs before it moves, so its gear,
+    /// loot pickup, door breaking and leader bonuses roll against the
+    /// origin's local difficulty, not the siege spot's (#20758); a baby's
+    /// jockey chicken is looked for and placed there too. Then
+    /// `snapTo(at, level.random.nextFloat() * 360, 0)`, and it joins the level.
+    pub(super) fn spawn_siege_zombie(&mut self, at: [f64; 3]) -> Option<u32> {
+        let t = self.res.mob_types().get("minecraft:zombie").cloned()?;
+        self.next_entity += 1;
+        let mut mob = Mob::new(self.next_entity, t, Vec3::ZERO, 0.0);
+        let reason = spawn_rules::Reason::Event;
+        if self.finalize_with(&mut mob, reason, None) == Finalized::Cancelled {
+            return None;
+        }
+        let yaw = self.world.random.next_float() * 360.0;
+        let p = Vec3::new(at[0], at[1], at[2]);
+        (mob.position, mob.previous) = (p, p);
+        (
+            mob.yaw,
+            mob.previous_yaw,
+            mob.body_yaw,
+            mob.previous_body_yaw,
+        ) = (yaw, yaw, yaw, yaw);
+        (mob.head_yaw, mob.previous_head_yaw) = (yaw, yaw);
+        (mob.head_pitch, mob.previous_head_pitch) = (0.0, 0.0);
         let id = mob.id;
         self.mobs.push(mob);
         self.native_mobs_joined(self.mobs.len() - 1, false);
@@ -1451,6 +1496,9 @@ impl SiegeLevel for Game<'_> {
     fn try_spawn_siege_zombie(&mut self) {
         Game::try_spawn_siege_zombie(self);
     }
+    fn spawn_siege_zombie(&mut self, at: [f64; 3]) -> Option<u32> {
+        Game::spawn_siege_zombie(self, at)
+    }
     fn find_siege_spawn_pos(
         &mut self,
         centers: &HashSet<(i32, i32, i32)>,
@@ -1585,6 +1633,13 @@ mod bed_loss_tests;
 #[cfg(test)]
 #[path = "tests/bar_players.rs"]
 mod bar_players_tests;
+
+#[cfg(test)]
+#[path = "tests/siege_origin.rs"]
+mod siege_origin_tests;
+#[cfg(test)]
+#[path = "tests/walk_to_village.rs"]
+mod walk_to_village_tests;
 
 #[cfg(test)]
 mod entity_ticking_tests {

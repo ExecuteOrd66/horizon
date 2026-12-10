@@ -89,6 +89,29 @@ pub struct VanillaTerrain {
     flat: bool,
     /// A mod's chunk generator with vanilla stages: its terrain is no noise to draw far away.
     mod_terrain: bool,
+    /// The last generator built for another seed by [`generate_scratch`](Self::generate_scratch),
+    /// so a command that asks chunk after chunk builds the pipeline once.
+    scratch_generator: std::sync::Mutex<Option<(i64, OverworldGenerator)>>,
+}
+
+/// One 16-high section of a chunk generated on the side by [`VanillaTerrain::generate_scratch`].
+pub struct ScratchSection {
+    /// The section's index: block y `section_y * 16` to `section_y * 16 + 15`.
+    pub section_y: i32,
+    /// The 4096 block states, index `(y << 8) | (z << 4) | x` inside the section.
+    pub blocks: Vec<horizon_world::registry::BlockStateId>,
+    /// The 64 biome cells (4x4x4 blocks), index `(y << 4) | (z << 2) | x` inside the section.
+    pub biomes: Vec<String>,
+}
+
+/// Why [`VanillaTerrain::generate_scratch`] built nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScratchError {
+    /// A seed other than the level's was asked of a generator that cannot be built again from
+    /// its level (a superflat world, a mod's chunk generator).
+    SeedUnsupported,
+    /// The generator failed on a chunk of the ring, with its message.
+    Failed(String),
 }
 /// The far ring of a mod's terrain: none, as for the mod's terrain alone.
 struct NoFarGround;
@@ -271,9 +294,12 @@ impl VanillaTerrain {
         regions: Option<Arc<RegionLayout>>,
     ) -> crate::Result<Self> {
         let data: Arc<GeneratorData> = shared_resource_data(resources, overrides)?;
-        let generator = OverworldGenerator::for_world_with_settings(
-            data, seed, preset, dimension, structures, saved_stem, regions,
-        )?;
+        // Its decoration too, the first time a biome source asks for it.
+        let generator = crate::spans::startup::time("worldgen.generator", || {
+            OverworldGenerator::for_world_with_settings(
+                data, seed, preset, dimension, structures, saved_stem, regions,
+            )
+        })?;
         Self::assemble(resources, generator, seed, preset, dimension)
     }
     /// A superflat overworld with the structures its settings allow
@@ -326,6 +352,94 @@ impl VanillaTerrain {
     /// the noise's.
     pub fn noise_ground(&self) -> bool {
         !self.flat && !self.mod_terrain
+    }
+    /// Whether a freshly generated chunk at `chunk` gets vanilla's creature packs
+    /// (`spawnOriginalMobs`): the noise terrain's always (the settings may still turn them off,
+    /// [`disable_mob_generation`](Self::disable_mob_generation)), a superflat world's never, and a
+    /// mod's chunk generator's as it asks per chunk (`ChunkGenerator.vanilla_mobs_at`; a chunk it
+    /// declines is vanilla's).
+    pub fn spawns_original_mobs_at(&self, chunk: ChunkPos) -> bool {
+        if self.flat {
+            return false;
+        }
+        self.generator.mod_mobs_at(chunk).unwrap_or(true)
+    }
+    /// Generate the chunk `chunk` as the level's generator makes a new one (terrain, then
+    /// decoration over its 3x3, which may spill into the ring but is not kept) and read it out as
+    /// sections, bottom to top, touching nothing else. `seed` builds the level's noise pipeline
+    /// again under another seed ([`OverworldGenerator::reseeded`]); None keeps the level's.
+    pub fn generate_scratch(
+        &self,
+        chunk: [i32; 2],
+        seed: Option<i64>,
+    ) -> Result<Vec<ScratchSection>, ScratchError> {
+        let generator = match seed.filter(|&seed| seed != self.seed) {
+            None => self.generator.clone(),
+            Some(seed) => {
+                let mut cached = self.scratch_generator.lock().unwrap();
+                match cached.as_ref() {
+                    Some((have, generator)) if *have == seed => generator.clone(),
+                    _ => {
+                        let generator = self
+                            .generator
+                            .reseeded(seed)
+                            .ok_or(ScratchError::SeedUnsupported)?
+                            .map_err(|e| ScratchError::Failed(e.to_string()))?;
+                        *cached = Some((seed, generator.clone()));
+                        generator
+                    }
+                }
+            }
+        };
+        let mut worker = generator.worker();
+        let [cx, cz] = chunk;
+        let mut ring = Vec::with_capacity(9);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                ring.push(
+                    worker
+                        .generate_proto(ChunkPos::new(cx + dx, cz + dz))
+                        .map_err(|e| ScratchError::Failed(e.to_string()))?,
+                );
+            }
+        }
+        let mut ring: [_; 9] = ring.try_into().unwrap_or_else(|_| unreachable!());
+        worker
+            .decorate(&mut ring)
+            .map_err(|e| ScratchError::Failed(e.to_string()))?;
+        let centre = &ring[4];
+        let (min_y, height) = (centre.terrain.min_y(), centre.terrain.height());
+        let (x0, z0) = (cx * 16, cz * 16);
+        Ok((0..height / 16)
+            .map(|section| {
+                let base = min_y + section * 16;
+                let mut blocks = Vec::with_capacity(4096);
+                for y in base..base + 16 {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            blocks.push(centre.block(x0 + x, y, z0 + z));
+                        }
+                    }
+                }
+                let mut biomes = Vec::with_capacity(64);
+                for qy in 0..4 {
+                    for qz in 0..4 {
+                        for qx in 0..4 {
+                            biomes.push(
+                                centre
+                                    .biome_at(x0 + qx * 4, base + qy * 4, z0 + qz * 4)
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+                ScratchSection {
+                    section_y: base >> 4,
+                    blocks,
+                    biomes,
+                }
+            })
+            .collect())
     }
     /// `NoiseGeneratorSettings.disableMobGeneration`: whether the generator
     /// adds the creature packs of a freshly generated chunk. The End's preset
@@ -430,6 +544,7 @@ impl VanillaTerrain {
             created: std::time::Instant::now(),
             flat: false,
             mod_terrain: false,
+            scratch_generator: Default::default(),
         })
     }
     /// The column the dimension's chunks hold (its build range's).
@@ -643,6 +758,11 @@ impl VanillaTerrain {
     /// a long `/locate biome` or `/place jigsaw` never holds it up.
     pub fn density_debug_line(&self, feet: [i32; 3]) -> Option<String> {
         self.generator.debug_density_line(feet)
+    }
+    /// `BiomeSource.addDebugInfo`: F3's `Biome builder` line at the feet,
+    /// for a multi-noise biome source; nothing for the others.
+    pub fn climate_debug_line(&self, feet: [i32; 3]) -> Option<String> {
+        self.generator.debug_climate_line(feet)
     }
     /// `ChunkGenerator.findNearestMapStructure` for an exploration map: with
     /// `skip_known` (`skip_existing_chunks`) the nearest start no map pointed
@@ -927,6 +1047,7 @@ pub fn shared_data_with(
     }) {
         return Ok(data.clone());
     }
+    let _step = crate::spans::startup::step("worldgen.data");
     let started = std::time::Instant::now();
     let modified = biome_modifiers_over_packs(dir, overrides);
     let data = GeneratorData::load_with(dir, registry, modified.as_ref().unwrap_or(overrides))?;
@@ -967,6 +1088,9 @@ impl ChunkGenerator for VanillaTerrain {
     }
     fn all_idle(&self) {
         self.generator.release_caches();
+    }
+    fn forget_kept_starts(&self) {
+        self.generator.forget_structure_starts();
     }
     fn lod_surface(
         &self,

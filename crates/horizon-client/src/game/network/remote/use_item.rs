@@ -40,12 +40,16 @@ impl Game<'_> {
         }
         // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
         // the armor slot and the hand change at once (the server confirms).
-        if crate::game::armor_stands::hand_equip_slot(&held, self.items()).is_some()
-            && self.with_hand(hand, |g| g.equip_from_hand(&held))
+        if crate::game::armor_stands::hand_equip_slot(
+            &held,
+            self.items(),
+            &world_stations!(self).enchantments.entity_tags,
+            self.remote.as_ref().map(|r| &*r.builtin),
+        )
+        .is_some()
+            && let Some(ends) = self.with_hand(hand, |g| g.equip_use(&held))
         {
-            // Equippable.swapWithEquipmentSlot's SUCCESS (SwingSource.CLIENT).
-            self.with_hand(hand, Game::swing_arm);
-            return true;
+            return ends;
         }
         // `ItemStack.use` runs on this client too: a bucket's own ray and its
         // pick/empty contents decide whether the click succeeds (a failed
@@ -60,6 +64,8 @@ impl Game<'_> {
             }
             // `BucketItem.emptyContents` / evaporate: `playSound(player, …)` on
             // this client; the server leaves the actor out (arismoko/horizon#4684).
+            // A mob bucket's own empty sound is NEUTRAL (`MobBucketItem.playEmptySound`).
+            let contents = horizon_client::items::bucket_contents(&held.item);
             for (pos, sound, volume, pitch) in sounds {
                 let at = [
                     f64::from(pos.x) + 0.5,
@@ -71,9 +77,14 @@ impl Game<'_> {
                 } else {
                     format!("minecraft:{sound}")
                 };
+                let source = contents
+                    .and_then(|(content, empty, _)| {
+                        let mob = content == horizon_world::level::BucketContent::MobWater;
+                        Game::bucket_sound_source(&name, empty, mob)
+                    })
+                    .unwrap_or(mod_api::SoundSource::Blocks);
                 self.play_client_local_sound(
-                    LevelSound::new(&name, at, volume, pitch)
-                        .in_source(mod_api::SoundSource::Blocks),
+                    LevelSound::new(&name, at, volume, pitch).in_source(source),
                 );
             }
             // BucketItem.use's SUCCESS (SwingSource.CLIENT) on this client.
@@ -85,7 +96,7 @@ impl Game<'_> {
         // SpawnEggItem.use on the client succeeds after a SOURCE_ONLY block
         // hit; the server alone tests LiquidBlock and the placement permission.
         if held.item.ends_with("_spawn_egg") {
-            let succeeded = self.spawn_egg_allowed(&held.item) && self.bucket_hit().is_some();
+            let succeeded = self.spawn_egg_allowed(&held) && self.bucket_hit().is_some();
             if succeeded {
                 self.with_hand(hand, Game::swing_arm);
             }

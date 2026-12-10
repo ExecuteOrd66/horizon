@@ -265,3 +265,59 @@ fn unapplied_guesses_are_unheard() {
         assert!(seen.0.lock().unwrap().is_empty());
     });
 }
+/// `MultiPlayerGameMode.destroyBlock`: a creative player without game master rights predicts no
+/// break of a `GameMasterBlock` (#20807). The block stays, nothing is retained for the ack.
+#[test]
+#[ignore = "daily"]
+fn non_op_creative_predicts_no_game_master_block_break() {
+    with_client(
+        "non_op_creative_predicts_no_game_master_block_break",
+        |game, seen, _| {
+            let command_block = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:command_block")
+                .unwrap();
+            game.world.set(1, 64, 1, command_block).unwrap();
+            seen.0.lock().unwrap().clear();
+            game.creative = true;
+            game.ui.registries.permission = 0;
+            game.predict_break([1, 64, 1], command_block, 7);
+            assert_eq!(game.world.block(1, 64, 1), command_block);
+            assert!(game.remote.as_ref().unwrap().predictions.is_empty());
+        },
+    );
+}
+
+/// `MultiPlayerGameMode.destroyBlock` predicts `fluidState.createLegacyBlock()`: a block
+/// that holds water leaves a water source at once, not an air pocket until the server answers.
+#[test]
+#[ignore = "daily"]
+fn predicted_break_of_a_watery_block_leaves_its_water() {
+    with_client(
+        "predicted_break_of_a_watery_block_leaves_its_water",
+        |game, _, _| {
+            let water = game.block_state_id("minecraft:water[level=0]").unwrap();
+            for broken in [
+                "minecraft:oak_slab[type=bottom,waterlogged=true]",
+                "minecraft:oak_stairs[waterlogged=true]",
+                "minecraft:seagrass",
+                "minecraft:kelp",
+                "minecraft:kelp_plant",
+                "minecraft:tube_coral_fan[waterlogged=true]",
+            ] {
+                let state = game.block_state_id(broken).unwrap();
+                game.world.set(1, 64, 1, state).unwrap();
+                game.predict_break([1, 64, 1], state, 7);
+                assert_eq!(game.world.block(1, 64, 1), water, "{broken}");
+            }
+            let dry = game
+                .block_state_id("minecraft:oak_slab[type=bottom,waterlogged=false]")
+                .unwrap();
+            game.world.set(1, 64, 1, dry).unwrap();
+            game.predict_break([1, 64, 1], dry, 7);
+            assert_eq!(game.world.block(1, 64, 1), game.world.air);
+        },
+    );
+}

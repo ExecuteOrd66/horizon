@@ -155,8 +155,14 @@ impl Game<'_> {
 /// it (a push, a boat or shulker to stand on, a firework it flies with); a block change near it the
 /// server hasn't sent yet (one sent but unseen, or an entity gone that the client may still have, the
 /// replay excuses itself); a moving piston; a chunk around it the client doesn't have; a riptide
-/// launch (the trident's push is the client's own).
+/// launch (the trident's push is the client's own); a glide's landing where the server's collision
+/// supports the player (a vanilla client glides on after it until the server's flag reaches it,
+/// while the replay ends the glide a tick after it). A glide in the air counts as any move, a new
+/// one in that window too.
 fn excused(g: &Guest, world: &World, entities: &[EntityState], guests: &[Guest]) -> bool {
+    if (g.fall_flying && g.glide_support) || (!g.fall_flying && g.glide_landing > 0) {
+        return true;
+    }
     let at = g.position;
     let slack = slack(std::array::from_fn(|i| at[i] - g.previous_position[i]));
     let unsent = world
@@ -207,14 +213,26 @@ fn close(at: [f64; 3], slack: f64, p: [f64; 3]) -> bool {
 
 /// Whether an entity in `entities` other than the guest's own (`own`) is close to `at`. The
 /// distance test runs first: most entities are far, and the kind is a string compare. Items and
-/// experience orbs neither push nor hold anyone up; the list holds the player itself.
+/// experience orbs neither push nor hold anyone up, and neither do the entities that keep `Entity`'s
+/// `isPushable` and `canBeCollidedWith` (both false) and move no one on the client: paintings, item
+/// frames, markers, displays, interactions and leash knots. The list holds the player itself.
 fn entity_near(entities: &[EntityState], own: i32, at: [f64; 3], slack: f64) -> bool {
     entities.iter().any(|e| {
         close(at, slack, e.position)
             && e.id != own
             && !matches!(
                 e.kind.as_str(),
-                "minecraft:item" | "minecraft:experience_orb"
+                "minecraft:item"
+                    | "minecraft:experience_orb"
+                    | "minecraft:painting"
+                    | "minecraft:item_frame"
+                    | "minecraft:glow_item_frame"
+                    | "minecraft:marker"
+                    | "minecraft:block_display"
+                    | "minecraft:item_display"
+                    | "minecraft:text_display"
+                    | "minecraft:interaction"
+                    | "minecraft:leash_knot"
             )
     })
 }
@@ -315,6 +333,48 @@ mod tests {
         g
     }
 
+    /// A glide excuses a guest's moves only around its landing: the replay ends it a tick after the
+    /// landing, the client only when the server's flag reaches it. In the air it counts.
+    #[test]
+    fn a_glide_excuses_the_moves_only_at_its_landing() {
+        let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut g = guest(1, [0.5, 64.0, 0.5]);
+        g.sent_chunks
+            .extend((-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))));
+        g.fall_flying = true;
+        assert!(!excused(&g, &world, &[], &[]), "in the air");
+        // Its client's ground claim alone is no landing, nor is the server's collision coming
+        // down onto something (a move that only turns comes down onto nothing).
+        g.on_ground = true;
+        g.rests_on_ground = true;
+        assert!(!excused(&g, &world, &[], &[]), "claimed the ground");
+        g.glide_support = true;
+        assert!(excused(&g, &world, &[], &[]), "the tick it lands");
+    }
+
+    /// A glide that ended on the ground excuses the moves for `GLIDE_LANDING` ticks after, one that
+    /// ended in the air doesn't.
+    #[test]
+    fn a_landed_glide_excuses_the_moves_for_a_while() {
+        let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let mut g = guest(1, [0.5, 64.0, 0.5]);
+        g.sent_chunks
+            .extend((-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))));
+        g.fall_flying = true;
+        g.end_glide();
+        assert!(!excused(&g, &world, &[], &[]), "ended in the air");
+        g.fall_flying = true;
+        g.glide_support = true;
+        g.end_glide();
+        assert!(excused(&g, &world, &[], &[]), "landed");
+        // A jump into a new glide while the window is open: in the air, it counts.
+        g.fall_flying = true;
+        assert!(!excused(&g, &world, &[], &[]), "gliding again");
+        g.fall_flying = false;
+        g.glide_landing = 0;
+        assert!(!excused(&g, &world, &[], &[]), "a while after");
+    }
+
     /// Another player a block away excuses a guest's moves (it may push it), but not one in
     /// spectator mode: a spectator pushes no one, and the guest's client doesn't even have it.
     #[test]
@@ -380,5 +440,49 @@ mod tests {
             ..zombie(2, [0.0, 0.0, 0.0])
         };
         assert!(!entity_near(&[item], 0, at, s));
+    }
+
+    /// An entity a vanilla client can neither be pushed by (`isPushable`) nor stand on
+    /// (`canBeCollidedWith`) can't move the player: beside one, the moves count. One that can, and a
+    /// firework (it boosts its glider on the client), still excuses them.
+    #[test]
+    fn only_entities_that_can_move_a_player_excuse_its_moves() {
+        let at = [0.0, 64.0, 0.0];
+        let near = |kind: &str| {
+            let e = EntityState {
+                id: 1,
+                kind: kind.to_string(),
+                position: [1.0, 64.0, 0.5],
+                ..Default::default()
+            };
+            entity_near(&[e], 0, at, 0.0)
+        };
+        for inert in [
+            "minecraft:painting",
+            "minecraft:item_frame",
+            "minecraft:glow_item_frame",
+            "minecraft:marker",
+            "minecraft:block_display",
+            "minecraft:item_display",
+            "minecraft:text_display",
+            "minecraft:interaction",
+            "minecraft:leash_knot",
+        ] {
+            assert!(!near(inert), "{inert} excused the moves beside it");
+        }
+        for moving in [
+            "minecraft:cow",
+            "minecraft:armor_stand",
+            "minecraft:oak_boat",
+            "minecraft:minecart",
+            "minecraft:shulker",
+            "minecraft:firework_rocket",
+            "minecraft:arrow",
+        ] {
+            assert!(
+                near(moving),
+                "{moving} no longer excuses the moves beside it"
+            );
+        }
     }
 }
