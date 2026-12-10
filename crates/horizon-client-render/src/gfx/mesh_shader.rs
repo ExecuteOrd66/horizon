@@ -778,7 +778,7 @@ impl MeshSectionStore {
         page: u32,
         needed_resident: usize,
         needed_slices: usize,
-    ) {
+    ) -> bool {
         let needed_seen = seen_bitset_words(needed_resident);
         let needs_resident = self
             .gpu_pages
@@ -794,7 +794,7 @@ impl MeshSectionStore {
             .is_none_or(|pg| needed_seen > pg.seen_words);
 
         if !(needs_resident || needs_slices || needs_seen) {
-            return;
+            return true;
         }
 
         let res_cap = self
@@ -809,6 +809,7 @@ impl MeshSectionStore {
             .max(needed_slices.next_power_of_two().max(128));
         let seen_words = seen_bitset_words(res_cap);
 
+        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let resident_storage = needs_resident.then(|| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Terrain resident meshlet storage"),
@@ -893,6 +894,13 @@ impl MeshSectionStore {
                         | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 });
+                if pollster::block_on(oom.pop()).is_some() {
+                    log::warn!(
+                        "Horizon renderer: out of GPU memory allocating mesh buffers for page \
+                         {page} ({res_cap} meshlets, {slice_cap} slices); retrying next frame"
+                    );
+                    return false;
+                }
                 let bind_group = create_page_bind_group(
                     device,
                     &self.bind_group_layout,
@@ -936,6 +944,14 @@ impl MeshSectionStore {
                 });
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if pollster::block_on(oom.pop()).is_some() {
+                    log::warn!(
+                        "Horizon renderer: out of GPU memory growing mesh buffers for page \
+                         {page} ({res_cap} meshlets, {slice_cap} slices); keeping previous \
+                         capacity and retrying next frame"
+                    );
+                    return false;
+                }
                 let pg = slot.get_mut();
                 if let Some(buf) = resident_storage {
                     pg.resident_storage = buf;
@@ -982,6 +998,7 @@ impl MeshSectionStore {
                 pg.prepared_revision = 0;
             }
         }
+        true
     }
 
     /// Uploads dirty resident meshlets once per page revision, resets `seen_bits` on page revision
@@ -1033,7 +1050,10 @@ impl MeshSectionStore {
             }
 
             let needed_slices = (resident_count * max_slices_per).max(128);
-            self.ensure_page_buffers(device, page, resident_count.max(64), needed_slices);
+            if !self.ensure_page_buffers(device, page, resident_count.max(64), needed_slices) {
+                self.invalidate_page(page);
+                continue;
+            }
 
             let needs_resident_upload = self
                 .gpu_pages

@@ -9882,6 +9882,9 @@ impl Renderer {
             && self.external.is_none()
             && shadow_view.is_none()
             && self.lods.is_empty()
+            // Honor explicit non-Hi-Z occlusion A/B modes (`HORIZON_GPU_CULL=shader|early`)
+            // by routing them through the legacy terrain path rather than skipping occlusion.
+            && (!self.cull_on || self.cull.as_ref().is_none_or(|c| c.hiz_read_layout().is_some()))
             && !self.own_timing.as_ref().is_some_and(|t| t.counters_frame());
         let mut cull = self
             .cull
