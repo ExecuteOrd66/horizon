@@ -1,63 +1,125 @@
-// Appended after terrain.wgsl + terrain_mesh.wgsl: Visbuffer ID-only mesh and fragment stages
-// (`HORIZON_VISBUFFER=1` + `HORIZON_MESH_SHADER=1`).
+// Appended after terrain.wgsl + terrain_mesh.wgsl: Visbuffer ID-only direct mesh and fragment
+// stages (`HORIZON_VISBUFFER=1` + `HORIZON_MESH_SHADER=1`) with 1-lane-per-quad decode.
 
-fn vis_mesh_id(page: u32, s: SectionCorner) -> u32 {
+fn vis_mesh_id_raw(page: u32, slot: u32, packed: bool) -> u32 {
     let at = 0x80000000u | ((page & 0x3fu) << 24u);
-    if s.packed {
-        return at | 0x40000000u | s.slot;
+    if packed {
+        return at | 0x40000000u | slot;
     }
-    return at | (s.slot >> 2u);
+    return at | (slot >> 2u);
 }
 
-struct VisMeshIdOut {
+struct VisMeshIdVert {
     @builtin(position) clip: vec4<f32>,
-    @location(0) @interpolate(flat) id: u32,
+}
+
+struct VisMeshIdPrim {
+    @builtin(triangle_indices) indices: vec3<u32>,
+    @location(0) @per_primitive @interpolate(flat) id: u32,
 }
 
 struct VisMeshOpaqueOutput {
     @builtin(vertex_count) vertex_count: u32,
     @builtin(primitive_count) primitive_count: u32,
-    @builtin(vertices) vertices: array<VisMeshIdOut, 128>,
-    @builtin(primitives) primitives: array<MeshPrimitive, 64>,
+    @builtin(vertices) vertices: array<VisMeshIdVert, $MAX_VERTICES>,
+    @builtin(primitives) primitives: array<VisMeshIdPrim, $MAX_PRIMITIVES>,
 }
 var<workgroup> vis_opaque_out: VisMeshOpaqueOutput;
 
-@mesh(vis_opaque_out) @payload(mesh_payload) @workgroup_size(128)
+@mesh(vis_opaque_out) @workgroup_size($MESH_WG_SIZE)
 fn ms_vis_opaque(
     @builtin(local_invocation_index) lane: u32,
     @builtin(workgroup_id) wg: vec3<u32>,
 ) {
-    let slice = mesh_payload.slices[wg.x];
+    let sm = slice_meta(wg);
+    if sm.x >= sm.y {
+        if lane == 0u {
+            vis_opaque_out.vertex_count = 0u;
+            vis_opaque_out.primitive_count = 0u;
+        }
+        return;
+    }
+
+    let slice = active_slices[sm.z + sm.x];
     let base_vertex = slice.x;
     let quad_count = slice.y;
-    let vert_count = quad_count * 4u;
-    let prim_count = quad_count * 2u;
     if lane == 0u {
-        vis_opaque_out.vertex_count = vert_count;
-        vis_opaque_out.primitive_count = prim_count;
+        vis_opaque_out.vertex_count = quad_count * 4u;
+        vis_opaque_out.primitive_count = quad_count * 2u;
     }
-    if lane < vert_count {
-        let s = section_corner(base_vertex + lane);
-        let origin = slot_origins[block_slots[s.slot >> 6u]];
-        let page = (mesh_cull.counts.z >> 8u) & 0x3fu;
-        let position = bitcast<vec3<f32>>(s.c.p);
-        vis_opaque_out.vertices[lane] = VisMeshIdOut(
-            fade_depth(globals.view_proj * vec4(position + origin.xyz, 1.0), origin.w),
-            vis_mesh_id(page, s),
+
+    if lane < quad_count {
+        let q_base = base_vertex + lane * 4u;
+        let origin = slot_origins[slice.z];
+        let page = (slice.w >> 8u) & 0x3fu;
+        let v_out = lane * 4u;
+        let p_out = lane * 2u;
+        var vis_id = 0u;
+
+        if q_base >= PACKED_BASE && q_base < FAR_BASE {
+            let slot = (q_base - PACKED_BASE) >> 2u;
+            vis_id = vis_mesh_id_raw(page, slot, true);
+            let a = arena_page[slot * 3u];
+            let c = arena_page[slot * 3u + 2u];
+            if (c.y & 0x80000000u) == 0u {
+                // Fast path: packed opaque visbuffer only needs corner positions (skip UV/light/color/layer).
+                let orient = (c.y >> 12u) & 0x3ffffu;
+                let block = vec3<u32>(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
+                let axis = (orient >> 12u) & 3u;
+                let side = (orient >> 14u) & 1u;
+                let start = (orient >> 15u) & 3u;
+                let dir = (orient >> 17u) & 1u;
+                let a0 = axis == 0u;
+                let a1 = axis == 1u;
+                for (var corner = 0u; corner < 4u; corner++) {
+                    let step = (start + select(corner, 4u - corner, dir == 1u)) & 3u;
+                    let dw = step >> 1u;
+                    let du = (step ^ dw) & 1u;
+                    let offset = vec3<u32>(
+                        select(select(du, dw, a1), side, a0),
+                        select(select(dw, side, a1), du, a0),
+                        select(select(side, du, a1), dw, a0),
+                    );
+                    let pos = vec3<f32>(block + offset) + origin.xyz;
+                    vis_opaque_out.vertices[v_out + corner].clip =
+                        fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
+                }
+            } else {
+                let spill_base = slot + a.x;
+                for (var k = 0u; k < 4u; k++) {
+                    let ac = arena_vertex(spill_base + k);
+                    let pos = bitcast<vec3<f32>>(ac.p) + origin.xyz;
+                    vis_opaque_out.vertices[v_out + k].clip =
+                        fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
+                }
+            }
+        } else {
+            for (var k = 0u; k < 4u; k++) {
+                let s = section_corner(q_base + k);
+                if k == 0u {
+                    vis_id = vis_mesh_id_raw(page, s.slot, s.packed);
+                }
+                let pos = bitcast<vec3<f32>>(s.c.p) + origin.xyz;
+                vis_opaque_out.vertices[v_out + k].clip =
+                    fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
+            }
+        }
+
+        vis_opaque_out.primitives[p_out] = VisMeshIdPrim(
+            vec3<u32>(v_out, v_out + 1u, v_out + 2u),
+            vis_id,
         );
-    }
-    if lane < prim_count {
-        let v_out = (lane >> 1u) * 4u;
-        vis_opaque_out.primitives[lane].indices = select(
-            vec3(v_out, v_out + 1u, v_out + 2u),
-            vec3(v_out, v_out + 2u, v_out + 3u),
-            (lane & 1u) != 0u,
+        vis_opaque_out.primitives[p_out + 1u] = VisMeshIdPrim(
+            vec3<u32>(v_out, v_out + 2u, v_out + 3u),
+            vis_id,
         );
     }
 }
 
-@fragment fn fs_vis_mesh_id(in: VisMeshIdOut) -> @location(0) u32 {
-    return in.id;
+@fragment fn fs_vis_mesh_id(
+    @location(0) @per_primitive @interpolate(flat) id: u32,
+) -> @location(0) u32 {
+    return id;
 }
 
 struct VisMeshCutoutOut {
@@ -73,52 +135,142 @@ struct VisMeshCutoutOut {
 struct VisMeshCutoutOutput {
     @builtin(vertex_count) vertex_count: u32,
     @builtin(primitive_count) primitive_count: u32,
-    @builtin(vertices) vertices: array<VisMeshCutoutOut, 128>,
-    @builtin(primitives) primitives: array<MeshPrimitive, 64>,
+    @builtin(vertices) vertices: array<VisMeshCutoutOut, $MAX_VERTICES>,
+    @builtin(primitives) primitives: array<MeshPrimitive, $MAX_PRIMITIVES>,
 }
 var<workgroup> vis_cutout_out: VisMeshCutoutOutput;
 
-@mesh(vis_cutout_out) @payload(mesh_payload) @workgroup_size(128)
+@mesh(vis_cutout_out) @workgroup_size($MESH_WG_SIZE)
 fn ms_vis_cutout(
     @builtin(local_invocation_index) lane: u32,
     @builtin(workgroup_id) wg: vec3<u32>,
 ) {
-    let slice = mesh_payload.slices[wg.x];
+    let sm = slice_meta(wg);
+    if sm.x >= sm.y {
+        if lane == 0u {
+            vis_cutout_out.vertex_count = 0u;
+            vis_cutout_out.primitive_count = 0u;
+        }
+        return;
+    }
+
+    let slice = active_slices[sm.z + sm.x];
     let base_vertex = slice.x;
     let quad_count = slice.y;
-    let vert_count = quad_count * 4u;
-    let prim_count = quad_count * 2u;
     if lane == 0u {
-        vis_cutout_out.vertex_count = vert_count;
-        vis_cutout_out.primitive_count = prim_count;
+        vis_cutout_out.vertex_count = quad_count * 4u;
+        vis_cutout_out.primitive_count = quad_count * 2u;
     }
-    if lane < vert_count {
-        let s = section_corner(base_vertex + lane);
-        let origin = slot_origins[block_slots[s.slot >> 6u]];
-        let page = (mesh_cull.counts.z >> 8u) & 0x3fu;
-        let layer = corner_layer(s.c);
-        let position = bitcast<vec3<f32>>(s.c.p);
-        let uv = vec2(s.c.r.x & 0xffffu, s.c.r.x >> 16u);
-        let light = vec2((s.c.r.y >> 16u) & 0xffu, s.c.r.y >> 24u);
-        let pos = position + origin.xyz;
-        let block = max(f32(light.y), dynamic_block_light(pos));
-        vis_cutout_out.vertices[lane] = VisMeshCutoutOut(
-            fade_depth(globals.view_proj * vec4(pos, 1.0), origin.w),
-            vis_mesh_id(page, s),
-            terrain_uv(uv, origin.w),
-            layer,
-            sample_lightmap(f32(light.x) / 16.0, block / 16.0).a,
-            fade_code(origin.w),
-            position,
-        );
-    }
-    if lane < prim_count {
-        let v_out = (lane >> 1u) * 4u;
-        vis_cutout_out.primitives[lane].indices = select(
-            vec3(v_out, v_out + 1u, v_out + 2u),
-            vec3(v_out, v_out + 2u, v_out + 3u),
-            (lane & 1u) != 0u,
-        );
+
+    if lane < quad_count {
+        let q_base = base_vertex + lane * 4u;
+        let origin = slot_origins[slice.z];
+        let page = (slice.w >> 8u) & 0x3fu;
+        let fade = fade_code(origin.w);
+        let uv_step = instance_step(origin.w);
+        let v_out = lane * 4u;
+        let p_out = lane * 2u;
+
+        if q_base >= PACKED_BASE && q_base < FAR_BASE {
+            let slot = (q_base - PACKED_BASE) >> 2u;
+            let vis_id = vis_mesh_id_raw(page, slot, true);
+            let a = arena_page[slot * 3u];
+            let b = arena_page[slot * 3u + 1u];
+            let c = arena_page[slot * 3u + 2u];
+            if (c.y & 0x80000000u) == 0u {
+                let orient = (c.y >> 12u) & 0x3ffffu;
+                let block = vec3<u32>(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
+                let axis = (orient >> 12u) & 3u;
+                let side = (orient >> 14u) & 1u;
+                let start = (orient >> 15u) & 3u;
+                let dir = (orient >> 17u) & 1u;
+                let a0 = axis == 0u;
+                let a1 = axis == 1u;
+                let sel = b.x >> 24u;
+                let u0 = b.x & 63u;
+                let u1 = (b.x >> 6u) & 63u;
+                let v0 = (b.x >> 12u) & 63u;
+                let v1 = (b.x >> 18u) & 63u;
+                let layer = b.y & 0xffffu;
+                for (var corner = 0u; corner < 4u; corner++) {
+                    let step = (start + select(corner, 4u - corner, dir == 1u)) & 3u;
+                    let dw = step >> 1u;
+                    let du = (step ^ dw) & 1u;
+                    let offset = vec3<u32>(
+                        select(select(du, dw, a1), side, a0),
+                        select(select(dw, side, a1), du, a0),
+                        select(select(side, du, a1), dw, a0),
+                    );
+                    let position = vec3<f32>(block + offset);
+                    let pos = position + origin.xyz;
+                    let us = (sel >> (2u * corner)) & 1u;
+                    let vs = (sel >> (2u * corner + 1u)) & 1u;
+                    let uv = vec2<f32>(vec2<u32>(select(u0, u1, us != 0u) << 10u, select(v0, v1, vs != 0u) << 10u)) * uv_step;
+                    var light = c.y;
+                    if corner == 0u {
+                        light = b.y >> 16u;
+                    } else if corner == 1u {
+                        light = c.x;
+                    } else if corner == 2u {
+                        light = c.x >> 12u;
+                    }
+                    light &= 0xfffu;
+                    let sky = f32((light & 63u) << 2u);
+                    let block_l = max(f32(((light >> 6u) & 63u) << 2u), dynamic_block_light(pos));
+                    vis_cutout_out.vertices[v_out + corner] = VisMeshCutoutOut(
+                        fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w),
+                        vis_id,
+                        uv,
+                        layer,
+                        sample_lightmap(sky / 16.0, block_l / 16.0).a,
+                        fade,
+                        position,
+                    );
+                }
+            } else {
+                let spill_base = slot + a.x;
+                for (var k = 0u; k < 4u; k++) {
+                    let ac = arena_vertex(spill_base + k);
+                    let layer = corner_layer(ac);
+                    let position = bitcast<vec3<f32>>(ac.p);
+                    let uv = vec2<u32>(ac.r.x & 0xffffu, ac.r.x >> 16u);
+                    let light = vec2<u32>((ac.r.y >> 16u) & 0xffu, ac.r.y >> 24u);
+                    let pos = position + origin.xyz;
+                    let block_l = max(f32(light.y), dynamic_block_light(pos));
+                    vis_cutout_out.vertices[v_out + k] = VisMeshCutoutOut(
+                        fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w),
+                        vis_id,
+                        vec2<f32>(uv) * uv_step,
+                        layer,
+                        sample_lightmap(f32(light.x) / 16.0, block_l / 16.0).a,
+                        fade,
+                        position,
+                    );
+                }
+            }
+        } else {
+            for (var k = 0u; k < 4u; k++) {
+                let s = section_corner(q_base + k);
+                let layer = corner_layer(s.c);
+                let position = bitcast<vec3<f32>>(s.c.p);
+                let uv = vec2<u32>(s.c.r.x & 0xffffu, s.c.r.x >> 16u);
+                let light = vec2<u32>((s.c.r.y >> 16u) & 0xffu, s.c.r.y >> 24u);
+                let pos = position + origin.xyz;
+                let block_l = max(f32(light.y), dynamic_block_light(pos));
+                vis_cutout_out.vertices[v_out + k] = VisMeshCutoutOut(
+                    fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w),
+                    vis_mesh_id_raw(page, s.slot, s.packed),
+                    vec2<f32>(uv) * uv_step,
+                    layer,
+                    sample_lightmap(f32(light.x) / 16.0, block_l / 16.0).a,
+                    fade,
+                    position,
+                );
+            }
+        }
+
+        vis_cutout_out.primitives[p_out].indices = vec3<u32>(v_out, v_out + 1u, v_out + 2u);
+        vis_cutout_out.primitives[p_out + 1u].indices = vec3<u32>(v_out, v_out + 2u, v_out + 3u);
     }
 }
 

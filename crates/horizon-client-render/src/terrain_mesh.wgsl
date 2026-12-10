@@ -1,154 +1,18 @@
-// Appended to terrain.wgsl (gfx/mesh_shader.rs): hardware task and mesh shader stages
-// for sub-section 64-quad meshlets (#17243 step 2).
-struct MeshCullParams {
-    // Six frustum planes in camera-relative world space: xyz inward normal, w offset.
-    planes: array<vec4<f32>, 6>,
-    // xyz: camera eye (camera-relative), w: low eye y (water mirror).
-    eye: vec4<f32>,
-    // x: meshlet count, y: pass_kind (0 = all, 1 = opaque, 2 = cutout), z: flags (bit 0 = skip facing cull), w: meshlet base offset.
-    counts: vec4<u32>,
-}
-// Array of 16-byte `GpuMeshlet` descriptors (rebased via `MeshletDesc::to_gpu(solid_base)`):
-// - x: vertex_base (PACKED_BASE + 4 * slot or uncompressed full-vertex index)
-// - y: quad_count (bits 0..7) | bucket (bits 8..15) | flags (bits 16..23) | plane_quant (bits 24..31)
-// - z: min_x (bits 0..7) | min_y (bits 8..15) | min_z (bits 16..23) | max_x (bits 24..31)
-// - w: max_y (bits 0..7) | max_z (bits 8..15) | padding (bits 16..31)
-@group(2) @binding(0) var<storage, read> meshlets: array<vec4<u32>>;
-@group(2) @binding(1) var<uniform> mesh_cull: MeshCullParams;
+// Appended to terrain.wgsl (gfx/mesh_shader.rs): direct mesh-only (`task: None`) shader
+// with 1-lane-per-quad packed decode and 2D indirect dispatch safety.
 
-struct MeshTaskPayload {
-    // Per spawned mesh workgroup: x = base vertex index (PACKED_BASE + 4 * slot or vertex),
-    // y = quad count (1..=32). Up to 64 slices for 32 meshlets per task workgroup.
-    slices: array<vec2<u32>, 64>,
-}
-var<task_payload> mesh_payload: MeshTaskPayload;
-var<workgroup> lane_offsets: array<u32, 32>;
-var<workgroup> total_slices: u32;
-
-const MESHLET_MARGIN: f32 = 1.0 / 16.0;
-
-// Matches `Sides::BUCKETS` (0: +X, 1: +Z, 2: Other, 3: +Y, 4: -Z, 5: -X, 6: -Y)
-// against the meshlet's own quantized sub-AABB (`min_local..max_local`) inside the section.
-fn meshlet_facing(
-    bucket: u32,
-    min_local: vec3<f32>,
-    max_local: vec3<f32>,
-    rel_eye: vec3<f32>,
-    rel_low: f32,
-) -> bool {
-    switch bucket {
-        case 0u: { return rel_eye.x > min_local.x - MESHLET_MARGIN; }
-        case 1u: { return rel_eye.z > min_local.z - MESHLET_MARGIN; }
-        case 3u: { return rel_eye.y > min_local.y - MESHLET_MARGIN; }
-        case 4u: { return rel_eye.z < max_local.z + MESHLET_MARGIN; }
-        case 5u: { return rel_eye.x < max_local.x + MESHLET_MARGIN; }
-        case 6u: { return rel_low < max_local.y + MESHLET_MARGIN; }
-        default: { return true; }
-    }
-}
-
-fn meshlet_in_frustum(bmin: vec3<f32>, bmax: vec3<f32>) -> bool {
-    for (var p = 0u; p < 6u; p++) {
-        let plane = mesh_cull.planes[p];
-        let pv = vec3(
-            select(bmin.x, bmax.x, plane.x >= 0.0),
-            select(bmin.y, bmax.y, plane.y >= 0.0),
-            select(bmin.z, bmax.z, plane.z >= 0.0),
-        );
-        if dot(plane.xyz, pv) + plane.w < 0.0 {
-            return false;
-        }
-    }
-    return true;
-}
-
-@task @payload(mesh_payload) @workgroup_size(32)
-fn ts_terrain(
-    @builtin(local_invocation_index) lane: u32,
-    @builtin(workgroup_id) wg: vec3<u32>,
-) -> @builtin(mesh_task_size) vec3<u32> {
-    var my_slices = 0u;
-    var my_vertex_base = 0u;
-    var my_quad_count = 0u;
-
-    let idx = mesh_cull.counts.w + wg.x * 32u + lane;
-    if idx < mesh_cull.counts.x {
-        let desc = meshlets[idx];
-        let vertex_base = desc.x;
-        let quad_count = desc.y & 0xffu;
-        let bucket = (desc.y >> 8u) & 0xffu;
-        let flags = (desc.y >> 16u) & 0xffu;
-        let min_local = vec3<f32>(
-            f32(desc.z & 0xffu),
-            f32((desc.z >> 8u) & 0xffu),
-            f32((desc.z >> 16u) & 0xffu),
-        );
-        let max_local = vec3<f32>(
-            f32((desc.z >> 24u) & 0xffu),
-            f32(desc.w & 0xffu),
-            f32((desc.w >> 8u) & 0xffu),
-        );
-        let arena_slot = select(
-            vertex_base,
-            (vertex_base - PACKED_BASE) >> 2u,
-            vertex_base >= PACKED_BASE,
-        );
-        let origin = slot_origins[block_slots[arena_slot >> 6u]];
-        let pass_kind = mesh_cull.counts.y;
-        let is_cutout_pass = (flags & 1u) != 0u || fade_code(origin.w) != 0u;
-        let pass_match = pass_kind == 0u
-            || (pass_kind == 1u && !is_cutout_pass)
-            || (pass_kind == 2u && is_cutout_pass);
-        let unbounded = (flags & 4u) != 0u;
-        let skip_facing = (mesh_cull.counts.z & 1u) != 0u;
-
-        if pass_match
-            && origin.w != 0.0
-            && quad_count > 0u
-            && (unbounded
-                || ((skip_facing
-                    || meshlet_facing(
-                        bucket,
-                        min_local,
-                        max_local,
-                        mesh_cull.eye.xyz - origin.xyz,
-                        mesh_cull.eye.w - origin.y,
-                    ))
-                    && meshlet_in_frustum(origin.xyz + min_local, origin.xyz + max_local)))
-        {
-            my_slices = select(1u, 2u, quad_count > 32u);
-            my_vertex_base = vertex_base;
-            my_quad_count = quad_count;
-        }
-    }
-
-    lane_offsets[lane] = my_slices;
-    workgroupBarrier();
-
-    // Stable lane-prefix scan preserving original descriptor and overlay order across all 32 lanes
-    if lane == 0u {
-        var sum = 0u;
-        for (var i = 0u; i < 32u; i++) {
-            let count = lane_offsets[i];
-            lane_offsets[i] = sum;
-            sum += count;
-        }
-        total_slices = sum;
-    }
-    workgroupBarrier();
-
-    if my_slices > 0u {
-        let slot = lane_offsets[lane];
-        let first_count = min(my_quad_count, 32u);
-        mesh_payload.slices[slot] = vec2(my_vertex_base, first_count);
-        if my_slices == 2u {
-            mesh_payload.slices[slot + 1u] = vec2(my_vertex_base + 32u * 4u, my_quad_count - 32u);
-        }
-    }
-
-    workgroupBarrier();
-    return vec3(total_slices, 1u, 1u);
-}
+// Compact 16-byte slice descriptors emitted by terrain_mesh_cull.wgsl:
+// - x: vertex_base (PACKED_BASE + 4 * slot or uncompressed vertex index)
+// - y: slice_quad_count (1..=SLICE_QUADS)
+// - z: cached origin_idx (`block_slots[arena_slot >> 6u]`)
+// - w: flags (bits 0..7) | ((page & 0x3fu) << 8u)
+@group(2) @binding(0) var<storage, read> active_slices: array<vec4<u32>>;
+// x: pass_kind (1 = opaque, 2 = cutout), y: page_bits, z/w: reserved
+@group(2) @binding(1) var<uniform> mesh_draw: vec4<u32>;
+// Read-only view of pg.indirect:
+// [3]: opaque total_slices, [7]: cutout total_slices,
+// [8]: opaque wg_stride, [9]: cutout wg_stride, [10]: cutout slice_base
+@group(2) @binding(2) var<storage, read> draw_meta: array<u32>;
 
 struct MeshPrimitive {
     @builtin(triangle_indices) indices: vec3<u32>,
@@ -157,36 +21,156 @@ struct MeshPrimitive {
 struct TerrainMeshOutput {
     @builtin(vertex_count) vertex_count: u32,
     @builtin(primitive_count) primitive_count: u32,
-    @builtin(vertices) vertices: array<TerrainWire, 128>,
-    @builtin(primitives) primitives: array<MeshPrimitive, 64>,
+    @builtin(vertices) vertices: array<TerrainWire, $MAX_VERTICES>,
+    @builtin(primitives) primitives: array<MeshPrimitive, $MAX_PRIMITIVES>,
 }
 var<workgroup> terrain_mesh_out: TerrainMeshOutput;
 
-@mesh(terrain_mesh_out) @payload(mesh_payload) @workgroup_size(128)
+fn slice_meta(wg: vec3<u32>) -> vec3<u32> {
+    let is_cutout = mesh_draw.x == 2u;
+    let total_slices = select(draw_meta[3], draw_meta[7], is_cutout);
+    let wg_stride = select(draw_meta[8], draw_meta[9], is_cutout);
+    let slice_base = select(0u, draw_meta[10], is_cutout);
+    let local_slice = wg.y * wg_stride + wg.x;
+    return vec3<u32>(local_slice, total_slices, slice_base);
+}
+
+// Decodes all 4 corners of a packed non-FULL quad from a single 3-word arena_page load,
+// sharing orientation, palette, UV table, layer, and origin across all 4 corners with
+// bit-exact parity against `packed_corner` in terrain.wgsl.
+fn emit_packed_terrain_quad(
+    lo: vec3<u32>,
+    hi: vec3<u32>,
+    origin: vec4<f32>,
+    v_out: u32,
+) {
+    let orient = (hi.z >> 12u) & 0x3ffffu;
+    let block = vec3<u32>(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
+    let axis = (orient >> 12u) & 3u;
+    let side = (orient >> 14u) & 1u;
+    let start = (orient >> 15u) & 3u;
+    let dir = (orient >> 17u) & 1u;
+    let a0 = axis == 0u;
+    let a1 = axis == 1u;
+
+    let sel = lo.z >> 24u;
+    let u0 = lo.z & 63u;
+    let u1 = (lo.z >> 6u) & 63u;
+    let v0 = (lo.z >> 12u) & 63u;
+    let v1 = (lo.z >> 18u) & 63u;
+
+    let t = lo.x;
+    let tr = (t >> 16u) & 255u;
+    let tg = (t >> 8u) & 255u;
+    let tb = t & 255u;
+    let ta0 = t & 0xff000000u;
+    let layer = hi.x & 0xffffu;
+    let uv_step = instance_step(origin.w);
+
+    for (var corner = 0u; corner < 4u; corner++) {
+        let step = (start + select(corner, 4u - corner, dir == 1u)) & 3u;
+        let dw = step >> 1u;
+        let du = (step ^ dw) & 1u;
+        let offset = vec3<u32>(
+            select(select(du, dw, a1), side, a0),
+            select(select(dw, side, a1), du, a0),
+            select(select(side, du, a1), dw, a0),
+        );
+        let position = vec3<f32>(block + offset);
+
+        let us = (sel >> (2u * corner)) & 1u;
+        let vs = (sel >> (2u * corner + 1u)) & 1u;
+        let u = select(u0, u1, us != 0u);
+        let v = select(v0, v1, vs != 0u);
+        let uv_packed = vec2<u32>(u << 10u, v << 10u);
+
+        var light = hi.z;
+        if corner == 0u {
+            light = hi.x >> 16u;
+        } else if corner == 1u {
+            light = hi.y;
+        } else if corner == 2u {
+            light = hi.y >> 12u;
+        }
+        light &= 0xfffu;
+        let light_vec = vec2<u32>((light & 63u) << 2u, ((light >> 6u) & 63u) << 2u);
+
+        let g = (lo.y >> (8u * corner)) & 255u;
+        var code = 0u;
+        if corner == 1u {
+            code = (hi.x >> 28u) & 7u;
+        } else if corner == 2u {
+            code = (hi.y >> 24u) & 7u;
+        } else if corner == 3u {
+            code = (hi.y >> 27u) & 7u;
+        }
+        let alpha = select((code * 51u) << 24u, ta0, code == 0u);
+        let color_u32 = mul_div_255(g, tr)
+            | (mul_div_255(g, tg) << 8u)
+            | (mul_div_255(g, tb) << 16u)
+            | alpha;
+
+        terrain_mesh_out.vertices[v_out + corner] = to_wire(terrain_vertex(
+            position,
+            vec2<f32>(uv_packed) * uv_step,
+            layer,
+            unorm8x4(color_u32),
+            light_vec,
+            origin.xyz,
+            origin.w,
+        ));
+    }
+}
+
+@mesh(terrain_mesh_out) @workgroup_size($MESH_WG_SIZE)
 fn ms_terrain(
     @builtin(local_invocation_index) lane: u32,
     @builtin(workgroup_id) wg: vec3<u32>,
 ) {
-    let slice = mesh_payload.slices[wg.x];
+    let sm = slice_meta(wg);
+    if sm.x >= sm.y {
+        if lane == 0u {
+            terrain_mesh_out.vertex_count = 0u;
+            terrain_mesh_out.primitive_count = 0u;
+        }
+        return;
+    }
+
+    let slice = active_slices[sm.z + sm.x];
     let base_vertex = slice.x;
     let quad_count = slice.y;
-    let vert_count = quad_count * 4u;
-    let prim_count = quad_count * 2u;
     if lane == 0u {
-        terrain_mesh_out.vertex_count = vert_count;
-        terrain_mesh_out.primitive_count = prim_count;
+        terrain_mesh_out.vertex_count = quad_count * 4u;
+        terrain_mesh_out.primitive_count = quad_count * 2u;
     }
-    if lane < vert_count {
-        let s = section_corner(base_vertex + lane);
-        let origin = slot_origins[block_slots[s.slot >> 6u]];
-        terrain_mesh_out.vertices[lane] = to_wire(corner_vertex(s.c, origin));
-    }
-    if lane < prim_count {
-        let v_out = (lane >> 1u) * 4u;
-        terrain_mesh_out.primitives[lane].indices = select(
-            vec3(v_out, v_out + 1u, v_out + 2u),
-            vec3(v_out, v_out + 2u, v_out + 3u),
-            (lane & 1u) != 0u,
-        );
+
+    if lane < quad_count {
+        let q_base = base_vertex + lane * 4u;
+        let origin = slot_origins[slice.z];
+        let v_out = lane * 4u;
+        let p_out = lane * 2u;
+
+        if q_base >= PACKED_BASE && q_base < FAR_BASE {
+            let slot = (q_base - PACKED_BASE) >> 2u;
+            let a = arena_page[slot * 3u];
+            let b = arena_page[slot * 3u + 1u];
+            let c = arena_page[slot * 3u + 2u];
+            if (c.y & 0x80000000u) == 0u {
+                emit_packed_terrain_quad(vec3<u32>(a.x, a.y, b.x), vec3<u32>(b.y, c.x, c.y), origin, v_out);
+            } else {
+                let spill_base = slot + a.x;
+                for (var k = 0u; k < 4u; k++) {
+                    terrain_mesh_out.vertices[v_out + k] = to_wire(corner_vertex(arena_vertex(spill_base + k), origin));
+                }
+            }
+        } else {
+            for (var k = 0u; k < 4u; k++) {
+                let s = section_corner(q_base + k);
+                terrain_mesh_out.vertices[v_out + k] = to_wire(corner_vertex(s.c, origin));
+            }
+        }
+
+        terrain_mesh_out.primitives[p_out].indices = vec3<u32>(v_out, v_out + 1u, v_out + 2u);
+        terrain_mesh_out.primitives[p_out + 1u].indices = vec3<u32>(v_out, v_out + 2u, v_out + 3u);
     }
 }
