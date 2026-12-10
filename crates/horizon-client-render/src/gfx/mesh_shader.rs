@@ -357,6 +357,7 @@ pub fn task_dispatch_chunks(
 #[derive(Default)]
 struct PageTable {
     sections: std::collections::BTreeMap<u32, Vec<GpuMeshlet>>,
+    resident_count: usize,
     staging: Vec<GpuMeshlet>,
     visible_staging: Vec<GpuMeshlet>,
     visible_cutout: Vec<GpuMeshlet>,
@@ -394,8 +395,13 @@ impl MeshletTable {
         }
         let rev = self.alloc_revision();
         let relocated: Vec<GpuMeshlet> = meshlets.iter().map(|m| m.to_gpu(solid_base)).collect();
+        let new_len = relocated.len();
         let entry = self.pages.entry(page).or_default();
-        entry.sections.insert(solid_base, relocated);
+        let old_len = entry
+            .sections
+            .insert(solid_base, relocated)
+            .map_or(0, |v| v.len());
+        entry.resident_count = entry.resident_count - old_len + new_len;
         entry.dirty = true;
         entry.revision = rev;
     }
@@ -403,8 +409,9 @@ impl MeshletTable {
     /// Removes the section at `(page, solid_base)` from the table.
     pub fn remove_section(&mut self, page: u32, solid_base: u32) {
         let removed = if let Some(entry) = self.pages.get_mut(&page)
-            && entry.sections.remove(&solid_base).is_some()
+            && let Some(old) = entry.sections.remove(&solid_base)
         {
+            entry.resident_count -= old.len();
             Some(entry.sections.is_empty())
         } else {
             None
@@ -442,6 +449,8 @@ impl MeshletTable {
         let Some(mut list) = from_entry.sections.remove(&from_solid_base) else {
             return;
         };
+        let moved_len = list.len();
+        from_entry.resident_count -= moved_len;
         let from_empty = from_entry.sections.is_empty();
         if from_empty {
             self.pages.remove(&from_page);
@@ -460,7 +469,11 @@ impl MeshletTable {
         }
         let to_rev = self.alloc_revision();
         let to_entry = self.pages.entry(to_page).or_default();
-        to_entry.sections.insert(to_solid_base, list);
+        let replaced_len = to_entry
+            .sections
+            .insert(to_solid_base, list)
+            .map_or(0, |v| v.len());
+        to_entry.resident_count = to_entry.resident_count - replaced_len + moved_len;
         to_entry.dirty = true;
         to_entry.revision = to_rev;
     }
@@ -468,6 +481,11 @@ impl MeshletTable {
     /// Retires staging data for an empty or freed arena `page`.
     pub fn retire_page(&mut self, page: u32) {
         self.pages.remove(&page);
+    }
+
+    /// Retires any pages for which `live(page)` returns `false`.
+    pub fn trim(&mut self, live: impl Fn(u32) -> bool) {
+        self.pages.retain(|&page, _| live(page));
     }
 
     /// Returns the current revision of `page` when non-empty.
@@ -508,13 +526,9 @@ impl MeshletTable {
 
     /// Returns the number of meshlets staged or pending on `page`.
     pub fn page_count(&self, page: u32) -> u32 {
-        self.pages.get(&page).map_or(0, |entry| {
-            if entry.dirty {
-                entry.sections.values().map(|v| v.len() as u32).sum()
-            } else {
-                entry.staging.len() as u32
-            }
-        })
+        self.pages
+            .get(&page)
+            .map_or(0, |entry| entry.resident_count as u32)
     }
 }
 
@@ -596,14 +610,28 @@ pub(in crate::gfx) struct MeshSectionStore {
     finalize_pipeline: wgpu::ComputePipeline,
     scratch_pages: Vec<u32>,
     scratch_dispatches: Vec<(u32, u32)>,
+    active_pages: Vec<u32>,
 }
 
 #[allow(dead_code)]
 impl MeshSectionStore {
+    fn mark_active_page(&mut self, page: u32) {
+        if let Err(pos) = self.active_pages.binary_search(&page) {
+            self.active_pages.insert(pos, page);
+        }
+    }
+
+    fn unmark_active_page(&mut self, page: u32) {
+        if let Ok(pos) = self.active_pages.binary_search(&page) {
+            self.active_pages.remove(pos);
+        }
+    }
+
     fn invalidate_page_passes(&mut self, page: u32) {
         if let Some(pg) = self.gpu_pages.get_mut(&page) {
             pg.prepared_passes = [const { None }; PASS_SLOTS as usize];
         }
+        self.unmark_active_page(page);
     }
 
     /// Registers or replaces a section's meshlets at `(page, solid_base)`.
@@ -638,20 +666,14 @@ impl MeshSectionStore {
     pub fn retire_page(&mut self, page: u32) {
         self.table.retire_page(page);
         self.gpu_pages.remove(&page);
+        self.unmark_active_page(page);
     }
 
     /// Retires any pages for which `live(page)` returns `false`, freeing their `PageGpu` buffers.
     pub fn trim(&mut self, live: impl Fn(u32) -> bool) {
-        let dead: Vec<u32> = self
-            .gpu_pages
-            .keys()
-            .chain(self.table.pages.keys())
-            .copied()
-            .filter(|&page| !live(page))
-            .collect();
-        for page in dead {
-            self.retire_page(page);
-        }
+        self.gpu_pages.retain(|&page, _| live(page));
+        self.table.trim(&live);
+        self.active_pages.retain(|&page| live(page));
     }
 
     /// Whether `page` currently retains allocated GPU buffers in this store.
@@ -663,6 +685,7 @@ impl MeshSectionStore {
     pub fn clear(&mut self) {
         self.table.clear();
         self.gpu_pages.clear();
+        self.active_pages.clear();
     }
 
     /// Forgets staged resident/active meshlet upload revisions and prepared pass handles after a
@@ -675,6 +698,7 @@ impl MeshSectionStore {
             pg.uploaded_full_layout = false;
             pg.prepared_passes = [const { None }; PASS_SLOTS as usize];
         }
+        self.active_pages.clear();
     }
 
     /// Returns the `@group(2)` bind group layout managed by this store.
@@ -810,12 +834,14 @@ impl MeshSectionStore {
                         pg.indirect = indirect.expect("indirect allocated with uniform");
                         pg.uniform_slots = uniform_slots;
                     }
-                    pg.bind_group = create_page_bind_group(
-                        device,
-                        &self.bind_group_layout,
-                        &pg.storage,
-                        &pg.uniform,
-                    );
+                    if needs_storage_alloc || needs_uniform_alloc {
+                        pg.bind_group = create_page_bind_group(
+                            device,
+                            &self.bind_group_layout,
+                            &pg.storage,
+                            &pg.uniform,
+                        );
+                    }
                     pg.cull_bind_group = create_cull_bind_group(
                         device,
                         &self.cull_bind_group_layout,
@@ -914,6 +940,9 @@ impl MeshSectionStore {
             revision,
             chunks: PreparedChunks::from_vec(chunks),
         });
+        if pass_slot == PASS_OPAQUE || pass_slot == PASS_CUTOUT {
+            self.mark_active_page(page);
+        }
         count
     }
 
@@ -956,8 +985,11 @@ impl MeshSectionStore {
         let skip_facing = u32::from(no_eye);
         let max_wg = self.max_task_workgroups.max(1);
         let mut dispatches = 0usize;
-        let pages: Vec<u32> = self.table.pages.keys().copied().collect();
-        for page in pages {
+        let mut pages = std::mem::take(&mut self.scratch_pages);
+        pages.clear();
+        pages.extend(self.table.pages.keys().copied());
+        self.active_pages.clear();
+        for &page in &pages {
             let (revision, opaque_count, cutout_count, total_count) = {
                 let entry = self
                     .table
@@ -1041,7 +1073,9 @@ impl MeshSectionStore {
             prepare_range(PASS_OPAQUE, 0, opaque_count, opaque_count);
             prepare_range(PASS_CUTOUT, opaque_count, cutout_count, total_count);
             pg.prepared_passes[PASS_ALL as usize] = None;
+            self.active_pages.push(page);
         }
+        self.scratch_pages = pages;
         dispatches
     }
 
@@ -1064,6 +1098,7 @@ impl MeshSectionStore {
         pages.clear();
         pages.extend(self.table.pages.keys().copied());
         self.scratch_dispatches.clear();
+        self.active_pages.clear();
 
         for &page in &pages {
             if flat.page_group(page).is_none() {
@@ -1072,8 +1107,7 @@ impl MeshSectionStore {
             }
             let (revision, resident_count) = {
                 let entry = self.table.pages.get(&page).expect("page exists in table");
-                let count: usize = entry.sections.values().map(|v| v.len()).sum();
-                (entry.revision, count)
+                (entry.revision, entry.resident_count)
             };
             if resident_count == 0 {
                 self.invalidate_page_passes(page);
@@ -1172,6 +1206,7 @@ impl MeshSectionStore {
             }
             pg.prepared_passes[PASS_ALL as usize] = None;
             self.scratch_dispatches.push((page, res_count));
+            self.active_pages.push(page);
         }
         self.scratch_pages = pages;
 
@@ -1241,6 +1276,11 @@ impl MeshSectionStore {
     /// Currently staged [`GpuMeshlet`] descriptors on `page`.
     pub fn staged_page(&self, page: u32) -> &[GpuMeshlet] {
         self.table.staged_page(page)
+    }
+
+    /// Sorted list of arena pages with prepared meshlet draws this frame.
+    pub fn active_pages(&self) -> &[u32] {
+        &self.active_pages
     }
 }
 
@@ -1363,6 +1403,7 @@ pub(in crate::gfx) fn new_store(device: &wgpu::Device) -> Option<MeshSectionStor
         finalize_pipeline,
         scratch_pages: Vec::new(),
         scratch_dispatches: Vec::new(),
+        active_pages: Vec::new(),
     })
 }
 
@@ -1719,16 +1760,8 @@ impl MeshTerrain {
     }
 
     /// Sorted list of arena pages with prepared meshlet draws this frame.
-    pub fn active_pages(&self) -> Vec<u32> {
-        self.store
-            .gpu_pages
-            .keys()
-            .copied()
-            .filter(|&page| {
-                self.store.page_draws(page, PASS_OPAQUE).next().is_some()
-                    || self.store.page_draws(page, PASS_CUTOUT).next().is_some()
-            })
-            .collect()
+    pub fn active_pages(&self) -> &[u32] {
+        self.store.active_pages()
     }
 
     /// Records the opaque then cutout hardware mesh passes across all prepared arena pages
@@ -4364,5 +4397,75 @@ mod tests {
 
         // After a successful submission, revision stays cached so steady-state skips re-upload.
         assert_eq!(store.gpu_pages[&0].resident_uploaded_revision, rev2);
+    }
+
+    #[test]
+    fn meshlet_table_incremental_resident_count_and_trim_match_exact_sum() {
+        let mut table = MeshletTable::new();
+        let make = |n: usize| -> Vec<MeshletDesc> {
+            (0..n)
+                .map(|i| MeshletDesc::new(i as u32 * 4, 4, 0, 0, 0, [0, 0, 0, 4, 4, 4]))
+                .collect()
+        };
+        let assert_exact = |table: &MeshletTable| {
+            for (&page, entry) in &table.pages {
+                let exact: usize = entry.sections.values().map(Vec::len).sum();
+                assert_eq!(
+                    entry.resident_count, exact,
+                    "page {page} resident_count diverged from exact section sum"
+                );
+                assert_eq!(table.page_count(page), exact as u32);
+            }
+        };
+
+        // Insert across multiple pages and sections.
+        table.insert_section(0, 100, &make(3));
+        table.insert_section(0, 200, &make(5));
+        table.insert_section(2, 300, &make(4));
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 8);
+        assert_eq!(table.page_count(2), 4);
+
+        // Replace existing section with smaller and larger counts.
+        table.insert_section(0, 100, &make(1));
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 6);
+        table.insert_section(0, 100, &make(7));
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 12);
+
+        // Relocate within same page and across pages (including overwriting an existing slot).
+        table.relocate_section(0, 200, 0, 250);
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 12);
+        table.relocate_section(0, 250, 2, 400);
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 7);
+        assert_eq!(table.page_count(2), 9);
+        table.relocate_section(0, 100, 2, 300);
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 0);
+        assert_eq!(table.page_count(2), 12);
+
+        // Insert empty removes the section.
+        table.insert_section(2, 300, &[]);
+        assert_exact(&table);
+        assert_eq!(table.page_count(2), 5);
+
+        // Trim retires dead pages cleanly.
+        table.insert_section(5, 10, &make(2));
+        table.insert_section(9, 20, &make(3));
+        assert_exact(&table);
+        table.trim(|p| p == 5);
+        assert_exact(&table);
+        assert_eq!(table.pages.keys().copied().collect::<Vec<_>>(), vec![5]);
+        assert_eq!(table.page_count(2), 0);
+        assert_eq!(table.page_count(5), 2);
+        assert_eq!(table.page_count(9), 0);
+
+        // Clear drops everything.
+        table.clear();
+        assert!(table.pages.is_empty());
+        assert_eq!(table.page_count(5), 0);
     }
 }

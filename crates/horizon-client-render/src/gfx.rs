@@ -1816,8 +1816,6 @@ pub struct Renderer {
     visbuf: Option<visbuffer::Visbuffer>,
     /// Hardware task+mesh solid terrain (`mesh_shader`, `HORIZON_MESH_SHADER=1`).
     mesh_terrain: Option<surface_setup::mesh_shader::MeshTerrain>,
-    /// Reusable per-frame scratch of `(page, solid_base, fading)` for visible Phase 1 mesh sections.
-    mesh_visible_scratch: Vec<(u32, u32, bool)>,
     /// `flat` draws this frame's sections (off: the per-section draws).
     flat_on: bool,
     /// Occlusion culling of solid section draws, where the GPU's instance
@@ -1937,6 +1935,7 @@ pub struct Renderer {
     celestial_after_solid_globals: wgpu::Buffer,
     celestial_after_solid_group: wgpu::BindGroup,
     celestial_buffer: wgpu::Buffer,
+    celestial_scratch: Vec<Vertex>,
     mod_celestial: Option<mod_celestial::Layer>,
     end_sky: end_sky::EndSky,
     stars: stars::Stars,
@@ -2245,6 +2244,8 @@ pub struct Renderer {
     pub separate_ao: bool,
     /// Shader-pack terrain pages used by post processing, retained between frames.
     pack_pages: Vec<pack_post::TerrainPage>,
+    /// Cached shader-pack geometry-stage index bind group, keyed by `(flat.indices, layout)`.
+    pack_geometry_indices: Option<(wgpu::Buffer, wgpu::BindGroupLayout, wgpu::BindGroup)>,
     /// Camera-relative selection outline vertices, retained between frames.
     outline_edges_scratch: Vec<[f32; 6]>,
     /// Selection outline line vertices, retained between frames.
@@ -5171,7 +5172,6 @@ impl Renderer {
             flat,
             visbuf,
             mesh_terrain,
-            mesh_visible_scratch: Vec::new(),
             sky,
             sky_base,
             sky_base_after_solid,
@@ -5236,6 +5236,7 @@ impl Renderer {
             celestial_after_solid_globals,
             celestial_after_solid_group,
             celestial_buffer,
+            celestial_scratch: Vec::new(),
             mod_celestial,
             end_sky: end_sky::EndSky::default(),
             stars,
@@ -5406,6 +5407,7 @@ impl Renderer {
             pack_terrain_flat: false,
             separate_ao: false,
             pack_pages: Vec::new(),
+            pack_geometry_indices: None,
             outline_edges_scratch: Vec::new(),
             outline_lines_scratch: Vec::new(),
             debug_lines_scratch: Vec::new(),
@@ -9901,7 +9903,6 @@ impl Renderer {
             && shadow_view.is_none()
             && self.lods.is_empty()
             && !self.own_timing.as_ref().is_some_and(|t| t.counters_frame());
-        self.mesh_visible_scratch.clear();
         self.phase2_draws.clear();
         self.phase2_pages.clear();
         self.solid_runs.clear();
@@ -9944,18 +9945,15 @@ impl Renderer {
             }
             let first_phase = cull.as_ref().is_none_or(|c| c.first(v.slot));
             if mesh_frame && first_phase {
-                if s.solid > 0 {
-                    let fading = fade_code(s, &v.key) != 0;
-                    self.mesh_visible_scratch
-                        .push((s.page, s.solid_base(), fading));
-                    if let Some(c) = &mut cull {
-                        c.drawn(
-                            i,
-                            v.slot,
-                            s.solid * 6,
-                            cull::section_box(self.sections.bounds(v.slot)),
-                        );
-                    }
+                if s.solid > 0
+                    && let Some(c) = &mut cull
+                {
+                    c.drawn(
+                        i,
+                        v.slot,
+                        s.solid * 6,
+                        cull::section_box(self.sections.bounds(v.slot)),
+                    );
                 }
                 continue;
             }
@@ -11097,12 +11095,14 @@ impl Renderer {
             self.end_sky.prepare(&self.device, frame.end_sky_sprite);
         }
         if celestial_vertices > 0 {
-            self.uploads.buffer(
-                &mut encoder,
-                &self.celestial_buffer,
-                0,
-                &native_pack::celestial_bytes(pack_tilt, frame, celestial_vertices),
+            let bytes = native_pack::celestial_bytes(
+                pack_tilt,
+                frame,
+                celestial_vertices,
+                &mut self.celestial_scratch,
             );
+            self.uploads
+                .buffer(&mut encoder, &self.celestial_buffer, 0, bytes);
         }
         if defer_sky && (celestial_vertices > 0 || frame.end_sky) {
             let sky_celestial_globals = Globals {
@@ -11823,7 +11823,7 @@ impl Renderer {
                 vis.fit_pages(
                     &self.device,
                     [depth.width(), depth.height()],
-                    &mesh_terrain.active_pages(),
+                    mesh_terrain.active_pages(),
                 )
             } else {
                 vis.fit(&self.device, [depth.width(), depth.height()], flat)
@@ -12088,7 +12088,7 @@ impl Renderer {
                         }
                     }
                     let vis = self.visbuf.as_mut().expect("a visibility buffer frame");
-                    if let Some(pages) = &mesh_pages {
+                    if let Some(pages) = mesh_pages {
                         vis.resolve_pages(
                             &self.device,
                             &mut encoder,
@@ -13326,6 +13326,7 @@ impl Renderer {
                 );
             }
             let pages = &self.pack_pages;
+            let mut geometry_indices = self.pack_geometry_indices.take();
             let mut terrain =
                 |rp: &mut wgpu::RenderPass<'_>,
                  list: pack_post::TerrainList,
@@ -13379,16 +13380,26 @@ impl Renderer {
                             };
                             match geometry {
                                 Some((instances, layout)) => {
-                                    let indices =
-                                        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                                            label: Some("Shader pack geometry indices"),
-                                            layout,
-                                            entries: &[wgpu::BindGroupEntry {
-                                                binding: 0,
-                                                resource: flat.indices.as_entire_binding(),
-                                            }],
+                                    let cached = geometry_indices
+                                        .take()
+                                        .filter(|(buf, cached_layout, _)| {
+                                            buf == &flat.indices && cached_layout == layout
+                                        })
+                                        .unwrap_or_else(|| {
+                                            let group = self.device.create_bind_group(
+                                                &wgpu::BindGroupDescriptor {
+                                                    label: Some("Shader pack geometry indices"),
+                                                    layout,
+                                                    entries: &[wgpu::BindGroupEntry {
+                                                        binding: 0,
+                                                        resource: flat.indices.as_entire_binding(),
+                                                    }],
+                                                },
+                                            );
+                                            (flat.indices.clone(), layout.clone(), group)
                                         });
-                                    rp.set_bind_group(5, &indices, &[]);
+                                    rp.set_bind_group(5, &cached.2, &[]);
+                                    geometry_indices = Some(cached);
                                     let vertices =
                                         flat_vertices(&self.arena, self.translucent_arena.as_ref());
                                     flat.draw_geometry(rp, calls, vertices, page, instances);
@@ -13446,6 +13457,7 @@ impl Renderer {
             // Keep the capacity, not the buffers: a page the arena frees must not stay alive
             // here until the next shader-pack frame (or forever once the pack is off).
             self.pack_pages.clear();
+            self.pack_geometry_indices = geometry_indices;
             self.pack_post = Some((dimension, Some(post)));
             // No room for what the pack draws into (#13624): it kept nothing that failed, and
             // makes it on the next frame.
