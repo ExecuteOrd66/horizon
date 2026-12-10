@@ -7863,6 +7863,7 @@ impl Renderer {
         self.pack_loading = None;
         self.native_pack_loader.cancel();
         self.pack_post = None;
+        self.pack_geometry_indices = None;
         self.replace_executor(None);
         self.separate_ao = false;
     }

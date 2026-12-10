@@ -758,7 +758,9 @@ impl Flat {
         self.phase2_group = None;
         self.free_ids.clear();
         self.next_id = 0;
-        self.by_source_scratch.clear();
+        for (_, list) in &mut self.by_source_scratch {
+            list.clear();
+        }
         self.block_ids_scratch.clear();
     }
     /// Takes over `from`'s block tables and section ids, with the arenas they describe
@@ -1978,6 +1980,28 @@ mod tests {
             assert_eq!(list.capacity(), cap);
             assert_eq!(list.as_ptr(), ptr);
         }
+        // Multi-source plan with reused scratch matches a fresh scratch in calls, ranges, and segments.
+        let (mut multi_calls, mut multi_ranges, mut multi_segments, mut multi_by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let multi_fresh = plan(
+            &draws,
+            &pages,
+            2,
+            solid,
+            [draws.len(); MARKS],
+            [draws.len(), 0, solid],
+            0..0,
+            4,
+            |page, _| page,
+            &mut multi_calls,
+            &mut multi_ranges,
+            &mut multi_segments,
+            &mut multi_by_source,
+        );
+        assert_eq!(second, multi_fresh);
+        assert_eq!(calls, multi_calls);
+        assert_eq!(ranges, multi_ranges);
+        assert_eq!(segments, multi_segments);
 
         // Frame with only solid Quads must skip empty cached buckets without emitting empty segments.
         let solid_only_plan = plan(

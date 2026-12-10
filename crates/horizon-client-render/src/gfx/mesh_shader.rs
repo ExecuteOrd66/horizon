@@ -627,6 +627,18 @@ impl MeshSectionStore {
         }
     }
 
+    fn sync_active_page(&mut self, page: u32) {
+        let active = self.gpu_pages.get(&page).is_some_and(|pg| {
+            pg.prepared_passes[PASS_OPAQUE as usize].is_some()
+                || pg.prepared_passes[PASS_CUTOUT as usize].is_some()
+        });
+        if active {
+            self.mark_active_page(page);
+        } else {
+            self.unmark_active_page(page);
+        }
+    }
+
     fn invalidate_page_passes(&mut self, page: u32) {
         if let Some(pg) = self.gpu_pages.get_mut(&page) {
             pg.prepared_passes = [const { None }; PASS_SLOTS as usize];
@@ -940,9 +952,7 @@ impl MeshSectionStore {
             revision,
             chunks: PreparedChunks::from_vec(chunks),
         });
-        if pass_slot == PASS_OPAQUE || pass_slot == PASS_CUTOUT {
-            self.mark_active_page(page);
-        }
+        self.sync_active_page(page);
         count
     }
 
@@ -1649,6 +1659,7 @@ impl MeshTerrain {
         std::mem::swap(&mut self.store.table, &mut from.store.table);
         std::mem::swap(&mut self.store.gpu_pages, &mut from.store.gpu_pages);
         for store in [&mut self.store, &mut from.store] {
+            store.active_pages.clear();
             for pg in store.gpu_pages.values_mut() {
                 pg.bind_group = create_page_bind_group(
                     device,
