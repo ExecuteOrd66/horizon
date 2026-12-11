@@ -797,7 +797,7 @@ fn description(
         }
         (Item::Horizon(H::TerrainPipeline), _) => match s.horizon.terrain_pipeline {
             TerrainPipelineMode::Auto => {
-                "Auto: benchmarks MDI, Flat and Mesh Shaders on your GPU. Next start."
+                "Auto: benchmarks MDI, Flat, and Mesh Shaders (when supported) on your GPU. Next start."
             }
             TerrainPipelineMode::Mdi => {
                 "Standard per-section multi-draw indirect terrain pipeline. Next start."
@@ -1067,6 +1067,9 @@ impl H {
                     TerrainPipelineMode::Auto => {
                         crate::graphics::mesh_pipeline_auto_pick().auto_label()
                     }
+                    TerrainPipelineMode::Flat if !crate::graphics::flat_pipeline_offered() => {
+                        TerrainPipelineMode::Mdi.label()
+                    }
                     TerrainPipelineMode::Mesh
                         if crate::graphics::mesh_pipeline_offer().reason().is_some() =>
                     {
@@ -1222,9 +1225,15 @@ impl H {
             }
             H::TerrainPipeline => {
                 let mesh_offered = crate::graphics::mesh_pipeline_offer().reason().is_none();
+                let flat_offered = crate::graphics::flat_pipeline_offered();
+                let displayed = match g.terrain_pipeline {
+                    TerrainPipelineMode::Mesh if !mesh_offered => TerrainPipelineMode::Mdi,
+                    TerrainPipelineMode::Flat if !flat_offered => TerrainPipelineMode::Mdi,
+                    other => other,
+                };
                 g.terrain_pipeline = step(
-                    TerrainPipelineMode::choices(mesh_offered),
-                    g.terrain_pipeline,
+                    TerrainPipelineMode::choices(mesh_offered, flat_offered),
+                    displayed,
                     back,
                 );
             }
@@ -1449,6 +1458,7 @@ impl Item {
                         | H::ShadowCache
                         | H::RayTracing
                         | H::GraphicsApi
+                        | H::TerrainPipeline
                         | H::TranslucentBatching
                 )
                 | Item::Vanilla(
@@ -3248,19 +3258,37 @@ mod tests {
     #[test]
     fn terrain_pipeline_setting_reflects_offer_and_autotune_pick() {
         use crate::graphics::{
-            MeshPipelineAutoPick, MeshPipelineOffer, offer_mesh_pipeline,
+            MeshPipelineAutoPick, MeshPipelineOffer, offer_flat_pipeline, offer_mesh_pipeline,
             set_mesh_pipeline_auto_pick,
         };
 
         let mut s = Settings::default();
+        s.horizon.preset = Preset::Balanced;
         let item = Item::Horizon(H::TerrainPipeline);
 
         // Even without mesh shaders, Auto/MDI/Flat remain available (Mesh falls back to MDI label).
         offer_mesh_pipeline(MeshPipelineOffer::Unsupported);
+        offer_flat_pipeline(true);
         set_mesh_pipeline_auto_pick(MeshPipelineAutoPick::Unknown);
         assert!(item.blocked(&s, &NONE).is_none());
         s.horizon.terrain_pipeline = TerrainPipelineMode::Mesh;
         assert_eq!(item.label(&s, &NONE).plain(), "Terrain Pipeline: MDI");
+        // Cycling from an unavailable saved Mesh choice starts from the displayed MDI value.
+        item.cycle(&mut s, false, [854, 480], &NONE);
+        assert_eq!(s.horizon.terrain_pipeline, TerrainPipelineMode::Flat);
+        assert_eq!(s.horizon.preset, Preset::Balanced);
+        s.horizon.terrain_pipeline = TerrainPipelineMode::Mesh;
+        item.cycle(&mut s, true, [854, 480], &NONE);
+        assert_eq!(s.horizon.terrain_pipeline, TerrainPipelineMode::Auto);
+        assert_eq!(s.horizon.preset, Preset::Balanced);
+        // When Flat is also unavailable, saved Flat displays MDI and cycles only Auto <-> MDI.
+        offer_flat_pipeline(false);
+        s.horizon.terrain_pipeline = TerrainPipelineMode::Flat;
+        assert_eq!(item.label(&s, &NONE).plain(), "Terrain Pipeline: MDI");
+        item.cycle(&mut s, false, [854, 480], &NONE);
+        assert_eq!(s.horizon.terrain_pipeline, TerrainPipelineMode::Auto);
+        offer_flat_pipeline(true);
+
         s.horizon.terrain_pipeline = TerrainPipelineMode::Auto;
         set_mesh_pipeline_auto_pick(MeshPipelineAutoPick::Flat);
         assert_eq!(
@@ -3307,6 +3335,7 @@ mod tests {
 
         // Restore clean global state.
         offer_mesh_pipeline(MeshPipelineOffer::Unsupported);
+        offer_flat_pipeline(true);
         set_mesh_pipeline_auto_pick(MeshPipelineAutoPick::Unknown);
     }
 }

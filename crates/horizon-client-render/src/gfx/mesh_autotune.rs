@@ -612,6 +612,7 @@ pub(in crate::gfx) fn resolve_mesh_tune(
     group1: &wgpu::BindGroupLayout,
     mdi_pipeline: Option<&wgpu::RenderPipeline>,
     flat_pipeline: Option<&wgpu::RenderPipeline>,
+    multi_draw: bool,
     cull: Option<&mut crate::gfx::cull::Cull>,
     color_cfg: (wgpu::TextureFormat, bool),
     sprite_constants: &[(&str, f64)],
@@ -759,6 +760,7 @@ pub(in crate::gfx) fn resolve_mesh_tune(
         group1,
         mdi_pipeline,
         flat_pipeline,
+        multi_draw,
         cull,
         color_cfg,
         sprite_constants,
@@ -818,23 +820,36 @@ pub(in crate::gfx) fn resolve_mesh_tune(
             fmt_ns(best_mesh.map(|b| b.median_gpu_ns)),
             summary.join(", ")
         );
-        let profile = TuneProfile {
-            version: PROFILE_VERSION,
-            device_key: key,
-            adapter_name: info.name.clone(),
-            winner,
-            recommended_backend,
-            mdi_baseline_ns: report.mdi_baseline_ns,
-            flat_baseline_ns: report.flat_baseline_ns,
-            hiz_on_ns: report.hiz_on_ns,
-            hiz_off_ns: report.hiz_off_ns,
-            calibration_ms,
-            candidates: report.candidates.clone(),
-        };
-        if let Err(err) = save_cached_profile(cache_path, &profile) {
+        let comparison_complete = (!mesh_enabled || best_mesh.is_some())
+            && (mdi_pipeline.is_none() || report.mdi_baseline_ns.is_some())
+            && (flat_pipeline.is_none() || report.flat_baseline_ns.is_some());
+        if comparison_complete {
+            let profile = TuneProfile {
+                version: PROFILE_VERSION,
+                device_key: key,
+                adapter_name: info.name.clone(),
+                winner,
+                recommended_backend,
+                mdi_baseline_ns: report.mdi_baseline_ns,
+                flat_baseline_ns: report.flat_baseline_ns,
+                hiz_on_ns: report.hiz_on_ns,
+                hiz_off_ns: report.hiz_off_ns,
+                calibration_ms,
+                candidates: report.candidates.clone(),
+            };
+            if let Err(err) = save_cached_profile(cache_path, &profile) {
+                log::warn!(
+                    "Horizon terrain autotune: failed to save profile cache to {}: {err}",
+                    cache_path.display()
+                );
+            }
+        } else {
             log::warn!(
-                "Horizon terrain autotune: failed to save profile cache to {}: {err}",
-                cache_path.display()
+                "Horizon terrain autotune: skipping cache save because calibration was incomplete \
+                 (mesh_enabled={mesh_enabled}, mesh={}, mdi={}, flat={})",
+                best_mesh.is_some(),
+                report.mdi_baseline_ns.is_some(),
+                report.flat_baseline_ns.is_some(),
             );
         }
         Some(TuneOutcome {
@@ -967,6 +982,7 @@ pub(in crate::gfx) fn benchmark_candidates(
     group1: &wgpu::BindGroupLayout,
     mdi_pipeline: Option<&wgpu::RenderPipeline>,
     flat_pipeline: Option<&wgpu::RenderPipeline>,
+    multi_draw: bool,
     cull: Option<&mut crate::gfx::cull::Cull>,
     (color_format, linear_light): (wgpu::TextureFormat, bool),
     sprite_constants: &[(&str, f64)],
@@ -1563,7 +1579,7 @@ pub(in crate::gfx) fn benchmark_candidates(
                 }
             }
         }
-        if best_pipeline.as_ref().is_none_or(|(_, ns, _)| ns0 < *ns) {
+        if best_pipeline.as_ref().is_none_or(|(_, ns, _)| ns0 <= *ns) {
             best_pipeline = Some((cfg0, ns0, pipe0));
         }
     }
@@ -1588,9 +1604,7 @@ pub(in crate::gfx) fn benchmark_candidates(
         queue.write_buffer(&sec_index_buf, 0, bytemuck::cast_slice(&sec_indices));
         let sec_index_count = sec_indices.len() as u32;
         let packed_base = crate::mesher::packed::PACKED_BASE;
-        let mdi_features =
-            wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | wgpu::Features::INDIRECT_FIRST_INSTANCE;
-        let indirect_buf = device.features().contains(mdi_features).then(|| {
+        let indirect_buf = multi_draw.then(|| {
             let args: Vec<[u32; 5]> = (0..SECTIONS as u32)
                 .map(|sec| {
                     let base_v = packed_base + sec * (QUADS_PER_SECTION as u32) * 4;
@@ -2651,6 +2665,9 @@ mod tests {
             crate::gfx::cull::DepthTest::Compute,
         );
 
+        let multi_draw = device
+            .features()
+            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
         let first = resolve_mesh_tune(
             &device,
             &queue,
@@ -2659,6 +2676,7 @@ mod tests {
             &g1,
             Some(&mdi_pipeline),
             Some(&flat_pipeline),
+            multi_draw,
             cull.as_mut(),
             (color_format, false),
             sprite_consts,
@@ -2720,6 +2738,7 @@ mod tests {
             &g1,
             Some(&mdi_pipeline),
             Some(&flat_pipeline),
+            multi_draw,
             cull.as_mut(),
             (color_format, false),
             sprite_consts,
@@ -2852,6 +2871,9 @@ mod tests {
             &[],
         );
 
+        let multi_draw = device
+            .features()
+            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
         let first = resolve_mesh_tune(
             &device,
             &queue,
@@ -2860,6 +2882,7 @@ mod tests {
             &g1,
             Some(&mdi_pipeline),
             Some(&flat_pipeline),
+            multi_draw,
             None,
             (color_format, false),
             sprite_consts,
@@ -2897,6 +2920,7 @@ mod tests {
             &g1,
             Some(&mdi_pipeline),
             Some(&flat_pipeline),
+            multi_draw,
             None,
             (color_format, false),
             sprite_consts,

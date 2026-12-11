@@ -810,11 +810,16 @@ impl TerrainPipelineMode {
     pub const ALL: [Self; 4] = [Self::Auto, Self::Mdi, Self::Flat, Self::Mesh];
     /// Choices offered on adapters without hardware mesh shaders (still supports Auto MDI vs Flat).
     pub const WITHOUT_MESH: [Self; 3] = [Self::Auto, Self::Mdi, Self::Flat];
-    pub fn choices(mesh_offered: bool) -> &'static [Self] {
-        if mesh_offered {
-            &Self::ALL
-        } else {
-            &Self::WITHOUT_MESH
+    /// Choices offered on adapters with mesh shaders but without Flat storage-buffer support.
+    pub const WITHOUT_FLAT: [Self; 3] = [Self::Auto, Self::Mdi, Self::Mesh];
+    /// Choices offered when neither Flat nor hardware mesh shaders are supported.
+    pub const ONLY_AUTO_MDI: [Self; 2] = [Self::Auto, Self::Mdi];
+    pub fn choices(mesh_offered: bool, flat_offered: bool) -> &'static [Self] {
+        match (mesh_offered, flat_offered) {
+            (true, true) => &Self::ALL,
+            (false, true) => &Self::WITHOUT_MESH,
+            (true, false) => &Self::WITHOUT_FLAT,
+            (false, false) => &Self::ONLY_AUTO_MDI,
         }
     }
     pub fn name(self) -> &'static str {
@@ -870,6 +875,15 @@ pub fn mesh_pipeline_offer() -> MeshPipelineOffer {
         2 => MeshPipelineOffer::Offered,
         _ => MeshPipelineOffer::Unsupported,
     }
+}
+
+static FLAT_PIPELINE_OFFERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+pub fn offer_flat_pipeline(offered: bool) {
+    FLAT_PIPELINE_OFFERED.store(offered, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn flat_pipeline_offered() -> bool {
+    FLAT_PIPELINE_OFFERED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Backend selected by the on-device terrain autotuner for `TerrainPipelineMode::Auto`,

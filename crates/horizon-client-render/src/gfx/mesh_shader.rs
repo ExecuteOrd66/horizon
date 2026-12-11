@@ -173,11 +173,13 @@ pub(in crate::gfx) fn resolve_with(
     var: Option<&std::ffi::OsStr>,
     setting: crate::graphics::TerrainPipelineMode,
 ) -> Switch {
-    match var.and_then(|v| v.to_str()).map(str::trim) {
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("mesh") => Switch::On,
-        Some(v) if v.eq_ignore_ascii_case("auto") => Switch::Auto,
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("mdi") => Switch::Off,
-        Some(_) => Switch::Off,
+    match var {
+        Some(raw) => match raw.to_str().map(str::trim) {
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("mesh") => Switch::On,
+            Some(v) if v.eq_ignore_ascii_case("auto") => Switch::Auto,
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("mdi") => Switch::Off,
+            _ => Switch::Off,
+        },
         None => match setting {
             crate::graphics::TerrainPipelineMode::Mesh => Switch::On,
             crate::graphics::TerrainPipelineMode::Auto => Switch::Auto,
@@ -1737,6 +1739,7 @@ impl MeshTerrain {
         group1: &wgpu::BindGroupLayout,
         mdi_pipeline: Option<&wgpu::RenderPipeline>,
         flat_pipeline: Option<&wgpu::RenderPipeline>,
+        multi_draw: bool,
         mut cull: Option<&mut crate::gfx::cull::Cull>,
         color_cfg: (wgpu::TextureFormat, bool),
         sprite_constants: &[(&str, f64)],
@@ -1755,6 +1758,7 @@ impl MeshTerrain {
             group1,
             mdi_pipeline,
             flat_pipeline,
+            multi_draw,
             cull.as_deref_mut(),
             color_cfg,
             sprite_constants,
@@ -1763,7 +1767,6 @@ impl MeshTerrain {
         ) else {
             return (None, None);
         };
-        crate::graphics::set_mesh_pipeline_auto_pick(outcome.recommended_backend.auto_pick());
         if !on(device) {
             return (None, Some(outcome.recommended_backend));
         }
@@ -2457,7 +2460,7 @@ mod tests {
 
         let g0_layout = group0_layout(&device);
         let g1_layout = group1_layout(&device);
-        let mut terrain = MeshTerrain::new(
+        let mut terrain = MeshTerrain::new_with_config(
             &device,
             &g0_layout,
             &g1_layout,
@@ -2465,6 +2468,7 @@ mod tests {
             (color_format, false),
             &[("SPRITE_ARRAYS", 1.0), ("SPRITE_SPLIT", 2048.0)],
             false,
+            MeshShaderConfig::default().with_hiz(true),
         )
         .expect("MeshTerrain initialized");
         assert!(terrain.uses_hiz());
