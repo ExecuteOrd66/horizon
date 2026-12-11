@@ -179,3 +179,4 @@ horizon_client::game::prediction::close  #21543
 horizon_client::game::prediction::entity_near  #21543
 horizon_client::game::prediction::excused  #21543
 horizon_client::game::prediction::player_near  #21543
+horizon_client_render::gfx::Renderer::mesh_visible_scratch  kind=field  #11045
