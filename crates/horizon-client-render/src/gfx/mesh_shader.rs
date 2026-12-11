@@ -1017,7 +1017,7 @@ impl MeshSectionStore {
         no_eye: bool,
         occlude: bool,
         timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
-    ) -> usize {
+    ) -> Option<usize> {
         let teleported = is_teleport(self.last_camera, camera);
         self.last_camera = Some(camera);
         let retest_phase = self.frame_counter & 7;
@@ -1051,8 +1051,10 @@ impl MeshSectionStore {
 
             let needed_slices = (resident_count * max_slices_per).max(128);
             if !self.ensure_page_buffers(device, page, resident_count.max(64), needed_slices) {
-                self.invalidate_page(page);
-                continue;
+                self.scratch_dispatches.clear();
+                self.active_pages.clear();
+                self.scratch_pages = pages;
+                return None;
             }
 
             let needs_resident_upload = self
@@ -1170,7 +1172,7 @@ impl MeshSectionStore {
             }
         }
 
-        self.active_pages.len() * 2
+        Some(self.active_pages.len() * 2)
     }
 
     /// Runs Phase 2 conservative reversed-Z Hi-Z occlusion testing on queued candidates,
@@ -1774,7 +1776,7 @@ impl MeshTerrain {
         no_eye: bool,
         occlude: bool,
         timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
-    ) -> usize {
+    ) -> Option<usize> {
         self.store.prepare_gpu_cull_pages(
             device,
             uploads,
@@ -2459,7 +2461,7 @@ mod tests {
         let cam = glam::DVec3::ZERO;
         for _ in 0..9 {
             let mut enc = device.create_command_encoder(&Default::default());
-            terrain.store.prepare_gpu_cull_pages(
+            let calls = terrain.store.prepare_gpu_cull_pages(
                 &device,
                 &mut uploads,
                 &mut enc,
@@ -2472,6 +2474,7 @@ mod tests {
                 true,
                 None,
             );
+            assert_eq!(calls, Some(2));
             {
                 let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Phase 1 color"),
@@ -2561,7 +2564,7 @@ mod tests {
 
         // Verify color output is solid RED (near wall) and visbuffer IDs with @per_primitive match!
         let mut enc = device.create_command_encoder(&Default::default());
-        terrain.store.prepare_gpu_cull_pages(
+        let calls = terrain.store.prepare_gpu_cull_pages(
             &device,
             &mut uploads,
             &mut enc,
@@ -2574,6 +2577,7 @@ mod tests {
             false,
             None,
         );
+        assert_eq!(calls, Some(2));
         {
             let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Visbuffer ID pass"),
@@ -3374,7 +3378,11 @@ mod tests {
                     false,
                     None,
                 );
-                assert_eq!(active, 4, "2 active pages * 2 passes (opaque + cutout)");
+                assert_eq!(
+                    active,
+                    Some(4),
+                    "2 active pages * 2 passes (opaque + cutout)"
+                );
                 assert_eq!(
                     terrain.active_pages(),
                     &[0, 1],
