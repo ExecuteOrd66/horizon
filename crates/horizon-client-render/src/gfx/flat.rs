@@ -1783,7 +1783,8 @@ mod tests {
     #[test]
     fn mirror_plan_copies_phase_2_whole_after_the_list() {
         let (draws, pages, solid) = sample();
-        let (mut calls, mut ranges, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut calls, mut ranges, mut segments, mut by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let plan = plan(
             &draws,
             &pages,
@@ -1797,6 +1798,7 @@ mod tests {
             &mut calls,
             &mut ranges,
             &mut segments,
+            &mut by_source,
         );
         let (planned_calls, planned_segments) = (calls.clone(), segments.len());
         let first = ranges.len();
