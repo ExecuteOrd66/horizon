@@ -506,30 +506,34 @@ impl Game<'_> {
         };
         host.hub.teams.clone_from(&self.score.board.teams);
         let view = horizon_client::lan::scoreboard::View::of(&self.score.board);
-        host.hub.guests.update_all(|g| {
-            if !g.placed {
-                return;
-            }
-            let packets = if !g.scoreboard_synced {
-                g.scoreboard_synced = true;
-                view.initial_packets()
-            } else if g.scoreboard != view {
-                g.scoreboard.changes(&view)
-            } else {
-                return;
-            };
-            if g.sent_sidebar_claims_slot
-                && packets.iter().any(
-                    |packet| matches!(packet, Clientbound::SetDisplayObjective(d) if d.slot == 1),
-                )
-            {
-                g.sent_sidebar_claims_slot = false;
-            }
-            if !packets.is_empty() {
-                g.send_all(&packets);
-            }
-            g.scoreboard = view.clone();
-        });
+        host.hub.guests.update_where(
+            // The rows the closure below would leave as they are are not edited.
+            |g| g.placed && (!g.scoreboard_synced || g.scoreboard != view),
+            |g| {
+                if !g.placed {
+                    return;
+                }
+                let packets = if !g.scoreboard_synced {
+                    g.scoreboard_synced = true;
+                    view.initial_packets()
+                } else if g.scoreboard != view {
+                    g.scoreboard.changes(&view)
+                } else {
+                    return;
+                };
+                if g.sent_sidebar_claims_slot
+                    && packets.iter().any(
+                        |packet| matches!(packet, Clientbound::SetDisplayObjective(d) if d.slot == 1),
+                    )
+                {
+                    g.sent_sidebar_claims_slot = false;
+                }
+                if !packets.is_empty() {
+                    g.send_all(&packets);
+                }
+                g.scoreboard = view.clone();
+            },
+        );
     }
     /// `ServerPlayer.doTick` score updates and the statistic criteria.
     pub(super) fn tick_scoreboard(&mut self) {
@@ -1003,6 +1007,13 @@ impl Game<'_> {
             self.store_skin(location, rgba);
         }
         self.client_hooks_frame();
+    }
+    /// What `draw_tab_list` does for the world's skins, on a frame that
+    /// doesn't draw the tab list layer.
+    pub(super) fn skins_frame_without_tab_list(&mut self) {
+        self.flush_skin_slots();
+        self.update_remote_skins();
+        self.publish_tab_object_skins();
     }
     /// `Hud.extractTabList`: the player list while the player-list key is
     /// held. A local world shows it with a joined LAN guest or a `list`

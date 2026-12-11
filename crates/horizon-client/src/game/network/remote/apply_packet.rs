@@ -76,6 +76,9 @@ impl Game<'_> {
                 // replaces ServerReconfigScreen.
                 if let Some(r) = self.remote.as_mut() {
                     r.reconfiguring = None;
+                    r.abilities = None;
+                    r.last_input = 0;
+                    r.was_sprinting = false;
                     r.attachments.clear();
                     r.viewed.clear();
                     // A new ClientPacketListener owns a fresh clock manager.
@@ -181,6 +184,8 @@ impl Game<'_> {
                         r.own_on_fire = false;
                         r.own_pose = None;
                         r.local_entity_silent = false;
+                        r.last_input = 0;
+                        r.was_sprinting = false;
                     }
                 }
                 // handleRespawn compares the levels' keys: a mod's level is
@@ -371,9 +376,18 @@ impl Game<'_> {
                     // ClientLevel.addEntity: an id it holds already is removed
                     // and added again, after the player.
                     r.ticked_before_player.remove(&(p.id as u32));
-                    // A new entity looks its PlayerInfo up afresh.
-                    r.level_player_textures.remove(&p.id);
+                    // A new entity looks its PlayerInfo up afresh, taking a
+                    // snapshot right away so same-frame PlayerInfoRemove (NPCs)
+                    // does not drop its skin before rendering.
                     if kind == "minecraft:player" {
+                        match r.skin_textures.get(&p.uuid) {
+                            Some(textures) => {
+                                r.level_player_textures.insert(p.id, textures.clone());
+                            }
+                            None => {
+                                r.level_player_textures.remove(&p.id);
+                            }
+                        }
                         r.level_players.insert(p.id, p.uuid);
                         // ClientLevel.addEntity: a player entity whose
                         // PlayerInfo the client holds is a seen player.
@@ -388,6 +402,7 @@ impl Game<'_> {
                     } else {
                         r.level_players.remove(&p.id);
                         r.level_player_names.remove(&p.id);
+                        r.level_player_textures.remove(&p.id);
                     }
                 }
                 // Entity.getTeam: a mob is on a team by its UUID, a player by
@@ -1507,7 +1522,9 @@ impl Game<'_> {
                     let stack = self.to_stack(item);
                     self.set_menu_slot(p.container, slot as i32, stack);
                 }
-                self.carried = self.to_stack(&p.carried);
+                if p.container == self.remote_menu().0 {
+                    self.carried = self.to_stack(&p.carried);
+                }
                 self.remote_synced();
             }
             C::ContainerSetSlot(p) => {

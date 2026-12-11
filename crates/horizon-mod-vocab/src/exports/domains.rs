@@ -5,6 +5,7 @@ pub mod command;
 pub mod content;
 pub mod entity;
 pub mod item;
+pub mod permission;
 pub mod runtime;
 pub mod text;
 pub mod wire;
@@ -23,13 +24,14 @@ pub use item::types::*;
 pub(crate) use runtime::TEST_MODS;
 pub use runtime::{Flow, ModEntry, Mods, subscribed_by};
 pub(crate) use runtime::{
-    entered, entered_parts, entered_with_id, install, listened, mark_mod, mod_index_on, mods,
-    set_mod_enabled,
+    entered, entered_owned_with_id, entered_parts, entered_with_id, install, listened, mark_mod,
+    mod_index_on, mods, set_mod_enabled,
 };
 pub use world::types::*;
 #[doc(hidden)]
 pub(crate) mod built;
 
+pub(crate) use command::owners::command_owner;
 pub(crate) use content::registry_keys::effect_owner;
 pub(crate) use runtime::{listening, receives_cancelled};
 pub(crate) use world::phase::contain_listener_refusal;

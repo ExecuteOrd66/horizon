@@ -1,7 +1,10 @@
 //! A remote player: connection, position, chunk and entity views, and the
 //! player state (inventory, health, game mode) that the host's gameplay code
 //! operates on when it acts for them.
-use super::prediction::record::{Change, Record};
+use super::prediction::{
+    MoveBoundary,
+    record::{Change, Record, Worn},
+};
 use super::{Joined, PlayerSender, entity::Tracker};
 use crate::{
     items::ItemStack,
@@ -172,8 +175,31 @@ impl InboxItem {
     }
 }
 
+/// A committed move still waiting for the guest body tick. The exact endpoints let an
+/// anticheat correction retain the part of the queue that ends at its trusted position.
+pub struct GuestMove {
+    pub from: [f64; 3],
+    pub to: [f64; 3],
+    pub on_ground: bool,
+    pub rests_on_ground: bool,
+    pub boundary: Option<MoveBoundary>,
+}
+
+impl GuestMove {
+    pub fn delta(&self) -> [f64; 3] {
+        std::array::from_fn(|axis| self.to[axis] - self.from[axis])
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MoveOrigin {
+    pub(super) boundary: Option<MoveBoundary>,
+    pub(super) teleport: i32,
+    pub(super) rests_on_ground: bool,
+}
+
 pub struct Guest {
-    /// Identity generation and journal binding travel with the actual player record.
+    /// Identity generation and journal binding
     pub residency: crate::join_seq::residency::member::Member,
     pub kind: GuestKind,
     pub conn: u32,
@@ -374,8 +400,16 @@ pub struct Guest {
     pub client_sprinting: bool,
     /// The movement prediction's replay of the client's own moves (only while it runs).
     pub replay: Option<Box<super::prediction::Replay>>,
-    /// What the server sent this tick that changes how the client moves (only while it records).
-    pub changes: std::sync::Mutex<Vec<Change>>,
+    /// A Riptide trident the client raised, as its last use packet told, and a launch its
+    /// release may have made (`lan::prediction::launch`): what the replay excuses of it.
+    pub riptide_charge: Option<super::prediction::launch::Charge>,
+    pub riptide_launch: Option<super::prediction::launch::Told>,
+    /// The hand of the client's last item use the hub heard (ServerboundUseItemPacket; true for
+    /// the off hand), until it let go: another item in that hand stops it on the client.
+    pub heard_use: Option<bool>,
+    /// What the server sent this tick that changes how the client moves, each with what it left
+    /// the client with (only while it records).
+    pub changes: std::sync::Mutex<Vec<(Change, Option<Worn>)>>,
     /// The pings sent to it that its client has not answered (`player_pong` hears only those).
     pub pings: std::sync::Mutex<super::ping_ledger::PingLedger>,
     /// It accepted a move since the last entity range checks
@@ -458,6 +492,12 @@ pub struct Guest {
     pub equipment_cache: super::equipment_cache::EquipmentCache,
     pub selected: usize,
     pub carried: Option<ItemStack>,
+    /// The inventory was full when quarantine prevented dropping this cursor.
+    pub retained_cursor: bool,
+    /// Held inputs from closed menus waiting for an empty inventory slot.
+    pub retained_inputs: Vec<ItemStack>,
+    pub provenance_print: u64,
+    pub provenance_observation: Option<std::sync::Arc<()>>,
     /// The inventory menu's crafting grid (2x2) and its result
     /// (`InventoryMenu.craftSlots`, `resultSlots`), which the game computes.
     pub craft_grid: [Option<ItemStack>; 4],
@@ -545,11 +585,12 @@ pub struct Guest {
     pub inbox: VecDeque<InboxItem>,
     pub joined_tick: u64,
     pub ticks: u64,
-    /// The moves accepted since the game last looked (movement, on ground),
-    /// for ServerPlayer.doCheckFallDamage.
-    pub moves: Vec<([f64; 3], bool)>,
+    /// The moves accepted since the game last looked, for ServerPlayer.doCheckFallDamage.
+    pub moves: Vec<GuestMove>,
     /// Whether the guest was on the ground before the first of `moves`.
     pub moves_from_ground: bool,
+    pub(super) moves_origin: MoveOrigin,
+    pub(super) movement_boundary: Option<(MoveBoundary, [f64; 3])>,
     /// `ServerPlayer.lastKnownClientMovement`: the last move accepted from
     /// their client, zero after a client tick without one.
     pub known_movement: [f64; 3],
@@ -605,6 +646,10 @@ pub struct Guest {
     /// Root command names the mods took out of this player's command tree
     /// (`native_player_commands_sent`); their tree is sent without them.
     pub hidden_commands: Vec<String>,
+    /// Command paths a permission node refuses this player (`native_player_commands_sent`'s
+    /// gated usages): the path's executable end is left out of their tree, and a branch with
+    /// nothing else under it with it. Each path is the node names from the root.
+    pub hidden_command_paths: Vec<Vec<String>>,
     /// `Player.getAbilities`: set from the game mode when it changes, and
     /// written by server mods. Saved with the player.
     pub abilities: super::abilities::PlayerAbilities,
@@ -889,6 +934,9 @@ impl Guest {
             record: None,
             client_sprinting: false,
             replay: None,
+            riptide_charge: None,
+            riptide_launch: None,
+            heard_use: None,
             changes: Default::default(),
             pings: Default::default(),
             moved: false,
@@ -926,6 +974,10 @@ impl Guest {
             equipment_cache: Default::default(),
             selected: 0,
             carried: None,
+            retained_cursor: false,
+            retained_inputs: Vec::new(),
+            provenance_print: 0,
+            provenance_observation: None,
             craft_grid: Default::default(),
             craft_result: None,
             ender_items: vec![None; 27],
@@ -968,6 +1020,8 @@ impl Guest {
             ticks: 0,
             moves: Vec::new(),
             moves_from_ground: false,
+            moves_origin: MoveOrigin::default(),
+            movement_boundary: None,
             known_movement: [0.0; 3],
             dead: false,
             death_canceled: false,
@@ -986,6 +1040,7 @@ impl Guest {
             released: false,
             transfer_unresolved: Vec::new(),
             hidden_commands: Vec::new(),
+            hidden_command_paths: Vec::new(),
             abilities: Default::default(),
             dimension: "minecraft:overworld".into(),
             menu: None,
@@ -1109,6 +1164,11 @@ impl Guest {
             // Entity.DATA_SHARED_FLAGS_ID: its sprinting bit (0x08).
             C::SetEntityData(p) if own(p.id) => match p.values.iter().find(|v| v.0 == 0) {
                 Some(&(_, _, horizon_protocol::entity_data::Value::Byte(flags))) => {
+                    // Its gliding bit (0x80) is a change of its own.
+                    self.changes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((Change::Gliding(flags < 0), None));
                     Change::Sprinting(flags & 0x08 != 0)
                 }
                 _ => return,
@@ -1119,12 +1179,30 @@ impl Guest {
             // The chest slot (InventoryMenu's slot 6): a glider.
             C::ContainerSetSlot(p) if p.container == 0 && p.slot == 6 => Change::Abilities,
             C::ContainerSetContent(p) if p.container == 0 => Change::Abilities,
+            // What the server sends after a teleport, the client takes where it put it.
+            C::PlayerPosition(_) => Change::Teleport,
             _ => return,
+        };
+        // As the packet has them: the body's attributes were just sent from, and the effects are
+        // the ones the packet is one of (the body's flags follow on the player's next turn).
+        let worn = match change {
+            Change::Attributes { .. } => self
+                .motion
+                .as_ref()
+                .map(|m| Worn::Attributes(Box::new(m.attributes.clone()))),
+            Change::Effects => Some(Worn::Effects(crate::effects::StatusFlags {
+                protection: self
+                    .motion
+                    .as_ref()
+                    .map_or_else(Vec::new, |m| m.status.protection.clone()),
+                ..self.effects.status()
+            })),
+            _ => None,
         };
         self.changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(change);
+            .push((change, worn));
     }
     /// `Entity.stopRiding`: out of the vehicle it rode.
     pub fn stop_riding(&mut self) {
@@ -1153,6 +1231,7 @@ impl Guest {
     }
     /// A new player at `at` (`ChunkMap.addEntity`; the tickets start there).
     pub fn place(&mut self, at: [f64; 3]) {
+        self.movement_boundary = None;
         (
             self.position,
             self.previous_position,

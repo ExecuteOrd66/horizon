@@ -1926,9 +1926,15 @@ impl Game<'_> {
             lines.push((text, u32::MAX));
         }
         details.start("minecraft:attribute_modifiers", lines.len());
-        let shown = display.shows("minecraft:attribute_modifiers");
-        let (modifier_lines, added) =
-            self.stack_attribute_tooltip(stack, shown, nested, advanced, creative, mod_callbacks);
+        let modifiers_shown = display.shows("minecraft:attribute_modifiers");
+        let (modifier_lines, added) = self.stack_attribute_tooltip(
+            stack,
+            modifiers_shown,
+            nested,
+            advanced,
+            creative,
+            mod_callbacks,
+        );
         for (text, c) in modifier_lines {
             push(&mut lines, text, c);
         }
@@ -2518,6 +2524,11 @@ impl Game<'_> {
         &mut self,
         pos: (i32, i32, i32),
     ) -> horizon_client::Result<()> {
+        if matches!(self.world.block_entities.get(&pos), Some(BlockEntity::Brewing(b))
+            if b.items.iter().flatten().any(|stack| self.quarantine_holds(stack)))
+        {
+            return Ok(());
+        }
         let fuel = self.brewing_fuel_remainder(pos);
         let Some(BlockEntity::Brewing(b)) = self.world.block_entities.get_mut(&pos) else {
             return Ok(());

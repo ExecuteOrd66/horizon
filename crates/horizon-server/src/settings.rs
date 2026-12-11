@@ -275,9 +275,8 @@ pub fn changeable_remotely(key: &str) -> bool {
     }
     let (section, field) = key.split_once('.').unwrap_or((key, ""));
     !matches!(section, "engine" | "panel" | "api" | "discord")
-        // Files the game writes player text to, or reads its word list from.
-        && !(matches!(section, "chat_filter" | "anticheat")
-            && matches!(field, "log" | "words_file" | "strikes"))
+        // Files the game writes to.
+        && !(matches!(section, "anticheat" | "antidupe") && matches!(field, "log" | "strikes"))
         && !(section == "properties"
             && (field.starts_with("rcon.")
                 || field.starts_with("management-server-")
@@ -313,11 +312,10 @@ mod tests {
             " properties.enable-rcon",
             "properties. rcon.password",
             "panel\n.allow_public",
-            "chat_filter.log",
-            "chat_filter.words_file",
             "anticheat.log",
             "anticheat.strikes",
             "anticheat.strikes=",
+            "antidupe.log",
             "engine.path=x",
             "properties.rcon.password=",
         ] {
@@ -325,8 +323,8 @@ mod tests {
         }
         assert!(changeable_remotely("world.difficulty"));
         assert!(changeable_remotely("properties.motd"));
-        assert!(changeable_remotely("chat_filter.enabled"));
         assert!(changeable_remotely("anticheat.alerts"));
+        assert!(changeable_remotely("antidupe.alerts"));
     }
 
     #[test]

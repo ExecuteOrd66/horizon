@@ -3037,6 +3037,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-antidupe"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "horizon-core",
+ "log",
+ "serde",
+ "sha2",
+ "toml 1.1.8+spec-1.1.0",
+]
+
+[[package]]
 name = "horizon-assets"
 version = "0.1.0"
 dependencies = [
@@ -3055,16 +3067,6 @@ dependencies = [
  "horizon-system",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "horizon-chat-filter"
-version = "0.1.0"
-dependencies = [
- "horizon-server-files",
- "serde",
- "serde_json",
- "toml 1.1.8+spec-1.1.0",
 ]
 
 [[package]]
@@ -3087,6 +3089,7 @@ dependencies = [
  "png 0.18.1",
  "serde",
  "serde_json",
+ "sha1",
  "ureq",
 ]
 
@@ -3436,7 +3439,7 @@ version = "0.1.0"
 dependencies = [
  "dunce",
  "horizon-anticheat",
- "horizon-chat-filter",
+ "horizon-antidupe",
  "horizon-core",
  "horizon-platform",
  "horizon-server-files",
@@ -3507,6 +3510,7 @@ dependencies = [
  "flate2",
  "horizon-assets",
  "horizon-core",
+ "horizon-mod-api-macros",
  "horizon-threads",
  "indexmap",
  "libm",
