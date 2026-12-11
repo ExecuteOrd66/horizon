@@ -911,7 +911,9 @@ impl Cull {
     /// Metal and DirectX 12 when compute + `R32Float` storage + depth texture
     /// reads are supported; otherwise raster fallback (`Early` on Vulkan/GL with
     /// early depth tests, `InShader` on Metal/DX12/Adreno). All paths require
-    /// `INDIRECT_FIRST_INSTANCE` for phase 2's indirect draws.
+    /// `INDIRECT_FIRST_INSTANCE` for phase 2's indirect draws. Compute stays the
+    /// default where it runs: `Early`'s conservative triangle can cover no pixel
+    /// centre on a tiny split-screen target, losing visible terrain there.
     pub fn supported(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<DepthTest> {
         if !device
             .features()
@@ -2515,5 +2517,33 @@ struct Rect {
             (seen_tiles.capacity(), seen_tiles.as_ptr()),
             (tile_cap, tile_ptr)
         );
+    }
+
+    #[test]
+    fn supported_prefers_compute_hiz_over_hardware_early_depth() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        let features = (adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE)
+            | Cull::features(&adapter);
+        if !features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
+            eprintln!("skipped: adapter lacks INDIRECT_FIRST_INSTANCE");
+            return;
+        }
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: features,
+                ..Default::default()
+            }))
+            .expect("GPU test device creation failed");
+        // Compute stays the default wherever it runs, even on an adapter whose
+        // raster path would be `Early`: that path can miss every pixel centre of
+        // a tiny split-screen target and lose visible terrain.
+        if compute_hiz_supported(&adapter, &device) {
+            assert_eq!(Cull::supported(&adapter, &device), Some(DepthTest::Compute));
+        } else if Cull::supported_raster(&adapter, &device) == Some(DepthTest::Early) {
+            assert_eq!(Cull::supported(&adapter, &device), Some(DepthTest::Early));
+        }
     }
 }
