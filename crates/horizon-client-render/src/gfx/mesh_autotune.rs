@@ -9,16 +9,21 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Shared wall-clock deadline for optional startup calibration (submissions + readbacks).
+const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Environment variable overriding autotuner behavior:
 /// - unset / `"auto"`: load cached profile or calibrate on cache miss
 /// - `"default"`: skip calibration and use analytical default
 /// - `"rebench"`: ignore cached profile, recalibrate, and overwrite cache
-/// - `"<slice_quads>,<wg_size>,<cull|nocull>"`: force a specific config (e.g. `"8,32,cull"`)
+/// - `"<slice_quads>,<wg_size>,<cull|nocull>"`: force a specific config (e.g. `"8,16,cull"` or
+///   `"16,32,nocull"`; requires `slice_quads <= wg_size <= 2 * slice_quads`)
 pub const TUNE_ENV_VAR: &str = "HORIZON_MESH_TUNE";
 
 /// Bump whenever mesh shader WGSL or autotuner parameter semantics change so stale
@@ -42,7 +47,7 @@ const MESH_OUTPUT_HEADER_BYTES: u32 = 16;
 pub struct MeshTuneConfig {
     /// Quads emitted per mesh workgroup (`8`, `16`, or `32`).
     pub slice_quads: u32,
-    /// Mesh workgroup size (`32` or `64`, aligned to hardware wave/warp width, `>= slice_quads`).
+    /// Mesh workgroup size (`16`, `32`, or `64`, with `slice_quads <= workgroup_size <= 2 * slice_quads`).
     pub workgroup_size: u32,
     /// Enable `@builtin(cull_primitive)` conservative frustum/backface/sub-pixel culling.
     pub primitive_cull: bool,
@@ -53,13 +58,14 @@ impl Default for MeshTuneConfig {
         Self {
             slice_quads: 16,
             workgroup_size: 32,
-            primitive_cull: true,
+            primitive_cull: false,
         }
     }
 }
 
 impl MeshTuneConfig {
-    /// Creates a wave-aligned config for `slice_quads` (`8`, `16`, or `32`).
+    /// Creates a wave-aligned config for `slice_quads` (`8`, `16`, or `32`) with primitive
+    /// culling disabled until measured beneficial or explicitly requested.
     pub const fn new(slice_quads: u32) -> Self {
         let (sq, wg) = if slice_quads <= 8 {
             (8, 16)
@@ -71,7 +77,7 @@ impl MeshTuneConfig {
         Self {
             slice_quads: sq,
             workgroup_size: wg,
-            primitive_cull: true,
+            primitive_cull: false,
         }
     }
 
@@ -128,7 +134,7 @@ impl MeshTuneConfig {
             + MESH_OUTPUT_HEADER_BYTES
     }
 
-    /// Short display tag (e.g. `8x32+cull`).
+    /// Short display tag (e.g. `8x16+cull`).
     pub fn tag(self) -> String {
         format!(
             "{}x{}+{}",
@@ -200,7 +206,8 @@ impl TuneDirective {
                     }
                     log::warn!(
                         "Horizon mesh autotune: ignoring invalid {TUNE_ENV_VAR}={val:?} \
-                         (expected auto|default|rebench|<8|16|32>,<32|64>,<cull|nocull>)"
+                         (expected auto|default|rebench|<8|16|32>,<16|32|64>,<cull|nocull> \
+                         with slice_quads <= wg_size <= 2 * slice_quads)"
                     );
                 }
             }
@@ -283,20 +290,54 @@ pub fn load_cached_profile(path: &Path, expected_key: &str) -> Option<TuneProfil
     Some(profile)
 }
 
-/// Atomically writes `profile` to `path` via `<path>.new` -> `sync_all` -> `rename`.
+/// Atomically writes `profile` to `path` via an exclusively created sibling temp file ->
+/// `sync_all` -> `rename`, removing the staging file if any step fails so concurrent readers
+/// never observe a partial profile.
 pub fn save_cached_profile(path: &Path, profile: &TuneProfile) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.new");
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mesh-shader-tune.json");
+    let pid = std::process::id();
     let data = serde_json::to_vec_pretty(profile)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    {
-        let mut file = File::create(&tmp)?;
+
+    let (tmp_path, mut file) = {
+        let mut attempts = 0u32;
+        loop {
+            let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (candidate, f),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempts < 64 => {
+                    attempts += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    };
+
+    let result = (|| -> std::io::Result<()> {
         file.write_all(&data)?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    fs::rename(&tmp, path)
+    result
 }
 
 /// Returns `true` if `cfg` satisfies all hardware mesh-shader limits in `limits`.
@@ -320,41 +361,42 @@ pub fn config_fits_limits(cfg: MeshTuneConfig, limits: &wgpu::Limits) -> bool {
     max_dim_inv == 0 || cfg.workgroup_size <= max_dim_inv
 }
 
-/// Analytically prunes the parameter space against `limits` and `info`, returning 1..=6
-/// high-occupancy candidates ordered by expected hardware efficiency.
+/// Analytically prunes the parameter space against `limits` and `info`, returning 0..=6
+/// high-occupancy candidates ordered by expected hardware efficiency (with `nocull` first so
+/// unmeasured analytical fallbacks keep primitive culling disabled).
 pub fn prune_candidates(limits: &wgpu::Limits, info: &wgpu::AdapterInfo) -> Vec<MeshTuneConfig> {
     let prefer_wave64 = info.subgroup_min_size >= 64;
     let is_amd = info.vendor == 0x1002;
 
     // Priority-ordered candidate grid covering slice_quads in {8, 16, 32},
     // workgroup_size in {16, 32, 64} (with slice_quads <= workgroup_size <= max_primitives),
-    // and primitive_cull in {true, false}.
+    // and primitive_cull in {false, true}.
     let raw_grid: &[MeshTuneConfig] = if prefer_wave64 {
         &[
-            MeshTuneConfig::with_params(32, 64, true),
             MeshTuneConfig::with_params(32, 64, false),
-            MeshTuneConfig::with_params(16, 32, true),
+            MeshTuneConfig::with_params(32, 64, true),
             MeshTuneConfig::with_params(16, 32, false),
-            MeshTuneConfig::with_params(8, 16, true),
+            MeshTuneConfig::with_params(16, 32, true),
             MeshTuneConfig::with_params(8, 16, false),
+            MeshTuneConfig::with_params(8, 16, true),
         ]
     } else if is_amd {
         // AMD RDNA2 (Vulkan 26.11.2) NGG mesh shaders require max_primitives >= 32 (slice_quads >= 16)
         // under large indirect dispatches; keep slice_quads=8 for non-AMD GPUs.
         &[
-            MeshTuneConfig::with_params(16, 16, true),
             MeshTuneConfig::with_params(16, 16, false),
-            MeshTuneConfig::with_params(16, 32, true),
+            MeshTuneConfig::with_params(16, 16, true),
             MeshTuneConfig::with_params(16, 32, false),
+            MeshTuneConfig::with_params(16, 32, true),
             MeshTuneConfig::with_params(32, 32, true),
             MeshTuneConfig::with_params(32, 64, false),
         ]
     } else {
         &[
-            MeshTuneConfig::with_params(16, 32, true),
             MeshTuneConfig::with_params(16, 32, false),
-            MeshTuneConfig::with_params(8, 16, true),
+            MeshTuneConfig::with_params(16, 32, true),
             MeshTuneConfig::with_params(8, 16, false),
+            MeshTuneConfig::with_params(8, 16, true),
             MeshTuneConfig::with_params(32, 32, true),
             MeshTuneConfig::with_params(32, 64, false),
         ]
@@ -369,19 +411,44 @@ pub fn prune_candidates(limits: &wgpu::Limits, info: &wgpu::AdapterInfo) -> Vec<
             }
         }
     }
-    if out.is_empty() {
-        // Ultra-conservative fallback if limits were zeroed/minimal in a mock.
-        out.push(MeshTuneConfig::with_params(8, 16, true));
-    }
     out
 }
 
 /// Analytical default when benchmarking is skipped or `TIMESTAMP_QUERY` is unavailable.
-pub fn analytical_default(limits: &wgpu::Limits, info: &wgpu::AdapterInfo) -> MeshTuneConfig {
-    prune_candidates(limits, info)
-        .into_iter()
-        .next()
-        .unwrap_or_default()
+/// Always prefers a compatible `nocull` tuple so primitive culling is enabled only when
+/// measured faster or explicitly requested. Returns `None` if no tuple fits `limits`.
+pub fn analytical_default(
+    limits: &wgpu::Limits,
+    info: &wgpu::AdapterInfo,
+) -> Option<MeshTuneConfig> {
+    let candidates = prune_candidates(limits, info);
+    candidates
+        .iter()
+        .copied()
+        .find(|cfg| !cfg.primitive_cull)
+        .or_else(|| candidates.into_iter().next())
+}
+
+/// Validates a forced override against `limits`, falling back to [`analytical_default`] when
+/// the override exceeds the opened device's limits (or `None` if no tuple fits).
+fn resolve_forced_config(
+    cfg: MeshTuneConfig,
+    limits: &wgpu::Limits,
+    info: &wgpu::AdapterInfo,
+) -> Option<(MeshTuneConfig, &'static str)> {
+    if config_fits_limits(cfg, limits) {
+        return Some((cfg, "env-override"));
+    }
+    log::warn!(
+        "Horizon mesh autotune: forced config {} via {TUNE_ENV_VAR} exceeds device limits \
+         (max_verts={}, max_prims={}, max_lds={}, max_wg={}); falling back to checked default",
+        cfg.tag(),
+        limits.max_mesh_output_vertices,
+        limits.max_mesh_output_primitives,
+        limits.max_compute_workgroup_storage_size,
+        limits.max_mesh_invocations_per_workgroup,
+    );
+    analytical_default(limits, info).map(|fallback| (fallback, "env-override-fallback"))
 }
 
 /// Result of resolving the active [`MeshTuneConfig`] at renderer startup.
@@ -395,10 +462,14 @@ pub struct TuneOutcome {
 }
 
 /// Resolves the best [`MeshTuneConfig`] for `device`:
-/// 1. Honors `HORIZON_MESH_TUNE` (`default`, `rebench`, or explicit override).
+/// 1. Honors `HORIZON_MESH_TUNE` (`default`, `rebench`, or explicit override checked against
+///    device limits).
 /// 2. Checks the atomic profile cache under `cache_path`.
 /// 3. On cache miss (and when `TIMESTAMP_QUERY` is enabled on `device`), runs the
 ///    synthetic multi-distance packed meshlet micro-benchmark and persists the winner.
+///
+/// Returns `None` if no valid mesh-shader tuple fits the opened device's limits.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::gfx) fn resolve_mesh_tune(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -409,33 +480,46 @@ pub(in crate::gfx) fn resolve_mesh_tune(
     sprite_constants: &[(&str, f64)],
     cache_path: &Path,
     directive: TuneDirective,
-) -> TuneOutcome {
+) -> Option<TuneOutcome> {
     let limits = device.limits();
     match directive {
         TuneDirective::Forced(cfg) => {
+            let Some((resolved, source)) = resolve_forced_config(cfg, &limits, info) else {
+                log::warn!(
+                    "Horizon mesh autotune: no mesh shader config fits opened device limits; \
+                     disabling mesh terrain backend"
+                );
+                return None;
+            };
             log::info!(
-                "Horizon mesh autotune: forced config {} via {TUNE_ENV_VAR}",
-                cfg.tag()
+                "Horizon mesh autotune: using config {} ({source})",
+                resolved.tag()
             );
-            return TuneOutcome {
-                config: cfg,
-                source: "env-override",
+            return Some(TuneOutcome {
+                config: resolved,
+                source,
                 calibration_ms: 0,
                 candidates: Vec::new(),
-            };
+            });
         }
         TuneDirective::DefaultOnly => {
-            let cfg = analytical_default(&limits, info);
+            let Some(cfg) = analytical_default(&limits, info) else {
+                log::warn!(
+                    "Horizon mesh autotune: no mesh shader config fits opened device limits; \
+                     disabling mesh terrain backend"
+                );
+                return None;
+            };
             log::info!(
                 "Horizon mesh autotune: using analytical default {} ({TUNE_ENV_VAR}=default)",
                 cfg.tag()
             );
-            return TuneOutcome {
+            return Some(TuneOutcome {
                 config: cfg,
                 source: "analytical-default",
                 calibration_ms: 0,
                 candidates: Vec::new(),
-            };
+            });
         }
         TuneDirective::Auto | TuneDirective::Rebench => {}
     }
@@ -453,27 +537,34 @@ pub(in crate::gfx) fn resolve_mesh_tune(
             info.backend,
             profile.calibration_ms
         );
-        return TuneOutcome {
+        return Some(TuneOutcome {
             config: profile.winner,
             source: "cache-hit",
             calibration_ms: profile.calibration_ms,
             candidates: profile.candidates,
-        };
+        });
     }
 
     let candidates = prune_candidates(&limits, info);
+    if candidates.is_empty() {
+        log::warn!(
+            "Horizon mesh autotune: no mesh shader config fits opened device limits; \
+             disabling mesh terrain backend"
+        );
+        return None;
+    }
     if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) || candidates.len() <= 1 {
-        let cfg = candidates.into_iter().next().unwrap_or_default();
+        let cfg = analytical_default(&limits, info)?;
         log::info!(
             "Horizon mesh autotune: TIMESTAMP_QUERY unavailable; using analytical default {}",
             cfg.tag()
         );
-        return TuneOutcome {
+        return Some(TuneOutcome {
             config: cfg,
             source: "no-timestamp-fallback",
             calibration_ms: 0,
             candidates: Vec::new(),
-        };
+        });
     }
 
     let t0 = Instant::now();
@@ -516,25 +607,42 @@ pub(in crate::gfx) fn resolve_mesh_tune(
                 cache_path.display()
             );
         }
-        TuneOutcome {
+        Some(TuneOutcome {
             config: best.config,
             source: "calibrated",
             calibration_ms,
             candidates: results,
-        }
+        })
     } else {
-        let cfg = analytical_default(&limits, info);
+        let cfg = analytical_default(&limits, info)?;
         log::warn!(
             "Horizon mesh autotune: calibration produced no valid timings; falling back to {}",
             cfg.tag()
         );
-        TuneOutcome {
+        Some(TuneOutcome {
             config: cfg,
             source: "calibration-fallback",
             calibration_ms,
             candidates: Vec::new(),
-        }
+        })
     }
+}
+
+/// Polls `device` until `submission` completes or `deadline` expires.
+fn poll_before_deadline(
+    device: &wgpu::Device,
+    submission: wgpu::SubmissionIndex,
+    deadline: Instant,
+) -> bool {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(remaining),
+        })
+        .is_ok()
 }
 
 /// Runs the on-device synthetic multi-distance packed meshlet micro-benchmark for each
@@ -682,10 +790,14 @@ pub(in crate::gfx) fn benchmark_candidates(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let sprite_view = sprite_tex.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(wgpu::TextureViewDimension::D2Array),
-        ..Default::default()
-    });
+    let sprite_views: Vec<wgpu::TextureView> = (0..crate::gfx::bound_sprite_arrays())
+        .map(|_| {
+            sprite_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        })
+        .collect();
     let light_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Mesh autotune lightmap"),
         size: wgpu::Extent3d {
@@ -718,64 +830,17 @@ pub(in crate::gfx) fn benchmark_candidates(
     let thresh_view = thresh_tex.create_view(&Default::default());
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
 
-    let group0_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Mesh autotune group 0"),
-        layout: group0,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&sprite_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&light_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::TextureView(&sprite_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(&sprite_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(&sprite_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::TextureView(&sprite_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 9,
-                resource: wgpu::BindingResource::TextureView(&sprite_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 10,
-                resource: wgpu::BindingResource::TextureView(&sprite_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 11,
-                resource: wgpu::BindingResource::TextureView(&sprite_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 12,
-                resource: wgpu::BindingResource::TextureView(&thresh_view),
-            },
-        ],
-    });
+    let group0_bg = crate::gfx::terrain_group(
+        device,
+        "Mesh autotune group 0",
+        group0,
+        &globals_buf,
+        &sprite_views,
+        &sampler,
+        &light_view,
+        &sampler,
+        &thresh_view,
+    );
 
     let group1_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Mesh autotune group 1"),
@@ -877,8 +942,16 @@ pub(in crate::gfx) fn benchmark_candidates(
 
     let mut timings = Vec::with_capacity(candidates.len());
     let mut clock_warmed = false;
+    let deadline = Instant::now() + CALIBRATION_TIMEOUT;
 
     for &cfg in candidates {
+        if Instant::now() >= deadline {
+            log::warn!(
+                "Horizon mesh autotune: calibration deadline ({}s) exceeded; falling back",
+                CALIBRATION_TIMEOUT.as_secs()
+            );
+            return Vec::new();
+        }
         let sq = cfg.slice_quads as usize;
         let total_slices = TOTAL_QUADS.div_ceil(sq);
         let mut slices: Vec<[u32; 4]> = Vec::with_capacity(total_slices);
@@ -998,8 +1071,15 @@ pub(in crate::gfx) fn benchmark_candidates(
             warmup_enc.resolve_query_set(&query_set, 0..2, &resolve_buf, 0);
             clock_warmed = true;
         }
-        queue.submit(Some(warmup_enc.finish()));
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let warmup_sub = queue.submit(Some(warmup_enc.finish()));
+        if !poll_before_deadline(device, warmup_sub, deadline) {
+            log::warn!(
+                "Horizon mesh autotune: warmup timed out for {} after {}s; falling back",
+                cfg.tag(),
+                CALIBRATION_TIMEOUT.as_secs()
+            );
+            return Vec::new();
+        }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Mesh autotune bench"),
@@ -1041,43 +1121,68 @@ pub(in crate::gfx) fn benchmark_candidates(
         }
         encoder.resolve_query_set(&query_set, 0..query_count, &resolve_buf, 0);
         encoder.copy_buffer_to_buffer(&resolve_buf, 0, &readback_buf, 0, query_bytes);
-        queue.submit(Some(encoder.finish()));
+        let timed_sub = queue.submit(Some(encoder.finish()));
 
         let slice = readback_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        if let Ok(Ok(())) = rx.recv() {
-            if let Ok(data) = slice.get_mapped_range() {
-                let raw: Vec<u64> = data
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u64::from_le_bytes)
-                    .collect();
-                drop(data);
-                let mut samples: Vec<u64> = (0..TIMED_ITERS)
-                    .filter_map(|i| {
-                        let s = raw.get(i * 2).copied()?;
-                        let e = raw.get(i * 2 + 1).copied()?;
-                        (e > s).then(|| ((e - s) as f64 * ts_period).round() as u64)
-                    })
-                    .collect();
-                if !samples.is_empty() {
-                    samples.sort_unstable();
-                    let median = samples[samples.len() / 2];
-                    timings.push(CandidateTiming {
-                        config: cfg,
-                        median_gpu_ns: median,
-                    });
+        if !poll_before_deadline(device, timed_sub, deadline) {
+            log::warn!(
+                "Horizon mesh autotune: timed pass poll timed out for {} after {}s; falling back",
+                cfg.tag(),
+                CALIBRATION_TIMEOUT.as_secs()
+            );
+            return Vec::new();
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_default();
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(())) => {
+                if let Ok(data) = slice.get_mapped_range() {
+                    let raw: Vec<u64> = data
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u64::from_le_bytes)
+                        .collect();
+                    drop(data);
+                    let mut samples: Vec<u64> = (0..TIMED_ITERS)
+                        .filter_map(|i| {
+                            let s = raw.get(i * 2).copied()?;
+                            let e = raw.get(i * 2 + 1).copied()?;
+                            (e > s).then(|| ((e - s) as f64 * ts_period).round() as u64)
+                        })
+                        .collect();
+                    if !samples.is_empty() {
+                        samples.sort_unstable();
+                        let median = samples[samples.len() / 2];
+                        timings.push(CandidateTiming {
+                            config: cfg,
+                            median_gpu_ns: median,
+                        });
+                    }
                 }
+                readback_buf.unmap();
             }
-            readback_buf.unmap();
-        } else {
-            readback_buf.unmap();
+            Ok(Err(err)) => {
+                log::warn!(
+                    "Horizon mesh autotune: timestamp readback map failed for {}: {err}",
+                    cfg.tag()
+                );
+            }
+            Err(_) => {
+                log::warn!(
+                    "Horizon mesh autotune: timestamp readback timed out for {} after {}s; \
+                     falling back",
+                    cfg.tag(),
+                    CALIBRATION_TIMEOUT.as_secs()
+                );
+                return Vec::new();
+            }
         }
     }
 
@@ -1165,9 +1270,56 @@ mod tests {
         assert_eq!(amd_hi.len(), 6);
         assert!(amd_hi.iter().all(|c| c.slice_quads >= 16));
 
-        // Wave64-only GPU prefers workgroup_size = 64 first.
+        // Wave64-only GPU prefers workgroup_size = 64 first, with primitive culling off.
         let gcn_info = fake_adapter(0x1002, 0x67df, "26.11.2", 64);
-        assert_eq!(analytical_default(&hi, &gcn_info).workgroup_size, 64);
+        let gcn_default = analytical_default(&hi, &gcn_info).expect("wave64 default");
+        assert_eq!(gcn_default.workgroup_size, 64);
+        assert!(
+            !gcn_default.primitive_cull,
+            "analytical default must leave primitive culling disabled"
+        );
+        assert!(!analytical_default(&hi, &amd_info).unwrap().primitive_cull);
+        assert!(!analytical_default(&hi, &nv_info).unwrap().primitive_cull);
+        assert!(!MeshTuneConfig::default().primitive_cull);
+
+        // Forced override exceeding strict device limits falls back to checked nocull default.
+        let (forced_fallback, src) = resolve_forced_config(
+            MeshTuneConfig::with_params(32, 64, false),
+            &strict,
+            &amd_info,
+        )
+        .expect("fallback on strict limits");
+        assert_eq!(src, "env-override-fallback");
+        assert!(config_fits_limits(forced_fallback, &strict));
+        assert!(!forced_fallback.primitive_cull);
+
+        // Supported forced override is preserved verbatim (including explicit cull).
+        let (forced_ok, src_ok) = resolve_forced_config(
+            MeshTuneConfig::with_params(16, 32, true),
+            &strict,
+            &amd_info,
+        )
+        .expect("supported override");
+        assert_eq!(src_ok, "env-override");
+        assert_eq!(forced_ok, MeshTuneConfig::with_params(16, 32, true));
+
+        // Zeroed/impossible limits produce no candidates and disable mesh backend cleanly.
+        let impossible = wgpu::Limits {
+            max_mesh_output_vertices: 16,
+            max_mesh_output_primitives: 8,
+            max_mesh_invocations_per_workgroup: 8,
+            ..Default::default()
+        };
+        assert!(prune_candidates(&impossible, &nv_info).is_empty());
+        assert!(analytical_default(&impossible, &nv_info).is_none());
+        assert!(
+            resolve_forced_config(
+                MeshTuneConfig::with_params(8, 16, false),
+                &impossible,
+                &nv_info,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1240,7 +1392,16 @@ mod tests {
             ],
         };
         save_cached_profile(&path, &profile).expect("atomic save");
-        assert!(!path.with_extension("json.new").exists());
+        let dir_entries: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            dir_entries,
+            vec![std::ffi::OsString::from("mesh-shader-tune.json")],
+            "atomic save must not leave staging temp files behind"
+        );
 
         let loaded = load_cached_profile(&path, &key_a).expect("cache hit");
         assert_eq!(loaded, profile);
@@ -1305,7 +1466,8 @@ mod tests {
             sprite_consts,
             &cache_path,
             TuneDirective::Auto,
-        );
+        )
+        .expect("calibrated tune outcome");
         assert_eq!(first.source, "calibrated");
         assert!(first.config.is_valid());
         assert!(!first.candidates.is_empty());
@@ -1337,7 +1499,8 @@ mod tests {
             sprite_consts,
             &cache_path,
             TuneDirective::Auto,
-        );
+        )
+        .expect("cached tune outcome");
         assert_eq!(second.source, "cache-hit");
         assert_eq!(second.config, first.config);
     }

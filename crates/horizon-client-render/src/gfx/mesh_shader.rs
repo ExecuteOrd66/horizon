@@ -1441,7 +1441,7 @@ pub(in crate::gfx) fn new_store(
     hiz_read_layout: Option<&wgpu::BindGroupLayout>,
     config: MeshShaderConfig,
 ) -> Option<MeshSectionStore> {
-    if !on(device) {
+    if !on(device) || !super::mesh_autotune::config_fits_limits(config, &device.limits()) {
         return None;
     }
     let limits = device.limits();
@@ -1707,7 +1707,7 @@ impl MeshTerrain {
             sprite_constants,
             &cache_path,
             super::mesh_autotune::TuneDirective::from_env(),
-        );
+        )?;
         Self::new_with_config(
             device,
             group0,
@@ -3850,14 +3850,11 @@ mod tests {
         assert!(rebuilt);
         assert_eq!(staged.len(), coords.len());
 
-        // Expected order is strictly sorted by (morton3d(pos), solid_base).
-        let mut expected: Vec<(u64, u32)> = coords
-            .iter()
-            .map(|&(base, pos)| (morton3d(pos), base))
-            .collect();
-        expected.sort_unstable();
+        // Independent expected spatial order for X, Y, Z bit-interleaved 3D Morton keys:
+        // [-1, 0, 0] (400) < [0, 0, 0] (200) < [1, 0, 0] (800) < [0, 1, 0] (600)
+        // < [0, 0, 1] (900) < [10, 4, 10] (1000).
         let actual_bases: Vec<u32> = staged.iter().map(|m| m.vertex_base).collect();
-        let expected_bases: Vec<u32> = expected.iter().map(|&(_, base)| base).collect();
+        let expected_bases = vec![400u32, 200, 800, 600, 900, 1000];
         assert_eq!(
             actual_bases, expected_bases,
             "stage_page must emit meshlets ordered by (morton3d(section_pos), solid_base)"
@@ -3868,12 +3865,9 @@ mod tests {
         let (rebuilt2, staged2) = table.stage_page(0);
         assert!(rebuilt2);
         let actual_bases2: Vec<u32> = staged2.iter().map(|m| m.vertex_base).collect();
-        let expected_bases2: Vec<u32> = expected_bases
-            .iter()
-            .map(|&b| if b == 800 { 100 } else { b })
-            .collect();
         assert_eq!(
-            actual_bases2, expected_bases2,
+            actual_bases2,
+            vec![400u32, 200, 100, 600, 900, 1000],
             "relocate_section must preserve 3D Morton ordering"
         );
     }
