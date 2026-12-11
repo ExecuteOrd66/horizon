@@ -518,7 +518,9 @@ impl Game<'_> {
             return false;
         }
         let changed =
-            self.with_level(|_, level, ticks| level.remove_block_write(ticks, pos, moved));
+            horizon_world::level::change_cause::scope(super::block_change_cause::mod_cause, || {
+                self.with_level(|_, level, ticks| level.remove_block_write(ticks, pos, moved))
+            });
         let _ = self.process_level_events();
         changed
     }
@@ -628,13 +630,17 @@ impl Game<'_> {
             return None;
         }
         let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
-        let (changed, drops) = self.with_level(|b, level, ticks| {
+        let (changed, mut drops) = self.with_level(|b, level, ticks| {
             level.drop_tool = Some(((pos[0], pos[1], pos[2]), tool.cloned()));
             level.drop_into = collect.then(Vec::new);
             let changed = b.destroy_block(level, ticks, at, drop);
             (changed, level.drop_into.take().unwrap_or_default())
         });
         let _ = self.process_level_events();
+        if changed && collect && self.provenance_on() {
+            use horizon_core::provenance::{Actor, MintSource};
+            self.provenance_minted(&mut drops, MintSource::BlockBreak, Actor::Server, pos);
+        }
         changed.then_some(drops)
     }
 
@@ -4472,6 +4478,7 @@ pub(super) mod tests {
                 .unwrap()
         };
         game.inventory[game.selected] = Some(horizon_client::items::ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: "minecraft:light".into(),
             count: 1,
             damage: 0,
@@ -4781,6 +4788,7 @@ pub(super) mod tests {
                 panic!("chest block entity missing")
             };
             items[0] = Some(horizon_client::items::ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:diamond".into(),
                 count: 3,
                 damage: 0,

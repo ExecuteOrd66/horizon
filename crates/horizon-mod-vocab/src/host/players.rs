@@ -147,6 +147,118 @@ pub trait PlayersServerHost {
     /// [`Profiles::resolve_name`](crate::Profiles).
     #[access(WorldOnly)]
     fn profile_by_name(&self, name: &str) -> Option<GameProfile>;
+    /// Side: server.
+    /// Sends `player` their command tree again, as vanilla does on join, respawn, dimension
+    /// change and an operator change: the tree their permission level may use, with the mods' say
+    /// on it (a command whose check fails for them is left out). Only that player's client is sent
+    /// a packet. Call it when a mod's answers for that player change: the permission node answers
+    /// the server kept for that player (for their tree and `player_hide_node`) are asked again. The
+    /// server asks every run of a gated command afresh, so a stale tree affects suggestions only.
+    /// Refuses, sending nothing, with `PlayerWorldRefusal`: `Client`, `Stale` (no such player in
+    /// the server's list, or a handle of an earlier open of the world) and `NoConnection` (a fake
+    /// player).
+    #[access(WorldOnly)]
+    fn player_resend_command_tree(&mut self, player: PlayerRef) -> Result<(), PlayerWorldRefusal>;
+
+    /// Answers the permission node `node` for the player `uuid` through the one selected handler.
+    /// The built-in handler answers from the node's default, a custom one from its own policy.
+    /// Online and offline UUIDs are both accepted. Refuses with `Unregistered` for a node that is
+    /// not declared, `NotInitialized` before the server has gathered its nodes, and `InvalidInput`
+    /// for too many contexts or a badly named one. A handler's failure (including its own
+    /// `NotInitialized` or `Unregistered` for a declared node), a failed setup and a configured
+    /// handler no mod provides are `HandlerFailed`, never a grant. Writes nothing, changes no
+    /// operator level and does not fire `permissions_changed`.
+    #[access(WorldOnly)]
+    fn permission_query(
+        &mut self,
+        node: &PermissionNode,
+        uuid: u128,
+        contexts: &[PermissionContext],
+    ) -> Result<PermissionValue, PermissionError>;
+
+    /// Side: server.
+    /// The operator level, 0 to 4, of the player `uuid`, online or offline: an online player's
+    /// live level (as `player_permission_level` reads it), else the level the operator list
+    /// (`ops.json` on a dedicated server, the world's operators on a LAN or single-player one)
+    /// gives that UUID, else 0. A permission handler that grants by role or operator level reads
+    /// it for players who are not online. None on a client.
+    #[access(WorldOnly)]
+    fn operator_level(&self, uuid: u128) -> Option<u8>;
+    /// Side: server.
+    /// Bans the player with this UUID, online or not, as `/ban` does: an entry in
+    /// `banned-players.json` naming them `name`, made by `source` (empty: the calling mod's
+    /// id), with `reason` (None: vanilla's default reason) until `until` (milliseconds since the
+    /// Unix epoch, rounded up to a whole second as the file keeps it; None: for good). An online
+    /// player is then disconnected with vanilla's
+    /// `multiplayer.disconnect.banned`; the connection closes when the server next polls it.
+    /// The entry written comes back. Refuses with nothing written: `NotDedicated` anywhere but a
+    /// dedicated server, `AlreadyBanned` for a player with a ban that hasn't ended (the first
+    /// stands; `unban_player` first to replace it), `Expired` for an `until` not in the future,
+    /// `TooLong` for one further ahead than `player_ban_until` allows, `NotSaved` when
+    /// `banned-players.json` could not be written (the ban would not survive a restart).
+    #[access(WorldOnly)]
+    fn ban_player(
+        &mut self,
+        uuid: u128,
+        name: &str,
+        reason: Option<&str>,
+        source: &str,
+        until: Option<i64>,
+    ) -> Result<BanEntry, BanRefusal>;
+    /// Side: server.
+    /// Takes the player with this UUID off `banned-players.json`: whether they had a ban that
+    /// hadn't ended. An ended one is dropped and answers false, where `/pardon` counts it until it
+    /// is removed. False anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn unban_player(&mut self, uuid: u128) -> bool;
+    /// Side: server.
+    /// Bans an IP address as `/ban-ip` does: an entry in `banned-ips.json` made by `source`
+    /// (empty: the calling mod's id), with `reason` (None: vanilla's default) until `until`
+    /// (milliseconds since the Unix epoch, rounded up to a whole second; None: for good). The
+    /// entry keeps the canonical address (`::ffff:192.0.2.1` is `192.0.2.1`), and every existing
+    /// entry is found however it spells the address, here, at login and in `unban_ip`, which takes
+    /// them all off. Every online player
+    /// connected from that address (in any spelling) is disconnected with vanilla's
+    /// `multiplayer.disconnect.ip_banned`; their UUIDs come back. Refuses with nothing written: `NotDedicated` anywhere but a dedicated
+    /// server, `InvalidAddress` for text that isn't an IP address, `AlreadyBanned` for an address
+    /// with a ban that hasn't ended in any spelling, `Expired` for an `until` not in the future,
+    /// `TooLong` for one further ahead than `player_ban_until` allows, `NotSaved` when
+    /// `banned-ips.json` could not be written (the ban would not survive a restart).
+    #[access(WorldOnly)]
+    fn ban_ip(
+        &mut self,
+        address: &str,
+        reason: Option<&str>,
+        source: &str,
+        until: Option<i64>,
+    ) -> Result<Vec<u128>, BanRefusal>;
+    /// Side: server.
+    /// Takes an address off `banned-ips.json`, in every spelling: whether it had a ban that hadn't
+    /// ended. An ended one is dropped and answers false, where `/pardon-ip` counts it until it is
+    /// removed. False anywhere but a dedicated server and for text that isn't an IP address.
+    #[access(WorldOnly)]
+    fn unban_ip(&mut self, address: &str) -> bool;
+    /// Side: server.
+    /// The bans of `banned-players.json` that haven't ended, as `/banlist players` lists them.
+    /// Empty anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn bans(&self) -> Vec<BanEntry>;
+    /// Side: server.
+    /// The bans of `banned-ips.json` that haven't ended, as `/banlist ips` lists them. Empty
+    /// anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn ip_bans(&self) -> Vec<IpBanEntry>;
+    /// Side: server.
+    /// The ban of the player with this UUID, if they have one that hasn't ended. None anywhere
+    /// but a dedicated server.
+    #[access(WorldOnly)]
+    fn ban_entry(&self, uuid: u128) -> Option<BanEntry>;
+    /// Side: server.
+    /// The ban of an IP address, if it has one that hasn't ended: the entry the login check
+    /// would refuse that address with (another spelling of the same address, as `::1` and
+    /// `0:0:0:0:0:0:0:1`, matches). None anywhere but a dedicated server.
+    #[access(WorldOnly)]
+    fn ip_ban_entry(&self, address: &str) -> Option<IpBanEntry>;
 }
 /// The client host's methods of the `players` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -771,6 +883,18 @@ pub trait PlayersBackendMut {
     fn player_disconnect(&mut self, player: PlayerRef, reason: Text)
     -> Result<bool, TextFormError>;
     /// Side: server.
+    /// Bans that player until `until` (milliseconds since the Unix epoch):
+    /// an entry with that expiry in `banned-players.json`, by the calling mod's id, with `reason`
+    /// (empty: vanilla's default), and the ban's disconnect screen. The connection closes when
+    /// the server next polls it, so the calling hook finishes first. Bans are a dedicated
+    /// server's: false elsewhere, for `until` not in the future or more than `MAX_DURATION`
+    /// (`i64::MAX / 2` milliseconds, about 146 million years) ahead, for a player already banned
+    /// (the first ban stands, a permanent one too), for a stale or unavailable player and for a
+    /// fake player. The list keeps whole seconds: `until` is rounded up to the next one, so the
+    /// ban never ends early. To kick without a ban use `player_disconnect`.
+    #[access(WorldOnly)]
+    fn player_ban_until(&mut self, player: PlayerRef, until: i64, reason: &str) -> bool;
+    /// Side: server.
     /// Whether that player counts for `players_sleeping_percentage`: an
     /// ignored player who isn't in bed is left out of the players the night
     /// needs asleep, as a spectator is (an away-from-keyboard mod). Kept
@@ -841,8 +965,8 @@ pub trait PlayersBackendMut {
     /// again. Hovering the shown name gives the real one, which stays in the
     /// log, commands, selectors and the server's events. Kept until a mod
     /// sets it again or the server stops (also if they leave and come back).
-    /// Plain text: the mod checks it (`Messages::text_allowed`, its length,
-    /// other players' names). False when the server list is unavailable,
+    /// Plain text: the mod checks it (its length, offensive words, other
+    /// players' names). False when the server list is unavailable,
     /// the handle is stale or the player isn't online.
     #[access(WorldOnly)]
     fn player_set_nickname(&mut self, player: PlayerRef, nickname: Option<&str>) -> bool;
@@ -920,6 +1044,20 @@ pub trait PlayersBackendMut {
     /// world epoch and on a client.
     #[access(WorldOnly)]
     fn player_hide(&mut self, player: PlayerRef, level: Option<u8>) -> bool;
+    /// Side: server.
+    /// `player_hide` by a permission node: hides that player from every player the Boolean node
+    /// `node` does not grant (through the selected permission handler), or shows them again
+    /// (None); showing them again clears only a node hide, a level set by `player_hide` stays.
+    /// Players the node grants see them in the Tab list and the world, as players of the
+    /// level do for `player_hide`; a player the hidden player is not shown to does not read their
+    /// joining or leaving. Answers are asked once per viewer and kept until that viewer's
+    /// `player_resend_command_tree` (or an operator change), so call it for a viewer whose answer
+    /// changed. A failed answer hides. Replaces a `player_hide` level and is replaced by one;
+    /// `player_hidden` reads it as level 255 (nobody by level). Kept by UUID until a mod sets it
+    /// again or the server stops. False for a node that is not Boolean, a stale world epoch and
+    /// on a client.
+    #[access(WorldOnly)]
+    fn player_hide_node(&mut self, player: PlayerRef, node: Option<&PermissionNode>) -> bool;
     /// Side: server.
     /// Sends one viewer different data for an entity than everyone else has
     /// (`ClientboundSetEntityDataPacket` to that player alone): a custom name, whether it shows

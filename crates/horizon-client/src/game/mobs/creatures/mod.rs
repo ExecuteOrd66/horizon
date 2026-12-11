@@ -126,6 +126,35 @@ pub(super) struct DyingDrops<'a> {
     pub(super) source: Option<HurtSource<'a>>,
     /// Whether a player hurt it within 100 ticks.
     pub(super) recently_hit: bool,
+    pub(super) mint: Option<MobMint>,
+}
+
+pub(super) struct MobMint {
+    actor: horizon_core::provenance::Actor,
+    transfers: std::cell::RefCell<Vec<ItemStack>>,
+}
+
+impl MobMint {
+    fn report(&self, game: &Game<'_>, stack: &mut ItemStack, pos: [f64; 3]) {
+        let mut remaining = stack.count;
+        for old in self.transfers.borrow_mut().iter_mut() {
+            if remaining == 0 {
+                break;
+            }
+            if old.same_item_same_components(stack) {
+                let moved = remaining.min(old.count);
+                old.count -= moved;
+                remaining -= moved;
+            }
+        }
+        let pos = pos.map(|coordinate| coordinate.floor() as i32);
+        let source = horizon_core::provenance::MintSource::MobDrop;
+        if remaining == stack.count {
+            game.provenance_minted([stack], source, self.actor, pos);
+        } else if remaining != 0 {
+            game.provenance_minted_count_by(stack, remaining, source, self.actor, pos);
+        }
+    }
 }
 
 /// A sound a native mod queued, sent when the host is free.
@@ -1863,7 +1892,10 @@ impl Game<'_> {
         mut velocity: impl FnMut(&mut Self) -> Option<[f64; 3]>,
     ) {
         let Some(source) = &dying.source else {
-            for (stack, position, age) in stacks {
+            for (mut stack, position, age) in stacks {
+                if let Some(mint) = &dying.mint {
+                    mint.report(self, &mut stack, position);
+                }
                 let mut random = super::spill::prepare_item_random(None);
                 random.state.age = age;
                 let motion = velocity(self).unwrap_or(random.velocity);
@@ -1924,9 +1956,12 @@ impl Game<'_> {
         if cancel {
             return;
         }
-        for drop in drops {
+        for mut drop in drops {
             if drop.stack.count > 0 && &*drop.stack.item != "minecraft:air" {
-                self.add_item_drop(drop);
+                if let Some(mint) = &dying.mint {
+                    mint.report(self, &mut drop.stack, drop.position);
+                }
+                self.spawn_prepared_drop(drop);
             }
         }
     }
@@ -2259,6 +2294,14 @@ impl Game<'_> {
                     continue;
                 }
                 return Ok(());
+            };
+            // The block changes the event makes are its mob's (`block_changed_by`).
+            let _cause = if horizon_world::level::change_cause::active() {
+                super::block_change_cause::mob_event_mob(&e)
+                    .and_then(|id| self.mob_change_cause(id))
+                    .map(horizon_world::level::change_cause::enter)
+            } else {
+                None
             };
             let actor = frame.actor;
             let broke = &mut frame.broke;
@@ -3142,6 +3185,7 @@ impl Game<'_> {
                     // land apart.
                     self.spawn_item_own(
                         ItemStack {
+                            stack_id: horizon_core::provenance::StackId::NONE,
                             item,
                             count,
                             damage: 0,
@@ -7546,6 +7590,7 @@ impl Game<'_> {
         }
         if let Some(g) = give {
             let mut stack = ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: g.into(),
                 count: 1,
                 damage: 0,
@@ -9070,6 +9115,7 @@ fn to_loot(stack: &ItemStack) -> horizon_world::loot::LootStack {
 /// A generated loot stack as a Horizon item stack.
 pub(super) fn from_loot(stack: &horizon_world::loot::LootStack) -> ItemStack {
     let mut item = ItemStack {
+        stack_id: horizon_core::provenance::StackId::NONE,
         item: Arc::from(stack.item.as_str()),
         count: stack.count.max(1) as u32,
         damage: stack.damage.max(0) as u32,
