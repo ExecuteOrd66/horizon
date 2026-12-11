@@ -245,8 +245,8 @@ fn cs_cull_meshlets_phase1(
                                     queue_occl = true;
                                     occl_entry = idx;
                                 } else {
-                                    let retest_phase = (mesh_cull.counts.z >> 16u) & 7u;
-                                    if (idx & 7u) == retest_phase {
+                                    let retest_phase = (mesh_cull.counts.z >> 16u) & 3u;
+                                    if (idx & 3u) == retest_phase {
                                         queue_occl = true;
                                         occl_entry = idx | RETEST_BIT;
                                     }

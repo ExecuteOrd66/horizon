@@ -55,58 +55,58 @@ pub const ENV_VAR: &str = "HORIZON_MESH_SHADER";
 /// Optional override for `MESH_SLICE_QUADS` (`16` or `32`) for autotuning / A-B testing.
 pub const SLICE_QUADS_ENV_VAR: &str = "HORIZON_MESH_SLICE_QUADS";
 
-/// Parameterized direct mesh shader workgroup/slice shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MeshShaderConfig {
-    pub slice_quads: u32,
-    pub wg_size: u32,
-}
+/// Parameterized direct mesh shader workgroup/slice shape and primitive-culling config.
+pub use super::mesh_autotune::MeshTuneConfig;
 
-impl Default for MeshShaderConfig {
-    fn default() -> Self {
-        Self::new(MESH_SLICE_QUADS)
-    }
-}
+/// Compatibility alias for [`MeshTuneConfig`].
+pub type MeshShaderConfig = MeshTuneConfig;
 
-impl MeshShaderConfig {
-    /// Creates a 1-lane-per-quad mesh shader config for `slice_quads` (`16` or `32`).
-    pub const fn new(slice_quads: u32) -> Self {
-        let clamped = if slice_quads <= 16 { 16 } else { 32 };
-        Self {
-            slice_quads: clamped,
-            wg_size: clamped,
-        }
-    }
+const TERRAIN_CULL_ASSIGN: &str = "terrain_mesh_out.primitives[p_out].cull = cull_terrain_triangle(clips[0], clips[1], clips[2]);\n\
+        terrain_mesh_out.primitives[p_out + 1u].cull = cull_terrain_triangle(clips[0], clips[2], clips[3]);";
 
-    /// Reads `HORIZON_MESH_SLICE_QUADS` if set (`16` or `32`), otherwise uses the default.
-    pub fn from_env() -> Self {
-        match std::env::var(SLICE_QUADS_ENV_VAR).ok().as_deref() {
-            Some("16") => Self::new(16),
-            Some("32") => Self::new(32),
-            _ => Self::default(),
-        }
-    }
+const VIS_OPAQUE_CULL_ASSIGN: &str = "vis_opaque_out.primitives[p_out].cull = cull_terrain_triangle(clips[0], clips[1], clips[2]);\n\
+        vis_opaque_out.primitives[p_out + 1u].cull = cull_terrain_triangle(clips[0], clips[2], clips[3]);";
 
-    pub const fn max_vertices(self) -> u32 {
-        self.slice_quads * 4
-    }
+const VIS_CUTOUT_CULL_ASSIGN: &str = "vis_cutout_out.primitives[p_out].cull = cull_terrain_triangle(clips[0], clips[1], clips[2]);\n\
+        vis_cutout_out.primitives[p_out + 1u].cull = cull_terrain_triangle(clips[0], clips[2], clips[3]);";
 
-    pub const fn max_primitives(self) -> u32 {
-        self.slice_quads * 2
-    }
-
-    pub const fn max_slices_per_meshlet(self) -> u32 {
-        64u32.div_ceil(self.slice_quads)
-    }
-}
-
-/// Expands `$SLICE_QUADS`, `$MESH_WG_SIZE`, `$MAX_VERTICES`, and `$MAX_PRIMITIVES` template tokens.
+/// Expands mesh shader WGSL template tokens for `cfg`.
 pub(in crate::gfx) fn expand_mesh_wgsl(template: &str, cfg: MeshShaderConfig) -> String {
+    let cull_field = if cfg.primitive_cull {
+        "@builtin(cull_primitive) cull: bool,"
+    } else {
+        ""
+    };
     template
         .replace("$SLICE_QUADS", &format!("{}u", cfg.slice_quads))
-        .replace("$MESH_WG_SIZE", &cfg.wg_size.to_string())
+        .replace("$MESH_WG_SIZE", &cfg.workgroup_size.to_string())
         .replace("$MAX_VERTICES", &cfg.max_vertices().to_string())
         .replace("$MAX_PRIMITIVES", &cfg.max_primitives().to_string())
+        .replace("$PRIMITIVE_CULL_FIELD", cull_field)
+        .replace(
+            "$TERRAIN_PRIMITIVE_CULL_ASSIGN",
+            if cfg.primitive_cull {
+                TERRAIN_CULL_ASSIGN
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "$VIS_OPAQUE_PRIMITIVE_CULL_ASSIGN",
+            if cfg.primitive_cull {
+                VIS_OPAQUE_CULL_ASSIGN
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "$VIS_CUTOUT_PRIMITIVE_CULL_ASSIGN",
+            if cfg.primitive_cull {
+                VIS_CUTOUT_CULL_ASSIGN
+            } else {
+                ""
+            },
+        )
 }
 
 /// Whether `device` was opened with mesh shaders.
@@ -140,7 +140,21 @@ pub struct MeshDrawParams {
     pub pass_kind: u32,
     /// `(page & 0x3f) << 8` for visbuffer IDs.
     pub page_bits: u32,
-    pub _pad: [u32; 2],
+    /// `f32::to_bits(viewport_width)` for conservative sub-pixel primitive culling.
+    pub viewport_w_bits: u32,
+    /// `f32::to_bits(viewport_height)` for conservative sub-pixel primitive culling.
+    pub viewport_h_bits: u32,
+}
+
+impl MeshDrawParams {
+    pub fn new(pass_kind: u32, page_bits: u32, viewport_w: f32, viewport_h: f32) -> Self {
+        Self {
+            pass_kind,
+            page_bits,
+            viewport_w_bits: viewport_w.to_bits(),
+            viewport_h_bits: viewport_h.to_bits(),
+        }
+    }
 }
 
 /// Who turns mesh shaders on (`HORIZON_MESH_SHADER`).
@@ -484,15 +498,43 @@ pub(in crate::gfx) fn pipeline_layout(
     })
 }
 
+/// Spreads the low 21 bits of `v` into every 3rd bit of a 64-bit integer for 3D Morton coding.
+const fn split_by_3(v: u32) -> u64 {
+    let mut x = (v & 0x1f_ffff) as u64;
+    x = (x | (x << 32)) & 0x001f_0000_0000_ffff;
+    x = (x | (x << 16)) & 0x001f_0000_ff00_00ff;
+    x = (x | (x << 8)) & 0x100f_00f0_0f00_f00f;
+    x = (x | (x << 4)) & 0x10c3_0c30_c30c_30c3;
+    x = (x | (x << 2)) & 0x1249_2492_4924_9249;
+    x
+}
+
+/// Computes a 63-bit 3D Morton (Z-order) key for signed section coordinates `(x, y, z)`,
+/// grouping spatially adjacent sections together for L1/L2 cache and Hi-Z tile locality.
+pub const fn morton3d(pos: [i32; 3]) -> u64 {
+    const BIAS: i32 = 1 << 20;
+    let x = pos[0].wrapping_add(BIAS) as u32;
+    let y = pos[1].wrapping_add(BIAS) as u32;
+    let z = pos[2].wrapping_add(BIAS) as u32;
+    split_by_3(x) | (split_by_3(y) << 1) | (split_by_3(z) << 2)
+}
+
+struct SectionEntry {
+    morton: u64,
+    meshlets: Vec<GpuMeshlet>,
+}
+
 #[derive(Default)]
 struct PageTable {
-    sections: std::collections::BTreeMap<u32, Vec<GpuMeshlet>>,
+    sections: std::collections::BTreeMap<u32, SectionEntry>,
     staging: Vec<GpuMeshlet>,
+    order_scratch: Vec<(u64, u32)>,
     dirty: bool,
     revision: u64,
 }
 
-/// CPU staging table managing rebased [`GpuMeshlet`] descriptors per arena page and section.
+/// CPU staging table managing rebased [`GpuMeshlet`] descriptors per arena page and section,
+/// emitting resident meshlets in 3D Morton spatial order.
 #[allow(dead_code)]
 #[derive(Default)]
 pub(in crate::gfx) struct MeshletTable {
@@ -512,6 +554,16 @@ impl MeshletTable {
     }
 
     pub fn insert_section(&mut self, page: u32, solid_base: u32, meshlets: &[MeshletDesc]) {
+        self.insert_section_at(page, solid_base, [0, 0, 0], meshlets);
+    }
+
+    pub fn insert_section_at(
+        &mut self,
+        page: u32,
+        solid_base: u32,
+        section_pos: [i32; 3],
+        meshlets: &[MeshletDesc],
+    ) {
         if meshlets.is_empty() {
             self.remove_section(page, solid_base);
             return;
@@ -519,7 +571,13 @@ impl MeshletTable {
         let rev = self.alloc_revision();
         let relocated: Vec<GpuMeshlet> = meshlets.iter().map(|m| m.to_gpu(solid_base)).collect();
         let entry = self.pages.entry(page).or_default();
-        entry.sections.insert(solid_base, relocated);
+        entry.sections.insert(
+            solid_base,
+            SectionEntry {
+                morton: morton3d(section_pos),
+                meshlets: relocated,
+            },
+        );
         entry.dirty = true;
         entry.revision = rev;
     }
@@ -560,7 +618,7 @@ impl MeshletTable {
         let Some(from_entry) = self.pages.get_mut(&from_page) else {
             return;
         };
-        let Some(mut list) = from_entry.sections.remove(&from_solid_base) else {
+        let Some(mut section) = from_entry.sections.remove(&from_solid_base) else {
             return;
         };
         let from_empty = from_entry.sections.is_empty();
@@ -573,7 +631,7 @@ impl MeshletTable {
                 entry.revision = from_rev;
             }
         }
-        for m in &mut list {
+        for m in &mut section.meshlets {
             m.vertex_base = m
                 .vertex_base
                 .wrapping_sub(from_solid_base)
@@ -581,7 +639,7 @@ impl MeshletTable {
         }
         let to_rev = self.alloc_revision();
         let to_entry = self.pages.entry(to_page).or_default();
-        to_entry.sections.insert(to_solid_base, list);
+        to_entry.sections.insert(to_solid_base, section);
         to_entry.dirty = true;
         to_entry.revision = to_rev;
     }
@@ -608,8 +666,15 @@ impl MeshletTable {
         let rebuilt = entry.dirty;
         if rebuilt {
             entry.staging.clear();
-            for list in entry.sections.values() {
-                entry.staging.extend_from_slice(list);
+            entry.order_scratch.clear();
+            entry
+                .order_scratch
+                .extend(entry.sections.iter().map(|(&base, sec)| (sec.morton, base)));
+            entry.order_scratch.sort_unstable();
+            for &(_, base) in &entry.order_scratch {
+                if let Some(sec) = entry.sections.get(&base) {
+                    entry.staging.extend_from_slice(&sec.meshlets);
+                }
             }
             entry.dirty = false;
         }
@@ -625,7 +690,11 @@ impl MeshletTable {
     pub fn page_count(&self, page: u32) -> u32 {
         self.pages.get(&page).map_or(0, |entry| {
             if entry.dirty {
-                entry.sections.values().map(|v| v.len() as u32).sum()
+                entry
+                    .sections
+                    .values()
+                    .map(|v| v.meshlets.len() as u32)
+                    .sum()
             } else {
                 entry.staging.len() as u32
             }
@@ -700,6 +769,18 @@ impl MeshSectionStore {
 
     pub fn insert_section(&mut self, page: u32, solid_base: u32, meshlets: &[MeshletDesc]) {
         self.table.insert_section(page, solid_base, meshlets);
+        self.invalidate_page(page);
+    }
+
+    pub fn insert_section_at(
+        &mut self,
+        page: u32,
+        solid_base: u32,
+        section_pos: [i32; 3],
+        meshlets: &[MeshletDesc],
+    ) {
+        self.table
+            .insert_section_at(page, solid_base, section_pos, meshlets);
         self.invalidate_page(page);
     }
 
@@ -1014,13 +1095,14 @@ impl MeshSectionStore {
         planes: [[f32; 4]; 6],
         view_proj: [[f32; 4]; 4],
         eye: [f32; 4],
+        viewport: [f32; 2],
         no_eye: bool,
         occlude: bool,
         timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
     ) -> usize {
         let teleported = is_teleport(self.last_camera, camera);
         self.last_camera = Some(camera);
-        let retest_phase = self.frame_counter & 7;
+        let retest_phase = self.frame_counter & 3;
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
         let occl_enabled = occlude && self.hiz_test_pipeline.is_some();
@@ -1041,7 +1123,7 @@ impl MeshSectionStore {
             }
             let (revision, resident_count) = {
                 let entry = self.table.pages.get(&page).expect("page exists in table");
-                let count: usize = entry.sections.values().map(Vec::len).sum();
+                let count: usize = entry.sections.values().map(|s| s.meshlets.len()).sum();
                 (entry.revision, count)
             };
             if resident_count == 0 {
@@ -1121,11 +1203,8 @@ impl MeshSectionStore {
             );
 
             for (slot_idx, pass_kind) in [PASS_OPAQUE, PASS_CUTOUT].into_iter().enumerate() {
-                let draw_params = MeshDrawParams {
-                    pass_kind,
-                    page_bits,
-                    _pad: [0; 2],
-                };
+                let draw_params =
+                    MeshDrawParams::new(pass_kind, page_bits, viewport[0], viewport[1]);
                 uploads.buffer(
                     encoder,
                     &pg.draw_uniform,
@@ -1475,6 +1554,29 @@ pub(in crate::gfx) fn create_mesh_terrain_pipeline(
     depth_format: Option<wgpu::TextureFormat>,
     constants: &[(&str, f64)],
 ) -> wgpu::RenderPipeline {
+    create_mesh_terrain_pipeline_cached(
+        device,
+        layout,
+        module,
+        fragment_entry,
+        color_format,
+        depth_format,
+        constants,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gfx) fn create_mesh_terrain_pipeline_cached(
+    device: &wgpu::Device,
+    layout: Option<&wgpu::PipelineLayout>,
+    module: &wgpu::ShaderModule,
+    fragment_entry: &str,
+    color_format: wgpu::TextureFormat,
+    depth_format: Option<wgpu::TextureFormat>,
+    constants: &[(&str, f64)],
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
     device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
         label: Some("Terrain direct mesh pipeline"),
         layout,
@@ -1511,7 +1613,7 @@ pub(in crate::gfx) fn create_mesh_terrain_pipeline(
             })],
         }),
         multiview: None,
-        cache: None,
+        cache,
     })
 }
 
@@ -1575,8 +1677,50 @@ pub(in crate::gfx) struct MeshTerrain {
 }
 
 impl MeshTerrain {
+    /// Initializes the mesh section store using the Triton-style device/cache-aware autotuner
+    /// (loading from `<game_home>/cache/mesh-shader-tune.json` or calibrating on cache miss).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_autotuned(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        info: &wgpu::AdapterInfo,
+        group0: &wgpu::BindGroupLayout,
+        group1: &wgpu::BindGroupLayout,
+        hiz_read_layout: Option<&wgpu::BindGroupLayout>,
+        color_cfg: (wgpu::TextureFormat, bool),
+        sprite_constants: &[(&str, f64)],
+        has_hdr: bool,
+    ) -> Option<Self> {
+        if !on(device) {
+            return None;
+        }
+        let cache_path = super::mesh_autotune::default_cache_path();
+        let outcome = super::mesh_autotune::resolve_mesh_tune(
+            device,
+            queue,
+            info,
+            group0,
+            group1,
+            color_cfg,
+            sprite_constants,
+            &cache_path,
+            super::mesh_autotune::TuneDirective::from_env(),
+        );
+        Self::new_with_config(
+            device,
+            group0,
+            group1,
+            hiz_read_layout,
+            color_cfg,
+            sprite_constants,
+            has_hdr,
+            outcome.config,
+        )
+    }
+
     /// Initializes the mesh section store and builds direct mesh-only pipelines (`task: None`)
     /// when `device` was opened with `EXPERIMENTAL_MESH_SHADER`.
+    #[allow(dead_code)]
     pub fn new(
         device: &wgpu::Device,
         group0: &wgpu::BindGroupLayout,
@@ -1744,19 +1888,22 @@ impl MeshTerrain {
         &mut self,
         page: u32,
         solid_base: u32,
+        section_pos: [i32; 3],
         packed: bool,
         sides: &crate::mesher::Sides,
         mesh: &crate::mesher::SectionMesh,
     ) {
         if !mesh.meshlets.is_empty() && (packed == !mesh.packed.is_empty()) {
-            self.store.insert_section(page, solid_base, &mesh.meshlets);
+            self.store
+                .insert_section_at(page, solid_base, section_pos, &mesh.meshlets);
         } else {
             let meshlets = crate::mesher::meshlet::build_section_meshlets(
                 sides,
                 &mesh.solid,
                 if packed { &mesh.packed } else { &[] },
             );
-            self.store.insert_section(page, solid_base, &meshlets);
+            self.store
+                .insert_section_at(page, solid_base, section_pos, &meshlets);
         }
     }
 
@@ -1771,6 +1918,7 @@ impl MeshTerrain {
         planes: [[f32; 4]; 6],
         view_proj: [[f32; 4]; 4],
         eye: [f32; 4],
+        viewport: [f32; 2],
         no_eye: bool,
         occlude: bool,
         timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
@@ -1784,6 +1932,7 @@ impl MeshTerrain {
             planes,
             view_proj,
             eye,
+            viewport,
             no_eye,
             occlude,
             timing,
@@ -2468,6 +2617,7 @@ mod tests {
                 planes,
                 view_proj.to_cols_array_2d(),
                 [0.0; 4],
+                [64.0, 64.0],
                 false,
                 true,
                 None,
@@ -2570,6 +2720,7 @@ mod tests {
             planes,
             view_proj.to_cols_array_2d(),
             [0.0; 4],
+            [64.0, 64.0],
             false,
             false,
             None,
@@ -3318,8 +3469,15 @@ mod tests {
         };
 
         let mut uploads = crate::gfx::upload::Uploads::new(&device);
-        for slice_quads in [16u32, 32u32] {
-            let cfg = MeshShaderConfig::new(slice_quads);
+        let test_configs = [
+            MeshShaderConfig::with_params(8, 16, true),
+            MeshShaderConfig::with_params(16, 32, true),
+            MeshShaderConfig::with_params(16, 32, false),
+            MeshShaderConfig::with_params(32, 32, true),
+            MeshShaderConfig::with_params(32, 64, false),
+        ];
+        for cfg in test_configs {
+            let slice_quads = cfg.slice_quads;
             let mut terrain = MeshTerrain::new_with_config(
                 &device,
                 &g0_layout,
@@ -3370,6 +3528,7 @@ mod tests {
                     planes,
                     view_proj.to_cols_array_2d(),
                     [0.0; 4],
+                    [W as f32, H as f32],
                     false,
                     false,
                     None,
@@ -3442,18 +3601,25 @@ mod tests {
                 &terrain.store.gpu_pages[&1].state,
                 INDIRECT_STATE_WORDS,
             );
-            // Page 0 visible opaque: A(16q) + C(9q) + D(16q) = 3 slices (for both 16 and 32 slice_quads).
-            // Page 0 visible cutout: B(16q) + E(16q) = 2 slices. Backface & inactive-origin contribute 0!
+            // Page 0 visible opaque: A(16q) + C(9q) + D(16q).
+            // Page 0 visible cutout: B(16q) + E(16q). Backface & inactive-origin contribute 0!
+            let expected_p0_opaque = 16u32.div_ceil(slice_quads)
+                + 9u32.div_ceil(slice_quads)
+                + 16u32.div_ceil(slice_quads);
+            let expected_p0_cutout = 16u32.div_ceil(slice_quads) + 16u32.div_ceil(slice_quads);
             assert_eq!(
                 (p0_state[3], p0_state[7]),
-                (3, 2),
-                "slice_quads={slice_quads}: page 0 must emit exactly 3 opaque + 2 cutout slices (culled sections = 0)"
+                (expected_p0_opaque, expected_p0_cutout),
+                "cfg={}: page 0 must emit exact opaque + cutout slices (culled sections = 0)",
+                cfg.tag()
             );
-            // Page 1 visible opaque: F(16q) = 1 slice; cutout: G(16q) = 1 slice.
+            // Page 1 visible opaque: F(16q); cutout: G(16q).
+            let expected_p1_each = 16u32.div_ceil(slice_quads);
             assert_eq!(
                 (p1_state[3], p1_state[7]),
-                (1, 1),
-                "slice_quads={slice_quads}: page 1 must emit exactly 1 opaque + 1 cutout slice"
+                (expected_p1_each, expected_p1_each),
+                "cfg={}: page 1 must emit exact opaque + cutout slices",
+                cfg.tag()
             );
 
             // 2. Render full mesh color (opaque + cutout) and full mesh visbuffer (opaque + cutout).
@@ -3642,6 +3808,95 @@ mod tests {
                 }),
                 "slice_quads={slice_quads}: Tile G page-1 unpacked cutout vis IDs mismatch"
             );
+        }
+    }
+
+    #[test]
+    fn morton3d_section_ordering_clusters_spatially_and_preserves_on_relocate() {
+        let mut table = MeshletTable::new();
+        let make_desc = |quad_off: u32| {
+            vec![MeshletDesc {
+                quad_offset: quad_off,
+                quad_count: 16,
+                bucket: 0,
+                flags: 0,
+                plane_quant: 0,
+                sub_aabb: [0, 0, 0, 16, 16, 16],
+                padding: [0; 2],
+            }]
+        };
+        // Insert sections in arbitrary arena allocation order across negative and positive coords.
+        let coords = [
+            (1000u32, [10, 4, 10]),
+            (200u32, [0, 0, 0]),
+            (800u32, [1, 0, 0]),
+            (400u32, [-1, 0, 0]),
+            (600u32, [0, 1, 0]),
+            (900u32, [0, 0, 1]),
+        ];
+        for &(solid_base, pos) in &coords {
+            table.insert_section_at(0, solid_base, pos, &make_desc(0));
+        }
+
+        let (rebuilt, staged) = table.stage_page(0);
+        assert!(rebuilt);
+        assert_eq!(staged.len(), coords.len());
+
+        // Expected order is strictly sorted by (morton3d(pos), solid_base).
+        let mut expected: Vec<(u64, u32)> = coords
+            .iter()
+            .map(|&(base, pos)| (morton3d(pos), base))
+            .collect();
+        expected.sort_unstable();
+        let actual_bases: Vec<u32> = staged.iter().map(|m| m.vertex_base).collect();
+        let expected_bases: Vec<u32> = expected.iter().map(|&(_, base)| base).collect();
+        assert_eq!(
+            actual_bases, expected_bases,
+            "stage_page must emit meshlets ordered by (morton3d(section_pos), solid_base)"
+        );
+
+        // Relocating a section to a different solid_base must preserve its Morton spatial key.
+        table.relocate_section(0, 800, 0, 100);
+        let (rebuilt2, staged2) = table.stage_page(0);
+        assert!(rebuilt2);
+        let actual_bases2: Vec<u32> = staged2.iter().map(|m| m.vertex_base).collect();
+        let expected_bases2: Vec<u32> = expected_bases
+            .iter()
+            .map(|&b| if b == 800 { 100 } else { b })
+            .collect();
+        assert_eq!(
+            actual_bases2, expected_bases2,
+            "relocate_section must preserve 3D Morton ordering"
+        );
+    }
+
+    #[test]
+    fn naga_validates_all_tunable_mesh_shader_variants() {
+        let caps = naga::valid::Capabilities::MESH_SHADER;
+        for slice_quads in [8u32, 16, 32] {
+            for workgroup_size in [16u32, 32, 64] {
+                for primitive_cull in [false, true] {
+                    let cfg =
+                        MeshTuneConfig::with_params(slice_quads, workgroup_size, primitive_cull);
+                    if !cfg.is_valid() {
+                        continue;
+                    }
+                    for (name, src) in [
+                        ("cull", cull_shader_with(cfg)),
+                        ("terrain_mesh", shader_with(cfg)),
+                        ("terrain_vis_mesh", vis_shader_with(cfg)),
+                    ] {
+                        let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| {
+                            panic!("WGSL parse failed for {name} ({}): {e}", cfg.tag())
+                        });
+                        let mut validator =
+                            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps);
+                        validator.validate(&module).unwrap_or_else(|e| {
+                            panic!("Naga validation failed for {name} ({}): {e}", cfg.tag())
+                        });
+                    }
+                }
+            }
         }
     }
 }

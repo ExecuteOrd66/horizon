@@ -1,5 +1,6 @@
 // Appended after terrain.wgsl + terrain_mesh.wgsl: Visbuffer ID-only direct mesh and fragment
-// stages (`HORIZON_VISBUFFER=1` + `HORIZON_MESH_SHADER=1`) with 1-lane-per-quad decode.
+// stages (`HORIZON_VISBUFFER=1` + `HORIZON_MESH_SHADER=1`) with 1-lane-per-quad decode
+// and optional register-only `@builtin(cull_primitive)` culling (zero extra LDS, zero barriers).
 
 fn vis_mesh_id_raw(page: u32, slot: u32, packed: bool) -> u32 {
     let at = 0x80000000u | ((page & 0x3fu) << 24u);
@@ -15,6 +16,7 @@ struct VisMeshIdVert {
 
 struct VisMeshIdPrim {
     @builtin(triangle_indices) indices: vec3<u32>,
+    $PRIMITIVE_CULL_FIELD
     @location(0) @per_primitive @interpolate(flat) id: u32,
 }
 
@@ -55,6 +57,7 @@ fn ms_vis_opaque(
         let v_out = lane * 4u;
         let p_out = lane * 2u;
         var vis_id = 0u;
+        var clips: array<vec4<f32>, 4>;
 
         if q_base >= PACKED_BASE && q_base < FAR_BASE {
             let slot = (q_base - PACKED_BASE) >> 2u;
@@ -81,16 +84,18 @@ fn ms_vis_opaque(
                         select(select(side, du, a1), dw, a0),
                     );
                     let pos = vec3<f32>(block + offset) + origin.xyz;
-                    vis_opaque_out.vertices[v_out + corner].clip =
-                        fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
+                    let clip = fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
+                    vis_opaque_out.vertices[v_out + corner].clip = clip;
+                    clips[corner] = clip;
                 }
             } else {
                 let spill_base = slot + a.x;
                 for (var k = 0u; k < 4u; k++) {
                     let ac = arena_vertex(spill_base + k);
                     let pos = bitcast<vec3<f32>>(ac.p) + origin.xyz;
-                    vis_opaque_out.vertices[v_out + k].clip =
-                        fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
+                    let clip = fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
+                    vis_opaque_out.vertices[v_out + k].clip = clip;
+                    clips[k] = clip;
                 }
             }
         } else {
@@ -100,19 +105,17 @@ fn ms_vis_opaque(
                     vis_id = vis_mesh_id_raw(page, s.slot, s.packed);
                 }
                 let pos = bitcast<vec3<f32>>(s.c.p) + origin.xyz;
-                vis_opaque_out.vertices[v_out + k].clip =
-                    fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
+                let clip = fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
+                vis_opaque_out.vertices[v_out + k].clip = clip;
+                clips[k] = clip;
             }
         }
 
-        vis_opaque_out.primitives[p_out] = VisMeshIdPrim(
-            vec3<u32>(v_out, v_out + 1u, v_out + 2u),
-            vis_id,
-        );
-        vis_opaque_out.primitives[p_out + 1u] = VisMeshIdPrim(
-            vec3<u32>(v_out, v_out + 2u, v_out + 3u),
-            vis_id,
-        );
+        vis_opaque_out.primitives[p_out].indices = vec3<u32>(v_out, v_out + 1u, v_out + 2u);
+        vis_opaque_out.primitives[p_out].id = vis_id;
+        vis_opaque_out.primitives[p_out + 1u].indices = vec3<u32>(v_out, v_out + 2u, v_out + 3u);
+        vis_opaque_out.primitives[p_out + 1u].id = vis_id;
+        $VIS_OPAQUE_PRIMITIVE_CULL_ASSIGN
     }
 }
 
@@ -170,6 +173,7 @@ fn ms_vis_cutout(
         let uv_step = instance_step(origin.w);
         let v_out = lane * 4u;
         let p_out = lane * 2u;
+        var clips: array<vec4<f32>, 4>;
 
         if q_base >= PACKED_BASE && q_base < FAR_BASE {
             let slot = (q_base - PACKED_BASE) >> 2u;
@@ -217,8 +221,9 @@ fn ms_vis_cutout(
                     light &= 0xfffu;
                     let sky = f32((light & 63u) << 2u);
                     let block_l = max(f32(((light >> 6u) & 63u) << 2u), dynamic_block_light(pos));
+                    let clip = fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
                     vis_cutout_out.vertices[v_out + corner] = VisMeshCutoutOut(
-                        fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w),
+                        clip,
                         vis_id,
                         uv,
                         layer,
@@ -226,6 +231,7 @@ fn ms_vis_cutout(
                         fade,
                         position,
                     );
+                    clips[corner] = clip;
                 }
             } else {
                 let spill_base = slot + a.x;
@@ -237,8 +243,9 @@ fn ms_vis_cutout(
                     let light = vec2<u32>((ac.r.y >> 16u) & 0xffu, ac.r.y >> 24u);
                     let pos = position + origin.xyz;
                     let block_l = max(f32(light.y), dynamic_block_light(pos));
+                    let clip = fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
                     vis_cutout_out.vertices[v_out + k] = VisMeshCutoutOut(
-                        fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w),
+                        clip,
                         vis_id,
                         vec2<f32>(uv) * uv_step,
                         layer,
@@ -246,6 +253,7 @@ fn ms_vis_cutout(
                         fade,
                         position,
                     );
+                    clips[k] = clip;
                 }
             }
         } else {
@@ -257,8 +265,9 @@ fn ms_vis_cutout(
                 let light = vec2<u32>((s.c.r.y >> 16u) & 0xffu, s.c.r.y >> 24u);
                 let pos = position + origin.xyz;
                 let block_l = max(f32(light.y), dynamic_block_light(pos));
+                let clip = fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
                 vis_cutout_out.vertices[v_out + k] = VisMeshCutoutOut(
-                    fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w),
+                    clip,
                     vis_mesh_id_raw(page, s.slot, s.packed),
                     vec2<f32>(uv) * uv_step,
                     layer,
@@ -266,11 +275,13 @@ fn ms_vis_cutout(
                     fade,
                     position,
                 );
+                clips[k] = clip;
             }
         }
 
         vis_cutout_out.primitives[p_out].indices = vec3<u32>(v_out, v_out + 1u, v_out + 2u);
         vis_cutout_out.primitives[p_out + 1u].indices = vec3<u32>(v_out, v_out + 2u, v_out + 3u);
+        $VIS_CUTOUT_PRIMITIVE_CULL_ASSIGN
     }
 }
 

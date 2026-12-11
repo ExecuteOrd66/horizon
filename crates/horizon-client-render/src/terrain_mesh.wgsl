@@ -1,5 +1,7 @@
 // Appended to terrain.wgsl (gfx/mesh_shader.rs): direct mesh-only (`task: None`) shader
-// with 1-lane-per-quad packed decode and 2D indirect dispatch safety.
+// with 1-lane-per-quad packed decode, 2D indirect dispatch safety, and optional register-only
+// `@builtin(cull_primitive)` conservative frustum/backface/sub-pixel culling (zero extra LDS,
+// zero workgroup barriers).
 
 // Compact 16-byte slice descriptors emitted by terrain_mesh_cull.wgsl:
 // - x: vertex_base (PACKED_BASE + 4 * slot or uncompressed vertex index)
@@ -7,15 +9,17 @@
 // - z: cached origin_idx (`block_slots[arena_slot >> 6u]`)
 // - w: flags (bits 0..7) | ((page & 0x3fu) << 8u)
 @group(2) @binding(0) var<storage, read> active_slices: array<vec4<u32>>;
-// x: pass_kind (1 = opaque, 2 = cutout), y: page_bits, z/w: reserved
+// x: pass_kind (1 = opaque, 2 = cutout), y: page_bits,
+// z: bitcast<u32>(viewport_width), w: bitcast<u32>(viewport_height)
 @group(2) @binding(1) var<uniform> mesh_draw: vec4<u32>;
-// Read-only view of pg.indirect:
+// Read-only view of pg.state:
 // [3]: opaque total_slices, [7]: cutout total_slices,
 // [8]: opaque wg_stride, [9]: cutout wg_stride, [10]: cutout slice_base
 @group(2) @binding(2) var<storage, read> draw_meta: array<u32>;
 
 struct MeshPrimitive {
     @builtin(triangle_indices) indices: vec3<u32>,
+    $PRIMITIVE_CULL_FIELD
 }
 
 struct TerrainMeshOutput {
@@ -35,15 +39,59 @@ fn slice_meta(wg: vec3<u32>) -> vec3<u32> {
     return vec3<u32>(local_slice, total_slices, slice_base);
 }
 
+// Conservative clip-frustum, backface/zero-area, and sub-pixel sample-center culling.
+// Preserves exact rasterizer coverage (uses 1/256 px sub-pixel guard band).
+fn cull_terrain_triangle(c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>) -> bool {
+    if c0.w <= 0.0 && c1.w <= 0.0 && c2.w <= 0.0 {
+        return true;
+    }
+    if c0.w <= 0.0 || c1.w <= 0.0 || c2.w <= 0.0 {
+        return false;
+    }
+    if (c0.x < -c0.w && c1.x < -c1.w && c2.x < -c2.w)
+        || (c0.x > c0.w && c1.x > c1.w && c2.x > c2.w)
+        || (c0.y < -c0.w && c1.y < -c1.w && c2.y < -c2.w)
+        || (c0.y > c0.w && c1.y > c1.w && c2.y > c2.w)
+        || (c0.z < 0.0 && c1.z < 0.0 && c2.z < 0.0)
+        || (c0.z > c0.w && c1.z > c1.w && c2.z > c2.w)
+    {
+        return true;
+    }
+    let ndc0 = c0.xy / c0.w;
+    let ndc1 = c1.xy / c1.w;
+    let ndc2 = c2.xy / c2.w;
+    // Backface & zero-area degenerate test (FrontFace::Ccw, CullMode::Back).
+    // Skip when world_view.x < 0 (mirrored world view flips winding).
+    let cross_ndc = (ndc1.x - ndc0.x) * (ndc2.y - ndc0.y) - (ndc2.x - ndc0.x) * (ndc1.y - ndc0.y);
+    if globals.world_view.x >= 0.0 && cross_ndc <= 0.0 {
+        return true;
+    }
+    let vp = vec2<f32>(bitcast<f32>(mesh_draw.z), bitcast<f32>(mesh_draw.w));
+    if vp.x > 0.0 && vp.y > 0.0 {
+        let s0 = vec2<f32>(ndc0.x * 0.5 + 0.5, 0.5 - ndc0.y * 0.5) * vp;
+        let s1 = vec2<f32>(ndc1.x * 0.5 + 0.5, 0.5 - ndc1.y * 0.5) * vp;
+        let s2 = vec2<f32>(ndc2.x * 0.5 + 0.5, 0.5 - ndc2.y * 0.5) * vp;
+        let mn = min(min(s0, s1), s2);
+        let mx = max(max(s0, s1), s2);
+        let eps = 1.0 / 256.0;
+        if ceil(mn.x - (0.5 + eps)) > floor(mx.x - (0.5 - eps))
+            || ceil(mn.y - (0.5 + eps)) > floor(mx.y - (0.5 - eps))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Decodes all 4 corners of a packed non-FULL quad from a single 3-word arena_page load,
 // sharing orientation, palette, UV table, layer, and origin across all 4 corners with
-// bit-exact parity against `packed_corner` in terrain.wgsl.
+// bit-exact parity against `packed_corner` in terrain.wgsl, returning clip positions in registers.
 fn emit_packed_terrain_quad(
     lo: vec3<u32>,
     hi: vec3<u32>,
     origin: vec4<f32>,
     v_out: u32,
-) {
+) -> array<vec4<f32>, 4> {
     let orient = (hi.z >> 12u) & 0x3ffffu;
     let block = vec3<u32>(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
     let axis = (orient >> 12u) & 3u;
@@ -67,6 +115,7 @@ fn emit_packed_terrain_quad(
     let layer = hi.x & 0xffffu;
     let uv_step = instance_step(origin.w);
 
+    var clips: array<vec4<f32>, 4>;
     for (var corner = 0u; corner < 4u; corner++) {
         let step = (start + select(corner, 4u - corner, dir == 1u)) & 3u;
         let dw = step >> 1u;
@@ -110,7 +159,7 @@ fn emit_packed_terrain_quad(
             | (mul_div_255(g, tb) << 16u)
             | alpha;
 
-        terrain_mesh_out.vertices[v_out + corner] = to_wire(terrain_vertex(
+        let wire = to_wire(terrain_vertex(
             position,
             vec2<f32>(uv_packed) * uv_step,
             layer,
@@ -119,7 +168,10 @@ fn emit_packed_terrain_quad(
             origin.xyz,
             origin.w,
         ));
+        terrain_mesh_out.vertices[v_out + corner] = wire;
+        clips[corner] = wire.clip;
     }
+    return clips;
 }
 
 @mesh(terrain_mesh_out) @workgroup_size($MESH_WG_SIZE)
@@ -149,6 +201,7 @@ fn ms_terrain(
         let origin = slot_origins[slice.z];
         let v_out = lane * 4u;
         let p_out = lane * 2u;
+        var clips: array<vec4<f32>, 4>;
 
         if q_base >= PACKED_BASE && q_base < FAR_BASE {
             let slot = (q_base - PACKED_BASE) >> 2u;
@@ -156,21 +209,31 @@ fn ms_terrain(
             let b = arena_page[slot * 3u + 1u];
             let c = arena_page[slot * 3u + 2u];
             if (c.y & 0x80000000u) == 0u {
-                emit_packed_terrain_quad(vec3<u32>(a.x, a.y, b.x), vec3<u32>(b.y, c.x, c.y), origin, v_out);
+                clips = emit_packed_terrain_quad(
+                    vec3<u32>(a.x, a.y, b.x),
+                    vec3<u32>(b.y, c.x, c.y),
+                    origin,
+                    v_out,
+                );
             } else {
                 let spill_base = slot + a.x;
                 for (var k = 0u; k < 4u; k++) {
-                    terrain_mesh_out.vertices[v_out + k] = to_wire(corner_vertex(arena_vertex(spill_base + k), origin));
+                    let wire = to_wire(corner_vertex(arena_vertex(spill_base + k), origin));
+                    terrain_mesh_out.vertices[v_out + k] = wire;
+                    clips[k] = wire.clip;
                 }
             }
         } else {
             for (var k = 0u; k < 4u; k++) {
                 let s = section_corner(q_base + k);
-                terrain_mesh_out.vertices[v_out + k] = to_wire(corner_vertex(s.c, origin));
+                let wire = to_wire(corner_vertex(s.c, origin));
+                terrain_mesh_out.vertices[v_out + k] = wire;
+                clips[k] = wire.clip;
             }
         }
 
         terrain_mesh_out.primitives[p_out].indices = vec3<u32>(v_out, v_out + 1u, v_out + 2u);
         terrain_mesh_out.primitives[p_out + 1u].indices = vec3<u32>(v_out, v_out + 2u, v_out + 3u);
+        $TERRAIN_PRIMITIVE_CULL_ASSIGN
     }
 }
