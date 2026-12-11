@@ -11536,7 +11536,7 @@ impl Renderer {
                 Some((_, depth)) => depth.texture().size(),
                 None => self.depth.as_ref().expect(WINDOW_DEPTH).texture().size(),
             };
-            let mesh_calls = mesh_terrain.prepare_gpu_cull_frame(
+            let Some(mesh_calls) = mesh_terrain.prepare_gpu_cull_frame(
                 &self.device,
                 &mut self.uploads,
                 &mut encoder,
@@ -11549,7 +11549,21 @@ impl Renderer {
                 eye.is_none(),
                 mesh_occluding,
                 self.own_timing.as_mut(),
-            );
+            ) else {
+                // Out of GPU memory growing a mesh page's buffers: legacy solid draws were
+                // already skipped for this frame, so abandon it instead of presenting with a
+                // missing page; `abandon_frame` calls `forget_uploads()` so the next frame retries.
+                return self.abandon_frame(frame_targets::Abandoned::grown(
+                    encoder,
+                    copies,
+                    surface_frame,
+                    fg_frames,
+                    backstop,
+                ));
+            };
+            // When two-phase mesh Hi-Z is active, both the color and visbuffer ID paths issue a
+            // second pair of indirect mesh commands per active page (opaque + cutout).
+            let phase2_mesh_calls = if mesh_occluding { mesh_calls } else { 0 };
             let translucent_calls = if flat_frame {
                 self.flat
                     .as_ref()
@@ -11563,7 +11577,7 @@ impl Renderer {
             } else {
                 translucent_draws as usize
             };
-            section_draw_calls = mesh_calls + translucent_calls;
+            section_draw_calls = mesh_calls + phase2_mesh_calls + translucent_calls;
         }
         // The frame draws into whatever `target_texture` gave: the surface's image,
         // a readback stand-in in the frame's format (a 0.2 pack's float frame, with
