@@ -63,6 +63,10 @@ impl Game<'_> {
         outer_dimension: Dim,
         f: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, TurnRefused> {
+        // What the guest's action changes is theirs (`block_changed_by`).
+        let player = horizon_world::level::change_cause::active()
+            .then(|| self.lan.as_ref()?.hub.guest(conn).map(|g| g.uuid))
+            .flatten();
         let swap = self.enter_guest_at(gi, conn, outer_dimension)?;
         // The mod calls this turn makes are this player's, for an event trace that follows them.
         let _turn = crate::game::native_profile_session::turn(self.lan_acting_uuid);
@@ -74,7 +78,13 @@ impl Game<'_> {
             });
             let dimension = (game.serving.is_some() || game.options.dedicated.is_some())
                 .then_some(game.dim.id());
-            let result = horizon_client::block_contact::in_level(dimension, || f(game));
+            let result = horizon_client::block_contact::in_level(dimension, || match player {
+                Some(uuid) => horizon_world::level::change_cause::scope(
+                    || horizon_world::level::change_cause::ChangeCause::Player(uuid),
+                    || f(game),
+                ),
+                None => f(game),
+            });
             game.drain_entity_inside();
             result
         }))
@@ -91,6 +101,8 @@ impl Game<'_> {
     ) -> R {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         self.leave_guest(swap);
+        // On a panic the record now holds what the turn did before it, as the world does: crash
+        // teardown saves both.
         match result {
             Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -1132,12 +1144,31 @@ impl Game<'_> {
             self.release_removed_vehicle(vehicle);
         }
         self.bind_current_hook_residency();
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+        {
+            if self.lan_guest_swaps.is_empty() {
+                self.observe_finished_guest(i);
+                while let Some(conn) = self.provenance_finished_guests.pop() {
+                    if let Some(index) = self.guest_index(conn) {
+                        self.observe_finished_guest(index);
+                    }
+                }
+            } else if !self.provenance_finished_guests.contains(&conn)
+                && self.provenance_guest_pending(i)
+            {
+                self.provenance_finished_guests.push(conn);
+            }
+        }
         for event in turn_events {
             match event {
                 MotionEvent::Health(horizon_client::health::HealthEvent::DamageBroadcast {
                     source,
                 }) => self.guest_damage_broadcast(conn, source),
                 MotionEvent::HurtSound(sound) => self.guest_hurt_sound(conn, sound),
+                MotionEvent::LavaBurn { pitch } => self.guest_lava_burn(conn, pitch),
                 _ => {}
             }
         }
@@ -1221,6 +1252,34 @@ impl Game<'_> {
         };
         self.audio.play_unshared(sound, Some(at), 1.0, 1.0);
         self.send_level_sound(LevelSound::new(sound, at, 1.0, 1.0), Some(conn));
+    }
+
+    /// `Entity.lavaHurt`'s GENERIC_BURN for a guest whose lava hit landed:
+    /// `playSound(null, ...)` in the player's source reaches every player
+    /// around, the burning one included.
+    pub(super) fn guest_lava_burn(&mut self, conn: u32, pitch: f32) {
+        let Some(at) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .map(|g| g.position)
+        else {
+            return;
+        };
+        let sound = "minecraft:entity.generic.burn";
+        // The host's local copy takes the packet's Players source, so muting
+        // the player category silences it on this side too.
+        self.audio.play_unshared_on(
+            mod_api::SoundSource::Players as usize,
+            sound,
+            Some(at),
+            0.4,
+            pitch,
+        );
+        self.send_level_sound(
+            LevelSound::new(sound, at, 0.4, pitch).in_source(mod_api::SoundSource::Players),
+            None,
+        );
     }
 
     /// `ServerLevel.players()` in turn: the host's own player, then each

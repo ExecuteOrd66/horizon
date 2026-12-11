@@ -164,6 +164,7 @@ pub(crate) fn pushing_flow<W: horizon_world::fluid_flow::FluidFlowWorld>(
 mod auto_jump;
 pub(crate) mod environment;
 use environment::fly_into_wall_damage;
+pub mod closest_space;
 mod fluids;
 pub mod ladder;
 pub mod surface;
@@ -322,6 +323,10 @@ pub enum MotionEvent {
     Health(crate::health::HealthEvent),
     /// `LivingEntity.handleDamageEvent`: the hurt sound the player hears.
     HurtSound(&'static str),
+    /// `Entity.lavaHurt`'s broadcast GENERIC_BURN after a landed lava hit.
+    LavaBurn {
+        pitch: f32,
+    },
     Fall(crate::landing::FallEvent),
     Recorded {
         mover: MoverType,
@@ -621,6 +626,10 @@ pub struct PlayerMotion {
     pub border: Option<horizon_core::geometry::border::BorderGeometry>,
     /// A mod's boxes in which the level's blocks don't stop this player (arismoko/horizon#3717).
     pub collision_exclusions: horizon_world::collision_exclusions::CollisionExclusions,
+    /// Where its moves' collisions looked for blocks while something keeps them (the anticheat's
+    /// recorder, whose window has the blocks a replay read): a move's swept box, and an edge
+    /// back-off's probes as one box.
+    pub collision_reads: Option<Vec<Aabb>>,
 }
 impl PlayerMotion {
     /// `ServerGamePacketListenerImpl.handleMovePlayer`: the movement the client
@@ -1340,12 +1349,25 @@ impl MotionWorld<'_, '_, '_> {
         self.player.replaying = true;
         let result = match self.try_fast_stationary_replayed_tick(keys, sprinting) {
             Ok(true) => Ok(()),
-            Ok(false) => self.local_tick(keys, false, |world, _, _| {
-                if world.player.sprinting == sprinting {
-                    Ok(())
-                } else {
-                    world.player.set_sprinting(sprinting)
+            Ok(false) => self.local_tick(keys, false, |world, keys, in_water| {
+                if world.player.sprinting != sprinting {
+                    return world.player.set_sprinting(sprinting);
                 }
+                // LocalPlayer.aiStep with the sprint key held: a client that may start a sprint
+                // does, and one that must stop it (against a wall) stops it again in the same
+                // tick. It says nothing of either, but the stop takes the movement speed's sprint
+                // modifier, which the server's attributes may have left it with after its sprint
+                // ended (ClientPacketListener.handleUpdateAttributes takes them as sent).
+                if !sprinting && keys.sprint && world.player.has_sprint_modifier() {
+                    let under_water = world.eyes_in_swimmable_fluid();
+                    let conditions = world
+                        .player
+                        .sprint_conditions_for_swim(in_water, under_water);
+                    if conditions.can_start(keys.direction()[1] > 1.0e-5) {
+                        world.player.set_sprint_modifier(false)?;
+                    }
+                }
+                Ok(())
             }),
             Err(err) => Err(err),
         };
@@ -2403,7 +2425,11 @@ impl MotionWorld<'_, '_, '_> {
     fn lava_cauldron_inside(&mut self) -> Result<()> {
         self.player.ticks_frozen = 0;
         self.player.ignite_for_ticks(300)?;
-        self.environment_hurt("minecraft:lava", 4.0)
+        if self.environment_hurt("minecraft:lava", 4.0)? {
+            let pitch = 2.0 + self.player.random.next_float() * 0.4;
+            self.player.events.push(MotionEvent::LavaBurn { pitch });
+        }
+        Ok(())
     }
     /// `LayeredCauldronBlock.entityInside`: on a server, a burning player
     /// asks for the cauldron's `handleEntityOnFireInside` (runBefore
@@ -2735,6 +2761,9 @@ impl EdgeBackoffWorld for MotionWorld<'_, '_, '_> {
         Ok(self.player.ground.on_ground)
     }
     fn no_collision(&mut self, bounds: Aabb) -> Result<bool> {
+        if let Some(reads) = &mut self.player.collision_reads {
+            reads.push(bounds);
+        }
         self.no_player_collision(bounds)
     }
 }
@@ -2794,18 +2823,34 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
             fall_distance: self.player.fall_distance,
             query_budget: 1_000_000,
         };
-        edge_backoff::back_off_from_edge(self, input)
-            .map_err(|e| io::Error::other(e.to_string()).into())
+        let kept = self.player.collision_reads.as_ref().map(Vec::len);
+        let backed = edge_backoff::back_off_from_edge(self, input)
+            .map_err(|e| io::Error::other(e.to_string()).into());
+        // Up to one probe per 0.05 blocks of the move: kept as the box around them all.
+        if let (Some(kept), Some(reads)) = (kept, &mut self.player.collision_reads) {
+            let probes = reads.drain(kept..).reduce(Aabb::union_bounds);
+            reads.extend(probes);
+        }
+        backed
     }
     fn collide(&mut self, movement: Vec3) -> Result<Vec3> {
         let max_step = self.player.attribute("minecraft:step_height")? as f32;
+        let bounds = self.player.bounds();
+        if let Some(reads) = &mut self.player.collision_reads {
+            // What `resolve_world_movement` scans at most: the sweep, and a step's raised box.
+            reads.push(bounds.expand_towards(movement).expand_towards(Vec3::new(
+                0.0,
+                f64::from(max_step.max(0.0)),
+                0.0,
+            )));
+        }
         Ok(collision_exclusions::resolve_world_movement(
             &mut self.movement_collisions(),
             &self.player.collision_exclusions,
             MovementRequest {
                 entity: EntityIdentity(0),
                 context: self.context(),
-                bounds: self.player.bounds(),
+                bounds,
                 movement,
                 max_step,
                 on_ground: self.player.ground.on_ground,
@@ -3612,7 +3657,9 @@ impl crate::block_contact::InsideWalk for PlayerInside<'_, '_, '_, '_> {
         // (`entity.hurt`, the fire and the fill level), and WitherRoseBlock's
         // server-side effect.
         match name {
-            "minecraft:cactus" => self.m.environment_hurt("minecraft:cactus", 1.0)?,
+            "minecraft:cactus" => {
+                self.m.environment_hurt("minecraft:cactus", 1.0)?;
+            }
             "minecraft:lava_cauldron" => self.m.lava_cauldron_inside()?,
             "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron" => {
                 self.m.layered_cauldron_inside(p);

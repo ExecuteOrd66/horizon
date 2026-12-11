@@ -12,9 +12,7 @@ mod normalise;
 
 use horizon_server_files::chat_guard::{self, ChatGuard, Loaded, Place};
 pub use horizon_server_files::chat_guard::{Action, Mute};
-pub use horizon_server_files::duration::{
-    DurationUnit, duration_parts, duration_text, now_millis, parse_duration,
-};
+pub use horizon_server_files::duration::{duration_text, now_millis};
 pub use normalise::{Run, Text};
 
 /// The list built into the game, used when `words_file` is empty.
@@ -548,7 +546,7 @@ pub fn load(server_toml: &str, dir: &Path) -> Loaded {
         Err(e) => {
             loaded.log.push((
                 "ERROR",
-                format!("server.toml: {e}; the chat filter stays off"),
+                format!("server.toml: {e}; text_allowed refuses nothing extra"),
             ));
             return loaded;
         }

@@ -1268,7 +1268,9 @@ fn dimension_transition_screen_is_selected_at_entry_drawn_and_dropped() {
 }
 
 /// Spawns the connected client in the overworld as entity 7, profile 42.
-fn spawn_menu_test(game: &mut super::Game<'_>) -> horizon_protocol::packets::play::SpawnInfo {
+pub(crate) fn spawn_menu_test(
+    game: &mut super::Game<'_>,
+) -> horizon_protocol::packets::play::SpawnInfo {
     use horizon_client::level_loading::Reason;
     use horizon_protocol::packets::play::SpawnInfo;
     let spawn = SpawnInfo {
@@ -1385,7 +1387,7 @@ fn stock_click_predictions_match_loopback_packets_with_or_without_listener() {
                     item: Some(Stack::new(dirt, 3)),
                 }))
                 .unwrap();
-                game.remote.as_mut().unwrap().state_id = 17;
+                game.remote.as_mut().unwrap().inventory_state_id = 17;
 
                 assert!(!game.click_open_inventory(Some(999), 0, Input::Pickup));
                 assert!(game.click_open_inventory(Some(0), 0, Input::Pickup));
@@ -1572,7 +1574,7 @@ fn client_menu_reads_follow_packets_and_lifetimes() {
         game.screen = Screen::Creative;
         assert!(!menu.click(game, &[pickup(36)]));
         game.screen = screen;
-        game.remote.as_mut().unwrap().state_id = 17;
+        game.remote.as_mut().unwrap().inventory_state_id = 17;
         assert!(menu.click(game, &[pickup(36)]));
         let (id, body) = reader.recv().unwrap();
         let play::Serverbound::ContainerClick(sent) = play::Serverbound::decode(id, &body).unwrap()
@@ -4884,6 +4886,7 @@ fn a_predicted_throw_from_a_slot_swings_the_hand() {
     };
     let mut menu = Menu::new(Kind::Inventory);
     let cobblestone = ItemStack {
+        stack_id: horizon_core::provenance::StackId::NONE,
         item: "minecraft:cobblestone".into(),
         count: 16,
         damage: 0,
@@ -5366,7 +5369,7 @@ fn leaving_a_realm_returns_to_realms_and_a_server_to_its_list() {
 #[test]
 #[ignore = "daily"]
 fn a_servers_mannequin_is_drawn_in_its_pose() {
-    use super::super::{Game, execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
     use horizon_client::pose::Pose;
     use horizon_protocol::{
         entity_data::{Value, serializer},
@@ -5407,6 +5410,193 @@ fn a_servers_mannequin_is_drawn_in_its_pose() {
             game.tick_remote_entities(true);
         }
         assert_eq!(mannequin(game).extra.swim.amount(1.0), 1.0, "swum forward");
+    });
+}
+#[test]
+#[ignore = "daily"]
+fn npc_skin_survives_same_frame_player_info_remove_and_respawn_clears_weather() {
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use horizon_client::skins::Textures;
+    use horizon_protocol::packets::play::{self, Clientbound as C};
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "npc-weather-client").unwrap();
+
+        let npc_uuid: u128 = 0x1234_5678_9abc_def0_1234_5678_9abc_def0;
+        let tex = Textures {
+            skin: Some("skins/npc".into()),
+            slim: true,
+            ..Textures::default()
+        };
+        game.remote
+            .as_mut()
+            .unwrap()
+            .skin_textures
+            .insert(npc_uuid, tex.clone());
+
+        let player_kind = game
+            .remote
+            .as_ref()
+            .unwrap()
+            .builtin
+            .get("minecraft:entity_type")
+            .unwrap()
+            .id("minecraft:player")
+            .unwrap();
+        game.handle_packet(C::AddEntity(play::AddEntity {
+            id: 901,
+            uuid: npc_uuid,
+            kind: player_kind,
+            position: [1.0, 64.0, 1.0],
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        }))
+        .unwrap();
+        game.handle_packet(C::PlayerInfoRemove(play::PlayerInfoRemove {
+            uuids: vec![npc_uuid],
+        }))
+        .unwrap();
+        assert_eq!(
+            game.remote
+                .as_ref()
+                .unwrap()
+                .level_player_textures
+                .get(&901),
+            Some(&tex)
+        );
+
+        // Cross-dimension respawn clears rain/thunder weather.
+        game.world.weather.raining = true;
+        game.world.weather.thundering = true;
+        game.world.weather.rain_level = (1.0, 1.0);
+        game.world.weather.thunder_level = (1.0, 1.0);
+        game.handle_packet(C::Respawn(play::Respawn {
+            spawn: play::SpawnInfo {
+                dimension_type: 1,
+                dimension: "minecraft:the_nether".into(),
+                seed: 123,
+                game_type: 0,
+                previous_game_type: None,
+                debug: false,
+                flat: false,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 63,
+            },
+            keep: 0,
+        }))
+        .unwrap();
+        assert!(!game.world.weather.raining);
+        assert!(!game.world.weather.thundering);
+        assert_eq!(game.world.weather.rain_level, (0.0, 0.0));
+        assert_eq!(game.world.weather.thunder_level, (0.0, 0.0));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn open_screen_replacement_clears_station_and_separates_container_state_ids() {
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use horizon_client::menu::Input;
+    use horizon_core::nbt::Tag;
+    use horizon_protocol::{
+        item::Stack,
+        packets::play::{self, Clientbound as C},
+    };
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let (mut reader, _writer) = connect_menu_test(game);
+
+        let anvil = game
+            .remote
+            .as_ref()
+            .unwrap()
+            .builtin
+            .get("minecraft:menu")
+            .unwrap()
+            .id("minecraft:anvil")
+            .unwrap();
+        let chest = game
+            .remote
+            .as_ref()
+            .unwrap()
+            .builtin
+            .get("minecraft:menu")
+            .unwrap()
+            .id("minecraft:generic_9x3")
+            .unwrap();
+
+        // 1. Open anvil station, then replace directly with a chest without ContainerClose.
+        game.handle_packet(C::OpenScreen(play::OpenScreen {
+            container: 1,
+            menu: anvil,
+            title: Tag::String("Anvil".into()),
+        }))
+        .unwrap();
+        assert!(game.station.is_some());
+
+        game.handle_packet(C::OpenScreen(play::OpenScreen {
+            container: 2,
+            menu: chest,
+            title: Tag::String("Menu".into()),
+        }))
+        .unwrap();
+        assert!(
+            game.station.is_none(),
+            "replacing a workstation with a chest must clear self.station"
+        );
+        assert!(game.container.is_some());
+        assert_eq!(game.remote_menu(), (2, "minecraft:generic_9x3".to_owned()));
+
+        // 2. While container 2 has a carried item and state_id=7, ContainerSetContent(0, state=42)
+        //    must NOT wipe game.carried and must update inventory_state_id independently.
+        let stone = game.item_id("minecraft:stone");
+        game.handle_packet(C::ContainerSetContent(play::ContainerSetContent {
+            container: 2,
+            state: 7,
+            items: vec![None; 27 + 36],
+            carried: Some(Stack::new(stone, 4)),
+        }))
+        .unwrap();
+        assert_eq!(game.carried.as_ref().map(|s| s.count), Some(4));
+
+        game.handle_packet(C::ContainerSetContent(play::ContainerSetContent {
+            container: 0,
+            state: 42,
+            items: vec![None; 46],
+            carried: None,
+        }))
+        .unwrap();
+        assert_eq!(
+            game.carried.as_ref().map(|s| s.count),
+            Some(4),
+            "container 0 sync must not clear carried item while container 2 is open"
+        );
+        let r = game.remote.as_ref().unwrap();
+        assert_eq!(r.inventory_state_id, 42);
+        assert_eq!(r.menu_state_id, 7);
+
+        // 3. After closing container 2, throwing/clicking in inventory uses inventory_state_id (42).
+        game.handle_packet(C::ContainerClose(play::ContainerClose { container: 2 }))
+            .unwrap();
+        game.throw_click(false, Input::Throw);
+        let mut got_click = false;
+        for _ in 0..8 {
+            let (id, body) = reader.recv().unwrap();
+            if let Ok(play::Serverbound::ContainerClick(click)) =
+                play::Serverbound::decode(id, &body)
+            {
+                assert_eq!(click.container, 0);
+                assert_eq!(click.state, 42);
+                got_click = true;
+                break;
+            }
+        }
+        assert!(got_click, "expected ContainerClick with inventory state_id 42");
     });
 }
 
@@ -5473,5 +5663,61 @@ fn mannequin_resolves_profile_texture_and_slim_model_overrides() {
         let m3 = game.mobs.iter().find(|m| m.id == 102).unwrap();
         assert_eq!(m3.skin, None);
         assert!(m3.slim);
+    });
+}
+
+/// `ClientMannequin.tick` and `PlayerInfo.getSkin` resolve a skin whatever the HUD shows: a
+/// server's player gets its skin on a frame with chat open or the HUD hidden (F1), not only
+/// on frames that draw the tab list layer.
+#[test]
+#[ignore = "daily"]
+fn a_servers_player_gets_its_skin_with_chat_open_or_the_hud_hidden() {
+    use super::super::{Screen, native_entity_refs::tests::with_client_game};
+    use horizon_client::{mobs::Mob, motion::PlayerMotion};
+    use horizon_core::geometry::Vec3;
+
+    with_client_game(|game| {
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "skins-client").unwrap();
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+        game.player.as_mut().unwrap().entity_id = 42;
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let player = crate::game::perspective::player_type(&root).unwrap();
+        game.mobs
+            .push(Mob::new(66, player, Vec3::new(2.0, 0.0, 0.0), 0.0));
+        let remote = game.remote.as_mut().unwrap();
+        remote.entity_id = 42;
+        remote.logged_in = true;
+        remote.level_players.insert(66, 0x1234);
+        let skin =
+            |game: &super::Game<'_>| game.mobs.iter().find(|m| m.id == 66).unwrap().skin.clone();
+
+        for (screen, hide_gui) in [
+            (Screen::Chat, false),
+            (Screen::Playing, true),
+            (Screen::Social, false),
+            (Screen::Social, true),
+        ] {
+            game.screen = screen;
+            game.ui.hide_gui = hide_gui;
+            game.mobs.iter_mut().find(|m| m.id == 66).unwrap().skin = None;
+            let saved_slots = std::mem::replace(
+                &mut game.skin_slots,
+                horizon_client::skins::SkinSlots::new(1),
+            );
+            assert_eq!(game.skin_slots.place("test:drawn".into()), Some((0, None)));
+            game.skin_downloads.borrow_mut().drawn("test:drawn");
+            let _ = game.hud_layers([320, 240]);
+            let evicted = game.skin_slots.place("test:other".into());
+            game.skin_slots = saved_slots;
+            assert!(
+                skin(game).is_some(),
+                "{screen:?}, hide_gui {hide_gui}: the player wears a skin"
+            );
+            assert_eq!(
+                evicted, None,
+                "{screen:?}, hide_gui {hide_gui}: skin slots flush only once per frame"
+            );
+        }
     });
 }

@@ -621,7 +621,8 @@ pub(super) struct Remote {
     /// The open menu's title as the server named it, with its styles.
     menu_title: Option<horizon_client::text::Text>,
     menu_title_snapshot: Option<Arc<mod_api::Text>>,
-    pub(in crate::game) state_id: i32,
+    pub(in crate::game) inventory_state_id: i32,
+    pub(in crate::game) menu_state_id: i32,
     use_target: Option<[i32; 3]>,
     /// A mod menu's extra data, kept for the `OpenScreen` of its window that
     /// follows (`horizon:menu_extra`).
@@ -774,6 +775,10 @@ pub(super) struct Remote {
     /// Whether the main and off hand still wait for the server's answer to
     /// a SWAP_ITEM_WITH_OFFHAND (`remote_hand_slot_set`).
     swap_answer: [bool; 2],
+    /// Whether each hand's last `UseItem` was of an item whose `Item.use` changes nothing on
+    /// this client (a fire charge in the air): the server's next update of that slot is
+    /// a stack vanilla's client never had, so the hand re-equips (`remote_hand_slot_set`).
+    unpredicted_use: [bool; 2],
     stop_mining: bool,
     placing: Option<([i32; 3], u64)>,
     /// `CommonPlayerSpawnInfo.isFlat`: the level is a superflat one.
@@ -2195,6 +2200,14 @@ impl ClientMenu {
 }
 
 impl Remote {
+    pub(in crate::game) fn state_id_for(&self, container: i32) -> i32 {
+        if container == 0 {
+            self.inventory_state_id
+        } else {
+            self.menu_state_id
+        }
+    }
+
     pub(super) fn set_menu_title(&mut self, title: Option<horizon_client::text::Text>) {
         self.menu_title_snapshot = title.try_into_api().ok().flatten().map(Arc::new);
         self.menu_title = title;
@@ -2532,6 +2545,9 @@ mod previous_game_mode_tests;
 
 #[cfg(test)]
 mod respawn_cooldown_tests;
+
+#[cfg(test)]
+mod unpredicted_use_tests;
 
 #[cfg(test)]
 mod effect_blend_tests;

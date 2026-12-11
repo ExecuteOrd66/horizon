@@ -1366,7 +1366,7 @@ impl ChunkEncoder {
                 .or_else(|| pot_tag(chunk, hidden.pos))
                 .map(|tag| (kind, tag));
         }
-        let entities = chunk.block_entities.iter().cloned().collect();
+        let entities: FxHashMap<_, _> = chunk.block_entities.iter().cloned().collect();
         let body = self
             .prepare_view(chunk, &entities, SectionMask::ALL, Some(&wires))
             .write();
@@ -1503,29 +1503,29 @@ impl ChunkEncoder {
         }
     }
 
-    fn body(
+    fn body<E: std::hash::BuildHasher>(
         &self,
         chunk: &Chunk,
-        block_entities: &HashMap<(i32, i32, i32), BlockEntity>,
+        block_entities: &HashMap<(i32, i32, i32), BlockEntity, E>,
         around: SectionMask,
     ) -> Vec<u8> {
         self.prepare(chunk, block_entities, around).write()
     }
 
     /// What of a column's body reads the level or the caches.
-    fn prepare(
+    fn prepare<E: std::hash::BuildHasher>(
         &self,
         chunk: &Chunk,
-        block_entities: &HashMap<(i32, i32, i32), BlockEntity>,
+        block_entities: &HashMap<(i32, i32, i32), BlockEntity, E>,
         around: SectionMask,
     ) -> Prepared {
         self.prepare_view(chunk, block_entities, around, None)
     }
 
-    fn prepare_view(
+    fn prepare_view<E: std::hash::BuildHasher>(
         &self,
         chunk: &Chunk,
-        block_entities: &HashMap<(i32, i32, i32), BlockEntity>,
+        block_entities: &HashMap<(i32, i32, i32), BlockEntity, E>,
         around: SectionMask,
         view: Option<&TerrainWires>,
     ) -> Prepared {
@@ -1611,10 +1611,10 @@ impl ChunkEncoder {
         .encode()
     }
 
-    pub fn encode(
+    pub fn encode<E: std::hash::BuildHasher>(
         &self,
         chunk: &Chunk,
-        block_entities: &HashMap<(i32, i32, i32), BlockEntity>,
+        block_entities: &HashMap<(i32, i32, i32), BlockEntity, E>,
     ) -> LevelChunkWithLight {
         let mut packet = self.encode_blocks(chunk, block_entities);
         packet.light = self.light_data(chunk, SectionMask::ALL);
@@ -1622,10 +1622,10 @@ impl ChunkEncoder {
     }
 
     /// The packet without its light.
-    fn encode_blocks(
+    fn encode_blocks<E: std::hash::BuildHasher>(
         &self,
         chunk: &Chunk,
-        block_entities: &HashMap<(i32, i32, i32), BlockEntity>,
+        block_entities: &HashMap<(i32, i32, i32), BlockEntity, E>,
     ) -> LevelChunkWithLight {
         let (wires, block_entities) = self.blocks(chunk, block_entities, None);
         LevelChunkWithLight {
@@ -1656,10 +1656,10 @@ impl ChunkEncoder {
 
     /// The level's sections on the wire, and the column's block entities in
     /// the packet's order.
-    fn blocks(
+    fn blocks<E: std::hash::BuildHasher>(
         &self,
         chunk: &Chunk,
-        block_entities: &HashMap<(i32, i32, i32), BlockEntity>,
+        block_entities: &HashMap<(i32, i32, i32), BlockEntity, E>,
         view: Option<&TerrainWires>,
     ) -> (Vec<Arc<[u8]>>, Vec<BlockEntityInfo>) {
         let mut wires = Vec::with_capacity(self.sections.len());
@@ -1685,10 +1685,10 @@ impl ChunkEncoder {
         (wires, entity_infos)
     }
 
-    fn chunk_entity_info(
+    fn chunk_entity_info<E: std::hash::BuildHasher>(
         &self,
         chunk: &Chunk,
-        block_entities: &HashMap<(i32, i32, i32), BlockEntity>,
+        block_entities: &HashMap<(i32, i32, i32), BlockEntity, E>,
         section: usize,
         index: u16,
         state: u32,
@@ -1942,7 +1942,13 @@ pub fn pot_tag(chunk: &Chunk, pos: (i32, i32, i32)) -> Option<Tag> {
     })?;
     let entries: Vec<_> = ["sherds", "LootTable", "LootTableSeed", "item"]
         .into_iter()
-        .filter_map(|k| Some((k, at.get(k)?.clone())))
+        .filter_map(|k| {
+            let mut value = at.get(k)?.clone();
+            if k == "item" {
+                crate::save::strip_provenance(&mut value);
+            }
+            Some((k, value))
+        })
         .collect();
     (!entries.is_empty()).then(|| Tag::compound(entries))
 }
@@ -2485,6 +2491,80 @@ mod tests {
         let mut w = horizon_protocol::buf::Writer::new();
         encoder.coder.section(section).0.write(&mut w);
         w.data
+    }
+
+    #[test]
+    fn provenance_pot_update_bytes_hide_outer_and_nested_stack_ids() {
+        use crate::items::ItemStack;
+        use horizon_core::provenance::{StackId, with_disk_codec};
+
+        let encode = |outer, inner| {
+            let mut item = ItemStack::new("minecraft:shulker_box", 1);
+            let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+            item.stack_id = outer;
+            sword.stack_id = inner;
+            item.data_mut().container.push((0, sword));
+            let saved = with_disk_codec(|| crate::save::item_to_nbt(&item));
+            let mut chunk = Chunk::empty(0, 0);
+            Arc::make_mut(chunk.saved.get_or_insert_default())
+                .block_entities
+                .push(Tag::compound([
+                    ("id", Tag::String("minecraft:decorated_pot".into())),
+                    ("x", Tag::Int(0)),
+                    ("y", Tag::Int(64)),
+                    ("z", Tag::Int(0)),
+                    ("item", saved.clone()),
+                ]));
+            let tag = pot_tag(&chunk, (0, 64, 0)).unwrap();
+            let bytes = horizon_core::nbt::write_network(&tag, Default::default()).unwrap();
+            (saved, bytes)
+        };
+        let (plain, plain_bytes) = encode(StackId::NONE, StackId::NONE);
+        let (tracked, tracked_bytes) = encode(StackId::new(5, 32), StackId::new(5, 33));
+        assert_ne!(plain, tracked, "fixture actually stores both identities");
+        assert_eq!(tracked_bytes, plain_bytes);
+    }
+
+    #[test]
+    fn provenance_chunk_packet_keeps_disk_ids_private() {
+        use crate::items::ItemStack;
+        use horizon_core::provenance::StackId;
+        let states = ["minecraft:air", "minecraft:chest", "minecraft:oak_shelf"]
+            .map(|name| (Arc::<str>::from(name), false));
+        let builtin = Builtin::parse(
+            r#"{"minecraft:block_entity_type":{"entries":{"minecraft:chest":{"protocol_id":1},"minecraft:shelf":{"protocol_id":2}}}}"#,
+        ).unwrap();
+        let mut encoder = ChunkEncoder::new(states, &builtin, &[], &[]);
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(0, 64, 0, 1);
+        chunk.set(1, 64, 0, 2);
+        let untracked = ItemStack::new("minecraft:netherite_sword", 1);
+        let mut tracked = untracked.clone();
+        tracked.stack_id = StackId::new(5, 32);
+        let encode = |encoder: &mut ChunkEncoder, item: ItemStack| {
+            let chest = BlockEntity::Chest(vec![Some(item.clone())]);
+            let shelf = BlockEntity::Shelf(Box::new(crate::chunk::block_entity::Shelf {
+                items: [Some(item), None, None],
+                ..Default::default()
+            }));
+            let entities = HashMap::from([((0, 64, 0), chest), ((1, 64, 0), shelf)]);
+            let sent = encoder.encode(&chunk, &entities).chunk.block_entities;
+            assert!(
+                !sent.is_empty(),
+                "shelf stack must be transmitted by the chunk packet"
+            );
+            sent.into_iter()
+                .map(|entity| entity.tag)
+                .collect::<Vec<_>>()
+        };
+        let plain = encode(&mut encoder, untracked);
+        let tracked = encode(&mut encoder, tracked);
+        assert_eq!(tracked, plain);
+        assert!(
+            tracked
+                .iter()
+                .all(|tag| !format!("{tag:?}").contains("horizon:stack_id"))
+        );
     }
 
     #[test]
