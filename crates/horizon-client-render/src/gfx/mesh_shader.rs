@@ -1102,6 +1102,11 @@ impl MeshSectionStore {
     ) -> Option<usize> {
         let teleported = is_teleport(self.last_camera, camera);
         self.last_camera = Some(camera);
+        if teleported {
+            for pg in self.gpu_pages.values_mut() {
+                pg.seen_needs_reset = true;
+            }
+        }
         let retest_phase = self.frame_counter & 3;
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
@@ -1167,7 +1172,7 @@ impl MeshSectionStore {
             let res_count = pg.resident_count;
             let slice_cap = pg.slice_capacity as u32;
 
-            if pg.seen_needs_reset || teleported {
+            if pg.seen_needs_reset {
                 let words = seen_bitset_words(res_count as usize);
                 if self.scratch_seen_ones.len() < words {
                     self.scratch_seen_ones.resize(words, u32::MAX);
