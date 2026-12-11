@@ -395,11 +395,12 @@ impl Game<'_> {
         if self.lan.is_none() {
             return;
         }
-        // Outside a server only the respawns at the world spawn wait for chunks.
+        // Pending arrivals first (command, respawn and portal trips whose
+        // destination has loaded), then portal progression: both are this
+        // host's server pass, on the integrated server thread, a dedicated
+        // server and a lan host alike. The host's presence above is already
+        // the server check; dedicated launch arguments no longer gate it.
         self.arrive_server_trips();
-        if self.options.dedicated.is_none() {
-            return;
-        }
         self.carry_riders_through_portals();
         let Some(host) = self.lan.as_ref() else {
             return;

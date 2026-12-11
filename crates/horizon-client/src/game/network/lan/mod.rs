@@ -3190,6 +3190,8 @@ impl Game<'_> {
         self.lan_flush_effects();
         self.lan_living_flags();
         self.lan_stuck(paused);
+        // Pending arrivals and portal progression for this host's players:
+        // one server pass, whatever launch arguments this host runs with.
         self.tick_server_travel();
         self.lan_swings();
         self.lan_update_streaming();

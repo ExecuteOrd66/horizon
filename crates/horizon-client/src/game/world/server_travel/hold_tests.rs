@@ -579,7 +579,6 @@ fn a_cross_level_tp_finds_the_sleeper_again_after_a_listener_removes_a_fake() {
 fn a_level_without_portal_blocks_passes_idle_guests_by_and_sees_a_portal_written() {
     let mut resources = None;
     let (mut game, _rx) = server(&mut resources);
-    game.options.dedicated = Some(Vec::new());
     let state = |game: &Game<'_>| {
         let host = game.lan.as_ref().unwrap();
         (
