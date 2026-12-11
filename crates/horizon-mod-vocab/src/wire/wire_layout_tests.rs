@@ -67,7 +67,19 @@ fn checked_records_have_declared_field_bytes() {
     let key = ItemKey::from_slot(0).unwrap();
     let mut stack = ItemStack::new(key, 7).unwrap();
     stack.set_damage(11);
-    fields(stack.clone(), (key, 7u32, Some(11u32), None::<Components>));
+    let mut tracked = stack.clone();
+    crate::__private::set_item_stack_origin(
+        &mut tracked,
+        horizon_core::provenance::StackId::new(1, 7),
+    );
+    fields(
+        tracked.clone(),
+        (key, 7u32, Some(11u32), None::<Components>),
+    );
+    let mut encoded = Writer::new();
+    encoded.put(&tracked);
+    let decoded: ItemStack = Reader::decode(encoded.bytes()).unwrap();
+    assert!(!crate::__private::item_stack_origin(&decoded).is_tracked());
     fields(
         ItemResource::of(&stack),
         (ItemStack::new(key, 1)
@@ -1312,5 +1324,38 @@ fn the_derive_compiles_where_prelude_names_are_shadowed_and_means_the_same() {
     assert_eq!(
         Reader::decode::<plain::Choice>(out.bytes()).unwrap_err(),
         Reader::decode::<shadowed::Choice>(out.bytes()).unwrap_err()
+    );
+}
+
+#[test]
+fn a_node_command_is_its_command_bytes_then_its_node() {
+    // `register_commands` and `register_client_commands` share `Command`, which carries no node:
+    // the node travels in `NodeCommand`, beside it, so a plain command's bytes do not change.
+    let bytes = |put: &dyn Fn(&mut Writer)| {
+        let mut out = Writer::new();
+        put(&mut out);
+        out.bytes().to_vec()
+    };
+    assert_eq!(
+        bytes(&|out| out.put(&Command::op("pay <amount:integer>", 3))),
+        bytes(&|out| {
+            out.put(&"pay <amount:integer>".to_owned());
+            out.put(&3u8);
+            out.put(&None::<String>);
+        })
+    );
+    let node = PermissionNode {
+        name: "economy.pay".to_owned(),
+        value_type: PermissionValueType::Boolean,
+    };
+    let with_node = Command::new("pay").with_node(&node);
+    assert_eq!(with_node.command, Command::new("pay"));
+    assert_eq!(with_node.node, node);
+    assert_eq!(
+        bytes(&|out| out.put(&with_node)),
+        bytes(&|out| {
+            out.put(&Command::new("pay"));
+            out.put(&node);
+        })
     );
 }

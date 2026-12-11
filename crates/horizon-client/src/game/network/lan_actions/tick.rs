@@ -114,6 +114,7 @@ impl Game<'_> {
                 );
                 continue;
             }
+            self.guest_return_retained_inputs(gi);
             // ServerPlayerGameMode.tick: `gameTicks` counts on, then a delayed destroy, while one
             // stands, runs in place of the dig's branch for the whole tick (its `else if`): the
             // dig sends no level event 2019 or 2020 and no crack stage.
@@ -402,3 +403,7 @@ mod fall_sound_tests;
 #[cfg(test)]
 #[path = "tests/player_cramming_tests.rs"]
 mod player_cramming_tests;
+
+#[cfg(test)]
+#[path = "tests/riptide_decided_tests.rs"]
+mod riptide_decided_tests;
