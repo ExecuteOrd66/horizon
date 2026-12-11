@@ -1816,12 +1816,16 @@ pub struct Renderer {
     visbuf: Option<visbuffer::Visbuffer>,
     /// Hardware task+mesh solid terrain (`mesh_shader`, `HORIZON_MESH_SHADER=1`).
     mesh_terrain: Option<surface_setup::mesh_shader::MeshTerrain>,
+    /// Remaining frames to fall back to the legacy solid path after a mesh page-buffer OOM.
+    mesh_oom_fallback_frames: u32,
     /// `flat` draws this frame's sections (off: the per-section draws).
     flat_on: bool,
     /// Occlusion culling of solid section draws, where the GPU's instance
     /// counts reach a multi-draw's entries (Vulkan, Metal).
     cull: Option<cull::Cull>,
     cull_on: bool,
+    /// Explicit non-Hi-Z occlusion override (`HORIZON_GPU_CULL=shader|early`).
+    cull_non_hiz_override: bool,
     /// Solid quads facing away from the eye are left out (`mesher::Sides`).
     sides_on: bool,
     /// The near solid sections culled and drawn on the GPU (`gpu_culling`): its pass,
@@ -5044,6 +5048,7 @@ impl Renderer {
         // the fragment shader (`InShader`), `early` forces early-depth box
         // rasterization (`Early`) where supported (A/B checks).
         let cull_env = std::env::var("HORIZON_GPU_CULL");
+        let cull_non_hiz_override = matches!(cull_env.as_deref(), Ok("shader" | "early"));
         let adapter_info = adapter.get_info();
         let mut cull = cull::Cull::supported(&adapter, &device)
             .filter(|_| occlusion_culling_requested(&adapter_info, cull_env.as_deref().ok()))
@@ -5191,9 +5196,11 @@ impl Renderer {
             #[cfg(debug_assertions)]
             gpu_checks: 0,
             cull,
+            cull_non_hiz_override,
             flat,
             visbuf,
             mesh_terrain,
+            mesh_oom_fallback_frames: 0,
             sky,
             sky_base,
             sky_base_after_solid,
@@ -10011,7 +10018,14 @@ impl Renderer {
         // the frame has draws enough goes by the last one's.
         // A shader pack drawing terrain draws all of it: occlusion culling reads the depth of
         // Horizon's own terrain draw.
+        let mesh_oom_backing_off = if self.mesh_oom_fallback_frames > 0 {
+            self.mesh_oom_fallback_frames -= 1;
+            true
+        } else {
+            false
+        };
         let mesh_frame = self.mesh_terrain.is_some()
+            && !mesh_oom_backing_off
             && self.flat.is_some()
             && (self.visbuf.is_none()
                 || self
@@ -10027,8 +10041,9 @@ impl Renderer {
             && shadow_view.is_none()
             && self.lods.is_empty()
             // Honor explicit non-Hi-Z occlusion A/B modes (`HORIZON_GPU_CULL=shader|early`)
-            // by routing them through the legacy terrain path rather than skipping occlusion.
-            && (!self.cull_on || self.cull.as_ref().is_none_or(|c| c.hiz_read_layout().is_some()))
+            // by routing them through the legacy terrain path rather than skipping occlusion,
+            // while still allowing single-pass Mesh on automatic raster fallback.
+            && !(self.cull_on && self.cull_non_hiz_override)
             && !self.own_timing.as_ref().is_some_and(|t| t.counters_frame());
         let mut cull = self
             .cull
@@ -11570,7 +11585,9 @@ impl Renderer {
             ) else {
                 // Out of GPU memory growing a mesh page's buffers: legacy solid draws were
                 // already skipped for this frame, so abandon it instead of presenting with a
-                // missing page; `abandon_frame` calls `forget_uploads()` so the next frame retries.
+                // missing page, and back off to the legacy solid path so redraws continue
+                // without hitting the consecutive-abandon panic threshold.
+                self.mesh_oom_fallback_frames = 120;
                 return self.abandon_frame(frame_targets::Abandoned::grown(
                     encoder,
                     copies,
