@@ -1200,6 +1200,7 @@ impl Game<'_> {
                 let level = Self::int(ctx, "warning_level");
                 self.cmd_warden_spawn_tracker(level)
             }
+            "serverpack.push" | "serverpack.pop" => self.cmd_serverpack(id, ctx),
             "say" | "me" | "msg" => self.cmd_say(id, ctx),
             "list" => self.cmd_list(ctx),
             _ => Err(err("command.failed", &[])),
