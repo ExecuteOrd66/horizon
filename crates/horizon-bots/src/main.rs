@@ -125,6 +125,8 @@ horizon-bots: load-test bots for a Minecraft Java Edition 26.3 server (offline m
                          LOD Distance D does: one pass of its plan, nearest first; the report gives each
                          bot's tiles, bytes and seconds (src/far.rs), and each second's line how many bots
                          finished their pass (far_done)
+  --far-inflight N       requests waiting at once at most; default the server's offer, which is also the most (1: each
+                         tile's round trip alone)
   --far-after S          start asking S seconds after joining (after a /tp to spread the bots); default 3
   --far-exit             stop (and write the report) once every bot has finished its far pass, instead of at --seconds
   --far-dump DIR         keep every tile each bot got in DIR/<name>.tiles, to compare servers byte for byte
@@ -237,6 +239,7 @@ struct Options {
     /// --far: far terrain out to this many chunks (0: none), from this long after joining.
     far: u32,
     far_after: f64,
+    far_inflight: usize,
     far_exit: bool,
     far_dump: Option<String>,
 }
@@ -277,6 +280,7 @@ fn options() -> Result<Options, String> {
         timer: 1.0,
         far: 0,
         far_after: 3.0,
+        far_inflight: usize::MAX,
         far_exit: false,
         far_dump: None,
     };
@@ -391,6 +395,12 @@ fn options() -> Result<Options, String> {
                 }
             }
             "--far-after" => o.far_after = value.parse().map_err(|_| number("seconds"))?,
+            "--far-inflight" => {
+                o.far_inflight = value.parse().map_err(|_| number("1 or more"))?;
+                if o.far_inflight == 0 {
+                    return Err(format!("--far-inflight {value}: 1 or more"));
+                }
+            }
             "--far-dump" => o.far_dump = Some(value),
             "--give" => {
                 for part in value.split(',') {
@@ -905,7 +915,7 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 /// Handshake, offline login and configuration; returns the connection in the play state.
-fn join(o: &Options, name: &str) -> Result<Connection, String> {
+fn join(o: &Options, name: &str, far: &far::Far) -> Result<Connection, String> {
     let mut c = Connection::connect(&o.host, o.port, Duration::from_secs(10)).map_err(err)?;
     c.send(
         &handshake::Serverbound::Intention(Intention {
@@ -993,6 +1003,11 @@ fn join(o: &Options, name: &str) -> Result<Connection, String> {
             | cb::FINISH_CONFIGURATION => {
                 match configuration::Clientbound::decode(id, &body).map_err(err)? {
                     configuration::Clientbound::CustomPayload(p) => {
+                        // The far terrain offer: the limits the bot keeps to.
+                        if p.channel == far::CHANNEL {
+                            far.offered(&p.data);
+                            continue;
+                        }
                         let Some(answer) = raw_protocol_answer(o.brand.as_deref(), &p)? else {
                             continue;
                         };
@@ -1178,13 +1193,33 @@ fn read(
         let sent = match id {
             cb::SET_TIME => {
                 *lock(&bot.server_time) = r.i64().ok();
+                // Only the periodic update (every 20 ticks, no clocks) samples
+                // the delay series: a clock jump or rate change also sends one,
+                // halfway between periodics, which is not packet delay.
+                if matches!(
+                    play::Clientbound::decode(id, &body),
+                    Ok(play::Clientbound::SetTime(t)) if t.clocks.is_empty()
+                ) {
+                    bot.far.time_packet();
+                }
                 Ok(())
             }
             cb::CUSTOM_PAYLOAD => {
+                let mut sent = Ok(());
                 if r.string(32767).is_ok_and(|channel| channel == far::CHANNEL) {
                     bot.far.reply(&body[body.len() - r.remaining()..]);
+                    // The next requests go as soon as a reply makes room, not on the next tick.
+                    for data in bot.far.requests() {
+                        sent = send(
+                            play::Serverbound::CustomPayload(configuration::CustomPayload {
+                                channel: far::CHANNEL.into(),
+                                data,
+                            })
+                            .encode(),
+                        );
+                    }
                 }
-                Ok(())
+                sent
             }
             cb::KEEP_ALIVE => match r.i64() {
                 Ok(v) => send(raw(sb::KEEP_ALIVE, |w| w.i64(v))),
@@ -1333,7 +1368,7 @@ fn run_bot(
 ) {
     let name = format!("{}{index}", o.name);
     let asked = Instant::now();
-    let connection = match join(&o, &name) {
+    let connection = match join(&o, &name, &bot.far) {
         Ok(c) => c,
         Err(e) => {
             *lock(&bot.error) = Some(e);
@@ -1645,7 +1680,8 @@ fn run_bot(
         if o.far > 0 && joined.elapsed().as_secs_f64() >= o.far_after {
             let dump =
                 (o.far_dump.as_ref()).map(|dir| PathBuf::from(dir).join(format!("{name}.tiles")));
-            bot.far.start(pos, i32::from(o.view_distance), o.far, dump);
+            bot.far
+                .start(pos, i32::from(o.view_distance), o.far, o.far_inflight, dump);
             for data in bot.far.requests() {
                 send(
                     play::Serverbound::CustomPayload(configuration::CustomPayload {

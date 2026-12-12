@@ -1434,9 +1434,8 @@ struct Game<'a> {
     /// The save a native mod asked the title to open (`request_world`), taken by the title's next frame, which
     /// asks the player first.
     native_world_request: Option<native_world_request::Request>,
-    /// What a native mod's own title page asked for (`request_title`), run by the title's next frame as the main
-    /// page's button would run it.
-    native_title_request: Option<mod_api::TitleRequest>,
+    /// The built-in screen a mod asked the title to open on its next frame.
+    native_title_request: Option<native_title_request::PendingTitleRequest>,
     /// Armor slots: head, chest, legs, feet.
     armor: [Option<ItemStack>; 4],
     /// The off hand (Inventory slot 40, saved as slot 150; menu slot 504 here).
@@ -1677,6 +1676,7 @@ struct Game<'a> {
     /// `ProfileResolver.Cached`: `Dynamic` profiles (name- or id-only heads
     /// and mannequins) resolve through the services in the background.
     skin_profiles: RefCell<horizon_client::skins::Resolver>,
+    player_preview_account: RefCell<gui_entity::PlayerPreviewAccount>,
     skin_slots: horizon_client::skins::SkinSlots,
     /// Cosmetics on players (game/cosmetics.rs), off by default.
     cosmetics: cosmetics::Cosmetics,
@@ -1733,7 +1733,7 @@ struct Game<'a> {
     arrow_model: Option<horizon_client::mobs::Part>,
     bee_stinger_model: Option<horizon_client::mobs::Part>,
     tnts: horizon_client::join_seq::JoinList<tnt::PrimedTnt>,
-    hoppers: HashMap<(i32, i32, i32), machines::HopperState>,
+    hoppers: FxHashMap<(i32, i32, i32), machines::HopperState>,
     /// The open `host.transaction`s, innermost last (`transactions.rs`).
     transactions: transactions::OpenTransactions,
     /// Backing blocks whose contents notice is on the call stack, innermost last.
@@ -1786,7 +1786,7 @@ struct Game<'a> {
     visual_offset: i64,
     /// `render-capture DIR`: replied once the renderer wrote the scene.
     pending_render_capture: Option<std::sync::mpsc::Sender<String>>,
-    pending_bench: Option<(Instant, std::sync::mpsc::Sender<String>, bool)>,
+    pending_bench: Option<control::PendingBench>,
     /// Recent frame times for the performance overlay.
     frame_graph: horizon_client::perf_overlay::FrameGraph,
     /// Horizon's extras (minimap, auto-reconnect; mods' counters): `game/interface/extras.rs`.
@@ -1878,6 +1878,9 @@ struct Game<'a> {
     level_shapes: horizon_client::chunk::LevelShapes,
     /// This game is that server thread's (game/world/integrated.rs).
     serving: Option<integrated::Serving>,
+    /// The dedicated server's run in flight, for a worker's panic to stop and
+    /// save it (game/interface/dedicated/mod.rs, `EmergencyStop`).
+    emergency_save: Option<std::sync::Arc<dedicated::EmergencyStop>>,
     /// The open world is shared behind an invite code (game/network/friends.rs).
     #[cfg(feature = "friends")]
     friends: Option<friends::Sharing>,
@@ -2752,6 +2755,48 @@ impl Game<'_> {
             self.world.block_lock(key),
         ))
     }
+    /// `CampfireBlock.isSmokeyPos` at `pos` from this game's own readers:
+    /// a loot place is captured for every roll, so it must not build a
+    /// `MobWorld` (and its mob/team view) to ask.
+    pub(in crate::game) fn smokey_at(&self, pos: [i32; 3]) -> bool {
+        horizon_client::beehive::smokey_with(
+            pos,
+            |x, y, z| &self.res.facts().get(self.world.block(x, y, z)).name,
+            |x, y, z, key| {
+                self.pack
+                    .assets
+                    .registry
+                    .state(self.world.block(x, y, z))
+                    .and_then(|s| s.properties.get(key))
+                    .map(String::as_str)
+            },
+            |tag, block| {
+                self.items()
+                    .block_tags
+                    .get(tag)
+                    .is_some_and(|s| s.contains(block))
+            },
+            |x, y, z| {
+                let mut scene = horizon_client::collisions::SceneCollisions {
+                    world: &self.world,
+                    binding: self.collision,
+                    subject: None,
+                };
+                self.collision
+                    .collision_shape_with_context(
+                        &mut scene,
+                        self.world.block(x, y, z),
+                        horizon_core::position::BlockPos::new(x, y, z),
+                        &horizon_world::collision_context::CollisionContext::empty(false),
+                    )
+                    .map(|shape| {
+                        let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+                        shape.boxes().iter().map(|b| b.move_by(offset)).collect()
+                    })
+                    .unwrap_or_default()
+            },
+        )
+    }
     /// Where a loot roll at `origin` happens, for a mod's own loot kinds:
     /// the block entity it may copy from, the block and light facts at the
     /// origin (`LocationPredicate`), and this level as
@@ -2795,11 +2840,15 @@ impl Game<'_> {
         let state = at_state.or_else(|| loaded.then(|| self.world.block(pos[0], pos[1], pos[2])));
         let facts = state.map(|state| self.res.facts().get(state));
         let packed = loaded.then(|| self.world.light(pos[0], pos[1], pos[2]));
-        let fluid = match facts.map(|facts| facts.fluid) {
-            Some(crate::blocks::Fluid::Water) => Some("minecraft:water".to_owned()),
-            Some(crate::blocks::Fluid::Lava) => Some("minecraft:lava".to_owned()),
-            _ => None,
-        };
+        // `Level.getFluidState` at the origin: a known block with no
+        // fluid is the captured empty fluid; no known block (unloaded,
+        // no supplied state) leaves it uncaptured so a fluid predicate
+        // fails there, as `FluidPredicate` does unloaded.
+        let fluid = facts.map(|facts| match facts.fluid {
+            crate::blocks::Fluid::Water => "minecraft:water".to_owned(),
+            crate::blocks::Fluid::Lava => "minecraft:lava".to_owned(),
+            _ => "minecraft:empty".to_owned(),
+        });
         horizon_world::loot::LootPlace {
             origin: Some(origin),
             block_entity,
@@ -2849,6 +2898,9 @@ impl Game<'_> {
                     .map(|(name, piece)| horizon_world::loot::LootStructure { name, piece })
                     .collect()
             }),
+            // `CampfireBlock.isSmokeyPos` at the origin's block, as the
+            // advancement predicate view reads it.
+            smokey: loaded.then(|| self.smokey_at(pos)),
         }
     }
     /// `Block.getDrops` for a block a player breaks: the block's loot table
@@ -5088,8 +5140,40 @@ impl Game<'_> {
         span("publish_boss_bars", || self.publish_boss_bars());
         // Minecraft.handleKeybinds: held use repeats only while no item is in
         // use (a raised shield or a drawn bow places and uses nothing).
+        // A native mod may inspect or replace the held buttons and the use
+        // delay before the repeat is decided (`client_click_input`).
+        let mut use_down = self.right;
         if window
-            && self.right
+            && self.screen == Screen::Playing
+            && self.title.is_none()
+            && self.sleeping.is_none()
+        {
+            let vanilla = mod_api::ClickInput {
+                miss_time: self.clicks.miss_time,
+                right_click_delay: self.clicks.right_click_delay,
+                use_delay: self.use_delay,
+                attack_clicks: 0,
+                use_clicks: 0,
+                attack_down: self.left,
+                use_down,
+            };
+            let mut input = None;
+            self.native_client_click_input(mod_api::__private::ClientClickInputCall {
+                held_repeat: true,
+                vanilla,
+                input: &mut input,
+            });
+            if let Some(input) = input {
+                use_down = input.use_down;
+                let (miss_time, use_delay, right_click_delay) =
+                    resolve_click_delays(vanilla, input);
+                self.clicks.miss_time = miss_time;
+                self.use_delay = use_delay;
+                self.clicks.right_click_delay = right_click_delay;
+            }
+        }
+        if window
+            && use_down
             && self.use_delay == 0
             && self.using.is_none()
             && self.screen == Screen::Playing
@@ -5170,6 +5254,9 @@ impl Game<'_> {
     }
     fn hud_layers_into(&mut self, size: [u32; 2], batch: &mut HudBatch) {
         self.input_hud_begin();
+        if self.title.is_some() {
+            self.flush_skin_atlas();
+        }
         batch.reset(size, self.settings.gui_scale_inputs());
         batch.glint_colour = self.pvp_glint_texel();
         // GlobalSettingsUniform's GameTime, for a resource pack's text shader.
@@ -6895,6 +6982,7 @@ impl Game<'_> {
         self.pitch = pitch;
         self.selected = level.selected_slot.clamp(0, 8) as usize;
         self.streaming = streaming;
+        self.share_emergency(&self.streaming);
         self.world = world;
         self.inventory = inventory;
         self.save = self.with_profession_save_snapshot(save);
@@ -8648,6 +8736,22 @@ impl Game<'_> {
         })
     }
 
+    /// The bend every world shader is built with (`gfx::world_warp::WarpShape`): none, in
+    /// vanilla. A mod whose world is drawn bent replaces this with a `[[native.mixin]]`; it is
+    /// asked once at start, before the first renderer (`mods::register_world_warp`).
+    pub(crate) fn world_warp_shape()
+    -> Option<&'static dyn horizon_client::gfx::world_warp::WarpShape> {
+        None
+    }
+
+    /// The parameters this frame bends the world with, seen from the camera at `camera`: the
+    /// installed shape's four (`gfx::WorldWarp::params`), or `None` for a flat frame. Never, in
+    /// vanilla. A mod that installs a shape replaces this with a `[[native.mixin]]`; culling and
+    /// every world shader follow its answer.
+    fn frame_world_warp(&self, camera: glam::DVec3) -> Option<[f32; 4]> {
+        let _ = camera;
+        None
+    }
     /// Build the complete frame before handing its borrowed geometry and lighting to
     /// the consumer. Tests use the same boundary as GPU submission.
     fn render_with(
@@ -9275,6 +9379,16 @@ impl Game<'_> {
             }
             _ => None,
         };
+        // This frame's warp, before the culls that keep what it bends into view.
+        let world_warp = if title {
+            None
+        } else {
+            self.frame_world_warp(camera)
+                .and_then(horizon_client::gfx::WorldWarp::installed)
+        };
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_world_warp(world_warp);
+        }
         // A panorama looks from the camera entity's eye, also in a third-person view.
         if let Some(renderer) = self.renderer.as_mut().filter(|_| !title) {
             renderer.set_cube_capture_eye(eye.map_or(camera, |e| e.0));
@@ -9462,6 +9576,7 @@ impl Game<'_> {
             shadow_cache: self.settings.horizon.shadow_cache,
             distance,
             detail_distance: (self.streaming.radius * 16) as f32,
+            world_warp,
             depth_far,
             underwater,
             water_plane: if title
@@ -9989,6 +10104,22 @@ impl Game<'_> {
                 _ => {}
             }
             return;
+        }
+        // MouseHandler.onButton: a mouse-bound global key (fullscreen,
+        // screenshot) is taken before the screen, the grab or any mapping
+        // sees the press, as the keyboard's are above. Vanilla sets its
+        // active button before that dispatch, so a taken press still drags.
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button,
+            ..
+        } = &event
+            && !self.pad_synthetic_input()
+        {
+            self.track_drag_button(*button, true);
+            if self.global_mouse_press(*button) {
+                return;
+            }
         }
         // ScreenEvent.KeyPressed.Pre: the open screen hears of the key before
         // it acts on it, and a cancelled press goes no further — no focus
@@ -10604,7 +10735,9 @@ impl Game<'_> {
                     match self.screen {
                         Screen::Playing => {
                             if pressed && !self.captured {
-                                self.capture(true);
+                                // `MouseHandler.onButton`: a press with no
+                                // screen open grabs the mouse.
+                                self.capture_vanilla_grab();
                                 return Ok(());
                             }
                             let input = horizon_client::keybinds::mouse_name(button);
@@ -11873,6 +12006,7 @@ impl<'a> Game<'a> {
                 downloads
             }),
             skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
+            player_preview_account: RefCell::default(),
             skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
             cosmetics: Default::default(),
             skin_3d: Default::default(),
@@ -11902,7 +12036,7 @@ impl<'a> Game<'a> {
             arrow_model: prepared.arrow_model,
             bee_stinger_model: prepared.bee_stinger_model,
             tnts: Default::default(),
-            hoppers: HashMap::new(),
+            hoppers: Default::default(),
             transactions: Default::default(),
             block_entity_tick_key: None,
             block_entity_tick_items: None,
@@ -11984,6 +12118,7 @@ impl<'a> Game<'a> {
             integrated: None,
             level_shapes: Default::default(),
             serving: None,
+            emergency_save: None,
             world_options: None,
             options_to_world_options: false,
             command_block_screen: None,
@@ -12185,9 +12320,11 @@ pub use launch_api::{UsageError, exit_code};
 pub(crate) fn run_with(
     options: Options,
     native: horizon_mod_package::runtime::Runtime,
+    packages: horizon_mod_package::selection::StartupPackages,
 ) -> Result<()> {
     let mut options = Options::read(options)?;
     options.mods.native = Arc::new(native);
+    options.mods.startup_packages = Some(Arc::new(packages));
     if options.execution_role == execution_role::ExecutionRole::DedicatedServer
         && !dedicated::preflight(&mut options)?
     {
@@ -12328,6 +12465,9 @@ pub(crate) fn run_with(
     // Minecraft.<init>: read the last start's flag, then mark this one as not
     // finished until onGameLoadFinished. A dedicated server has no options.txt.
     if options.execution_role.is_client() {
+        if !Game::options_path().exists() {
+            FIRST_LAUNCH.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if unclean_start_recovery(&mut early_settings) {
             log::warn!(
                 "Detected unexpected shutdown during last game startup: resetting fullscreen mode and MSAA"
@@ -12691,6 +12831,90 @@ mod hud_vertex_tests {
         );
         assert!(batch.vertices.is_empty());
         assert!(batch.vertices.capacity() >= capacity);
+    }
+}
+
+static FIRST_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn take_first_launch() -> bool {
+    FIRST_LAUNCH.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Resolve `(miss_time, use_delay, right_click_delay)` from a `client_click_input`
+/// replacement, keeping `use_delay` and `right_click_delay` synchronized
+/// (`use_delay` takes precedence if both differ from `vanilla`).
+pub(crate) fn resolve_click_delays(
+    vanilla: mod_api::ClickInput,
+    adjusted: mod_api::ClickInput,
+) -> (i32, u32, i32) {
+    let effective_use_delay = if adjusted.use_delay != vanilla.use_delay {
+        adjusted.use_delay
+    } else if adjusted.right_click_delay != vanilla.right_click_delay {
+        u32::try_from(adjusted.right_click_delay.max(0)).unwrap_or(u32::MAX)
+    } else {
+        adjusted.use_delay
+    };
+    let right_click_delay = i32::try_from(effective_use_delay).unwrap_or(i32::MAX);
+    (adjusted.miss_time, effective_use_delay, right_click_delay)
+}
+
+#[cfg(test)]
+mod click_delay_tests {
+    use super::resolve_click_delays;
+
+    fn base_input() -> mod_api::ClickInput {
+        mod_api::ClickInput {
+            miss_time: 0,
+            right_click_delay: 4,
+            use_delay: 4,
+            attack_clicks: 0,
+            use_clicks: 0,
+            attack_down: false,
+            use_down: false,
+        }
+    }
+
+    #[test]
+    fn resolve_click_delays_syncs_right_click_delay_and_use_delay() {
+        let vanilla = base_input();
+
+        // Mod changes only `right_click_delay` -> syncs into `use_delay` (clamping negatives).
+        let only_rcd = mod_api::ClickInput {
+            miss_time: 7,
+            right_click_delay: 1,
+            ..vanilla
+        };
+        assert_eq!(resolve_click_delays(vanilla, only_rcd), (7, 1, 1));
+
+        let negative_rcd = mod_api::ClickInput {
+            right_click_delay: -3,
+            ..vanilla
+        };
+        assert_eq!(resolve_click_delays(vanilla, negative_rcd), (0, 0, 0));
+
+        // Mod changes only `use_delay` -> syncs into `right_click_delay` (saturating to i32::MAX).
+        let only_ud = mod_api::ClickInput {
+            use_delay: 2,
+            ..vanilla
+        };
+        assert_eq!(resolve_click_delays(vanilla, only_ud), (0, 2, 2));
+
+        let huge_ud = mod_api::ClickInput {
+            use_delay: u32::MAX,
+            ..vanilla
+        };
+        assert_eq!(
+            resolve_click_delays(vanilla, huge_ud),
+            (0, u32::MAX, i32::MAX)
+        );
+
+        // When both change, `use_delay` takes precedence.
+        let both = mod_api::ClickInput {
+            right_click_delay: 9,
+            use_delay: 0,
+            ..vanilla
+        };
+        assert_eq!(resolve_click_delays(vanilla, both), (0, 0, 0));
     }
 }
 

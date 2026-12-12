@@ -1,12 +1,12 @@
 //! `/recipe`, `/damage`, `/rotate`, `/swing`, `/playsound`, `/stopsound`,
-//! `/particle`, `/attribute`, `/ride` and `/spreadplayers`.
+//! `/particle`, `/attribute`, `/ride`, `/spreadplayers` and `/serverpack`.
 use super::{Arg, Context, Game, R, Target, err, wrap_degrees};
 use crate::game::living_attributes::AttributeWrite;
 use crate::game::minecarts::CartHit;
 use crate::game::vehicle_teleport::TeleportMotion;
 use horizon_client::{
     mobs::{Damage, DamageKind, MobEvent, NamedDamage, Who, finalize},
-    text::Text,
+    text::{self, Text},
 };
 use horizon_core::nbt::Tag;
 use horizon_core::random::RandomSource;
@@ -38,6 +38,13 @@ fn take_new_reinforcements(events: &mut Vec<MobEvent>, queued: usize) -> Vec<(u3
 
 fn num(n: impl std::fmt::Display) -> Text {
     Text::literal(n.to_string())
+}
+/// `UUID.nameUUIDFromBytes`: MD5, version 3, IETF variant.
+fn name_uuid_from_bytes(bytes: &[u8]) -> u128 {
+    let mut h = horizon_protocol::crypto::md5(bytes);
+    h[6] = (h[6] & 0x0f) | 0x30;
+    h[8] = (h[8] & 0x3f) | 0x80;
+    u128::from_be_bytes(h)
 }
 /// `ChatFormatting`-free float text as `Component.translatable` prints a `double`.
 fn java_double_text(v: f64) -> Text {
@@ -563,6 +570,79 @@ impl Game<'_> {
     }
     pub(super) fn cmd_swing(&mut self, ctx: &Context) -> R<i32> {
         horizon_gameplay::commands::swing::swing(self, ctx)
+    }
+
+    /// `ServerPackCommand.pushPack`/`popPack`: the packet goes to every
+    /// connection, with no feedback and a 0 result. A push without a uuid
+    /// names the pack `UUID.nameUUIDFromBytes` of the url's bytes, and
+    /// without a hash its hash is empty; `ClientboundResourcePackPushPacket`
+    /// refuses a hash over 40 UTF-16 code units, so nothing is sent then —
+    /// the failure is `command.failed` with that message as hover, as
+    /// `Commands`' catch prints a thrown `IllegalArgumentException`.
+    pub(super) fn cmd_serverpack(&mut self, id: &str, ctx: &Context) -> R<i32> {
+        use horizon_protocol::packets::configuration::{ResourcePackPop, ResourcePackPush};
+
+        let packet = if id == "serverpack.push" {
+            let url = match ctx.get("url") {
+                Some(Arg::Str(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let hash = match ctx.get("hash") {
+                Some(Arg::Str(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let hash_len = hash.encode_utf16().count();
+            if hash_len > 40 {
+                let hover = text::Style {
+                    hover: Some(std::sync::Arc::new(Text::literal(format!(
+                        "Hash is too long (max 40, was {hash_len})"
+                    )))),
+                    ..text::Style::default()
+                };
+                return Err(horizon_client::command::CommandError::new(
+                    Text::tr("command.failed", &[]).with_style(&hover),
+                ));
+            }
+            let pack_id = match ctx.get("uuid") {
+                Some(Arg::Str(s)) => horizon_core::text::parse_java_uuid(s)
+                    .unwrap_or_else(|| name_uuid_from_bytes(url.as_bytes())),
+                _ => name_uuid_from_bytes(url.as_bytes()),
+            };
+            C::ResourcePackPush(ResourcePackPush {
+                id: pack_id,
+                url,
+                hash,
+                required: false,
+                prompt: None,
+            })
+        } else {
+            let pack_id = match ctx.get("uuid") {
+                Some(Arg::Str(s)) => horizon_core::text::parse_java_uuid(s),
+                _ => None,
+            };
+            // `popPack` always names a uuid (`Optional.of`); fail rather
+            // than pop every pack if it is ever missing here.
+            let Some(pack_id) = pack_id else {
+                return Err(err("command.failed", &[]));
+            };
+            C::ResourcePackPop(ResourcePackPop { id: Some(pack_id) })
+        };
+        // ServerPackCommand.sendToAllConnections: every player in play. The
+        // acting player's copy queues with their other packets, as in
+        // `play_sound_to`.
+        let acting = self.lan_acting;
+        let Some(host) = &self.lan else {
+            return Ok(0);
+        };
+        let conns: Vec<u32> = host.hub.online_players().map(|g| g.conn).collect();
+        for conn in conns {
+            if Some(conn) == acting {
+                self.guest_packets.push(packet.clone());
+            } else {
+                host.hub.send_to(conn, &packet);
+            }
+        }
+        Ok(0)
     }
 
     // ---- sounds -----------------------------------------------------------------------
@@ -2080,7 +2160,9 @@ impl Game<'_> {
         if chunk.0.abs().max(chunk.1.abs()) > MAX_CHUNK_COORDINATE {
             return None;
         }
-        self.streaming.load_full_chunk(&mut self.world, chunk);
+        if !self.streaming.load_full_chunk(&mut self.world, chunk) {
+            return None;
+        }
         let air = |y: i32| {
             if !self.world.shape.contains_y(y) {
                 return true;
@@ -2175,6 +2257,10 @@ mod attribute_missing_tests;
 #[cfg(test)]
 #[path = "swing_command_tests.rs"]
 mod swing_command_tests;
+
+#[cfg(test)]
+#[path = "serverpack_command_tests.rs"]
+mod serverpack_command_tests;
 
 #[cfg(test)]
 mod allay_owner_damage_tests {

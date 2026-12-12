@@ -113,6 +113,8 @@ pub(crate) struct TestLevel {
     /// `Level.getWorldBorder`, for `within_world_border`: centred on the
     /// origin at vanilla's default size unless a test moves it.
     pub border: horizon_core::geometry::border::BorderGeometry,
+    /// `Level.getGameRules`.
+    pub rules: GameRules,
 }
 impl TestLevel {
     pub(super) fn new(b: &Behaviours) -> Self {
@@ -165,11 +167,15 @@ impl TestLevel {
                 29_999_984,
             )
             .unwrap(),
+            rules: GameRules::default(),
         }
     }
 }
 impl crate::level::BlockEntityNeighbors for TestLevel {}
 impl LevelAccess for TestLevel {
+    fn game_rules(&self) -> GameRules {
+        self.rules
+    }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         self.cake_asks.set(self.cake_asks.get() + 1);
         self.cake_answer.unwrap_or(vanilla)
@@ -2728,6 +2734,61 @@ fn tnt_duper_3856_server_still_primes_each_powered_tnt() {
     }
 }
 
+/// With `tnt_explodes` off `TntBlock.prime` lights no fuse, and each caller
+/// does what vanilla's does with that answer: a powered TNT stays
+/// (`neighborChanged` removes it only after a prime), a TNT the fire burns is
+/// gone (`FireBlock.checkBurnOut` replaces it first), and a broken unstable
+/// TNT is gone (`playerWillDestroy`, then the break). No prime is announced,
+/// so nothing puts the burnt or broken TNT back.
+#[test]
+fn with_tnt_explodes_off_only_a_powered_tnt_stays() {
+    let mut w = world!();
+    w.level.rules.tnt_explodes = false;
+    w.floor(0, 10, "stone");
+    let air = w.b().air();
+    let tnt = w.id("tnt", &[]);
+    let powered = BlockPos::new(5, 1, 5);
+    w.put(powered.offset(1, 0, 0), w.id("redstone_block", &[]));
+    w.set(powered, tnt);
+    assert_eq!(
+        w.get(powered),
+        tnt,
+        "a refused prime leaves the powered TNT"
+    );
+
+    let unstable = BlockPos::new(-5, 1, -5);
+    w.put(unstable, w.id("tnt", &[("unstable", "true")]));
+    assert!(w.f.behaviours.player_destroy_block(
+        &mut w.level,
+        &mut w.ticks,
+        unstable,
+        false,
+        true,
+        None
+    ));
+    assert_eq!(w.get(unstable), air, "the broken unstable TNT is gone");
+
+    w.set(BlockPos::new(0, 0, 0), w.id("netherrack", &[]));
+    let burning = [BlockPos::new(1, 1, 0), BlockPos::new(-1, 1, 0)];
+    for pos in burning {
+        w.set(pos, tnt);
+    }
+    w.set(BlockPos::new(0, 1, 0), w.id("fire", &[]));
+    for _ in 0..4000 {
+        w.tick();
+    }
+    for pos in burning {
+        assert_ne!(w.get(pos), tnt, "the fire burned the TNT at {pos:?} away");
+    }
+    assert!(
+        !w.level
+            .events
+            .iter()
+            .any(|e| matches!(e, LevelEvent::PrimeTnt { .. })),
+        "no prime is announced with the rule off"
+    );
+}
+
 /// Breaking a wall torch next to a BUD-powered TNT updates the old block while
 /// the piston already holds its saved state. This vanilla duplication must
 /// continue to work on the server, without a second TNT from the client.
@@ -3120,7 +3181,7 @@ fn sculk_sensor_phases_and_signal() {
     w.set(pos, sensor);
     assert!(w.b().sculk_sensor_can_activate(w.get(pos)));
     w.f.behaviours
-        .sculk_sensor_activate(&mut w.level, &mut w.ticks, pos, 11);
+        .sculk_sensor_activate(&mut w.level, &mut w.ticks, pos, 11, None);
     assert_eq!(w.prop(pos, "sculk_sensor_phase"), "active");
     assert_eq!(w.prop(pos, "power"), "11");
     // The sensor powers the block below it from the top.
@@ -3152,7 +3213,7 @@ fn calibrated_sensor_is_active_for_ten_ticks() {
     let sensor = w.id("calibrated_sculk_sensor", &[("facing", "north")]);
     w.set(pos, sensor);
     w.f.behaviours
-        .sculk_sensor_activate(&mut w.level, &mut w.ticks, pos, 4);
+        .sculk_sensor_activate(&mut w.level, &mut w.ticks, pos, 4, None);
     for _ in 0..9 {
         w.tick();
     }
@@ -3212,7 +3273,7 @@ fn shrieker_responds_when_the_shriek_ends() {
     let shrieker = w.id("sculk_shrieker", &[("can_summon", "true")]);
     w.set(pos, shrieker);
     w.f.behaviours
-        .sculk_shrieker_shriek(&mut w.level, &mut w.ticks, pos);
+        .sculk_shrieker_shriek(&mut w.level, &mut w.ticks, pos, None);
     assert_eq!(w.prop(pos, "shrieking"), "true");
     for _ in 0..89 {
         w.tick();
@@ -3236,11 +3297,26 @@ fn catalyst_bloom_lasts_eight_ticks() {
     let catalyst = w.id("sculk_catalyst", &[]);
     w.set(pos, catalyst);
     w.f.behaviours
-        .sculk_catalyst_bloom(&mut w.level, &mut w.ticks, pos);
+        .sculk_catalyst_bloom(&mut w.level, &mut w.ticks, pos, None);
     assert_eq!(w.prop(pos, "bloom"), "true");
     for _ in 0..7 {
         w.tick();
     }
+    assert_eq!(w.prop(pos, "bloom"), "true");
+    w.tick();
+    assert_eq!(w.prop(pos, "bloom"), "false");
+}
+
+#[test]
+fn a_supplied_pulse_length_replaces_the_vanilla_one() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    let catalyst = w.id("sculk_catalyst", &[]);
+    w.set(pos, catalyst);
+    w.f.behaviours
+        .sculk_catalyst_bloom(&mut w.level, &mut w.ticks, pos, Some(2));
+    assert_eq!(w.prop(pos, "bloom"), "true");
+    w.tick();
     assert_eq!(w.prop(pos, "bloom"), "true");
     w.tick();
     assert_eq!(w.prop(pos, "bloom"), "false");

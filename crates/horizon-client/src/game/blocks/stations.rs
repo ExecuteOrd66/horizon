@@ -1722,6 +1722,13 @@ impl Game<'_> {
         if let Some(text) = horizon_client::item_tooltip::bees_line(stack, &display, &translate) {
             push(&mut lines, text, gray);
         }
+        details.start("minecraft:container_loot", lines.len());
+        // SeededContainerLoot.addToTooltip.
+        if let Some(text) = horizon_client::item_tooltip::container_loot_line(
+            stack, item_info, &display, &translate,
+        ) {
+            push(&mut lines, text, u32::MAX);
+        }
         details.start("minecraft:container", lines.len());
         // ItemContainerContents.addToTooltip.
         let hover_name = |s: &ItemStack| {
@@ -1926,9 +1933,15 @@ impl Game<'_> {
             lines.push((text, u32::MAX));
         }
         details.start("minecraft:attribute_modifiers", lines.len());
-        let shown = display.shows("minecraft:attribute_modifiers");
-        let (modifier_lines, added) =
-            self.stack_attribute_tooltip(stack, shown, nested, advanced, creative, mod_callbacks);
+        let modifiers_shown = display.shows("minecraft:attribute_modifiers");
+        let (modifier_lines, added) = self.stack_attribute_tooltip(
+            stack,
+            modifiers_shown,
+            nested,
+            advanced,
+            creative,
+            mod_callbacks,
+        );
         for (text, c) in modifier_lines {
             push(&mut lines, text, c);
         }
@@ -2071,8 +2084,19 @@ impl Game<'_> {
                 );
             }
         }
-        // A nested projectile has no player, so no op warning.
+        // ItemStack.DISABLED_ITEM_TOOLTIP: after the advanced lines, before
+        // the op warning. A nested projectile has no player, so neither
+        // line shows for it, as in vanilla.
         if !nested {
+            let enabled_features = self
+                .remote
+                .as_ref()
+                .map_or(&self.level.enabled_features, |remote| &remote.features);
+            if let Some(text) =
+                horizon_client::item_tooltip::disabled_line(enabled_features, &translate)
+            {
+                push(&mut lines, text, rgba(255, 85, 85, 255));
+            }
             self.push_op_warning(stack, &mut lines);
         }
         // RegisterTooltipAppendersEvent: each registered appender's lines, where its placement puts them.

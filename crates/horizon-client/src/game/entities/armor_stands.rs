@@ -1215,6 +1215,10 @@ impl Game<'_> {
         self.entity_event_by(event, at, by);
     }
     pub(super) fn tick_armor_stands(&mut self) -> Result<()> {
+        // `LivingEntity.getDefaultGravity` reads the gravity attribute: a
+        // stand whose saved gravity no map holds yet builds its map before
+        // any stand falls, so its first tick already reads it.
+        self.build_stand_gravity_maps();
         let mut dead = Vec::new();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();

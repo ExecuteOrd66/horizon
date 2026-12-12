@@ -305,6 +305,43 @@ impl Game<'_> {
 
     /// Materialize the effective enchantments for both attacks and detached previews.
     pub(in crate::game) fn item_combat_stack(&self, stack: &ItemStack) -> ItemStack {
+        // Inside one strike (`pvp_strike`) the view of the held stack is built once;
+        // the next ask for a stack the same in every field takes it.
+        if let Some(kept) = horizon_client::stack_memo::strike::kept(stack) {
+            debug_assert!(
+                horizon_client::stack_memo::same_stack(
+                    &kept,
+                    &self.item_combat_stack_built(stack)
+                ),
+                "the kept combat view differs from a built one"
+            );
+            return kept;
+        }
+        // Across strikes the view of the same weapon at any damage is kept (a sword wears with every hit).
+        let models = self.pack.item_renderer.generation();
+        let built = match horizon_client::stack_memo::combat::kept(stack, models) {
+            Some(kept) => {
+                debug_assert!(
+                    horizon_client::stack_memo::same_stack(
+                        &kept,
+                        &self.item_combat_stack_built(stack)
+                    ),
+                    "the combat view kept across strikes differs from a built one"
+                );
+                kept
+            }
+            None => {
+                let built = self.item_combat_stack_built(stack);
+                horizon_client::stack_memo::combat::keep(stack, models, &built);
+                built
+            }
+        };
+        horizon_client::stack_memo::strike::keep(stack, &built);
+        built
+    }
+
+    /// [`Self::item_combat_stack`], built from the stack's components now.
+    fn item_combat_stack_built(&self, stack: &ItemStack) -> ItemStack {
         let mut effective = stack.clone();
         let enchantments = self
             .item_combat_component(stack, "minecraft:enchantments")
