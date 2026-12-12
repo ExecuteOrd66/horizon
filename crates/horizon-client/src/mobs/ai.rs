@@ -2613,14 +2613,20 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
     m.ai.xxa *= 0.98;
     m.ai.zza *= 0.98;
     // LivingEntity.isImmobile, no serverAiStep or input: a stunned ravager, a rearing horse, a paused mob.
-    let immobile = super::ai_pause::hold(m, w)
+    let paused = super::ai_pause::hold(m, w);
+    let immobile = paused
         || (m.species() == Species::Ravager && super::ravager::immobile(m))
         || super::equine::immobile(m)
         || m.species() == Species::Mannequin;
     if matches!(m.species(), Species::Piglin | Species::Hoglin) && m.alive() {
         super::piglin::before_goals(m, w, level.random(), events);
     }
-    if m.alive() && !immobile {
+    // `LivingEntity.applyInput` runs before the `isImmobile` zeroing, and a
+    // controlled mount's step only takes its rider's input (`serverAiStep`
+    // returns there), so it still steps while eating or rearing — but a
+    // mod-paused mount is no exception: its step is held and the inputs
+    // zeroed (`ai_pause`), rider or none.
+    if m.alive() && (!immobile || (super::equine::controlled(m) && !paused)) {
         super::dab::step(m, w, level, events);
     } else {
         m.ai.jumping = false;

@@ -609,6 +609,7 @@ impl Game<'_> {
             // the editor that closes gives the sign up.
             self.world.block_entities.set_sign_editor(edit.pos, None);
         }
+        self.audio.resume();
         self.capture(true);
     }
     /// `ServerPlayer.openTextEdit` for the guest whose action opened a sign:

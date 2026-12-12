@@ -8,9 +8,9 @@ use horizon_theme::glass::{ink, radius};
 
 impl Launcher {
     /// Whether the welcome covers the window: a first run (the data question not answered yet),
-    /// not welcomed before, and the opening over.
+    /// and not welcomed before.
     pub(crate) fn welcoming(&self) -> bool {
-        self.opening.is_none() && !self.settings.welcomed && self.collection.consent.needs_asking()
+        !self.settings.welcomed && self.collection.consent.needs_asking()
     }
 
     /// Escape answers the welcome as Continue does: the look as it is now stays.

@@ -1176,24 +1176,12 @@ impl Game<'_> {
         self.native_lifecycle.begin_close();
         self.native_configs_server_stop();
         self.native_players_leaving();
-        // IntegratedServer.stopServer: teardownPublishedState.
-        self.stop_serving();
-        // PlayerList.removeAll: the owner and every guest leave the game, after a crash too,
-        // before the world's save (see `stop_dedicated`).
-        self.award_leave_game_to_all();
-        self.save_leaving_guests();
-        if let Some(host) = self.lan.as_mut() {
-            let conns: Vec<u32> = host.hub.guests.iter().map(|g| g.conn).collect();
-            for conn in conns {
-                host.hub.kick(
-                    conn,
-                    translatable("multiplayer.disconnect.server_shutdown", &[]),
-                );
-            }
-            let has_remote_guests = host.hub.guests.iter().any(|g| g.conn != 0);
-            if has_remote_guests {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        // teardownPublishedState, PlayerList.removeAll (owner and guests, after a crash
+        // too) and the shutdown kick, shared with the dedicated stop; the players are
+        // saved before the world, and no player's file after it.
+        let has_remote_guests = self.remove_all_players(true);
+        if has_remote_guests {
+            std::thread::sleep(Duration::from_millis(50));
         }
         self.finish_server_save(crashed)
     }
