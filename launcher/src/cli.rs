@@ -292,8 +292,7 @@ enum InstanceCmd {
     Version { instance: String, version: String },
     /// Export an instance (or a port) to share: its settings, packs, Horizon mods and the worlds
     /// named, as a .mrpack (resource packs from Modrinth listed by download) or a zip. Never
-    /// logs, screenshots or account data; worlds go without their per-player files
-    ///
+    /// logs, screenshots or account data; worlds go without their per-player files.
     /// The saved Multiplayer server list, including its addresses, is also included.
     Export {
         /// The instance (default: the selected one)
@@ -3742,6 +3741,22 @@ mod storage_tests;
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn export_help_discloses_saved_server_addresses() {
+        for flag in ["-h", "--help"] {
+            let help = Cli::try_parse_from(["horizon-launcher", "instance", "export", flag])
+                .err()
+                .expect("the help flag should display help");
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+            let text = help.to_string();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                text.contains("Multiplayer server list, including its addresses"),
+                "{flag} omitted the export disclosure: {text}"
+            );
+        }
+    }
 
     #[test]
     fn attached_preserves_real_process_codes_and_unix_signals() {
