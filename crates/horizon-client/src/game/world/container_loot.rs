@@ -61,6 +61,17 @@ impl Game<'_> {
         });
         true
     }
+    /// The player `self.player` breaks as: the acting guest while their
+    /// turn runs, else the host serving this game. None when no player is
+    /// acting, so a bystander break keeps the playerless roll.
+    pub(super) fn breaking_player(&mut self) -> Option<mod_api::PlayerRef> {
+        self.player.as_ref()?;
+        if let Some(player) = self.native_acting_player() {
+            return Some(player);
+        }
+        let id = self.native_acting_id();
+        self.player(id)
+    }
     /// Consumes metadata before callbacks, so reentrant access cannot roll twice.
     /// A player context is captured from the admitted actor, also during as_guest.
     pub(super) fn unpack_loot(&mut self, target: LootTarget, player: Option<mod_api::PlayerRef>) {
