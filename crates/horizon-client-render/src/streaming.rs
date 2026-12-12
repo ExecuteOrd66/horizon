@@ -241,6 +241,14 @@ pub trait LodSource: Send + Sync {
     fn keeps_observed(&self) -> bool {
         false
     }
+    /// How many sampling threads it wants, when not what the machine's cores
+    /// give (`lod::sampling_threads`): a source whose samplers wait for a
+    /// server's reply, one request each, takes no CPU while they wait, so a
+    /// machine with few cores still keeps as many requests waiting as the
+    /// server allows.
+    fn waiting_samplers(&self) -> Option<usize> {
+        None
+    }
 }
 struct GeneratorSampler<G: ChunkGenerator> {
     generator: Arc<G>,

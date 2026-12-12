@@ -2676,6 +2676,28 @@ impl Hub {
                     let conn = self.admit(*j, ctx);
                     events.push(HostEvent::Joined(conn));
                 }
+                NetEvent::Kicked {
+                    conn,
+                    player,
+                    name,
+                    reason,
+                } => {
+                    credits.push(credit);
+                    // Once only, as `Hub::kick`: a guest already disconnecting
+                    // (its kick already queued) is not kicked again.
+                    if !self
+                        .guests
+                        .iter()
+                        .any(|g| g.conn == conn && g.disconnect_pending)
+                    {
+                        events.push(HostEvent::Kicked {
+                            conn,
+                            player,
+                            name,
+                            reason,
+                        });
+                    }
+                }
                 NetEvent::Left(conn, reason) => {
                     credits.push(credit);
                     if let Some(i) = self.guests.iter().position(|g| g.conn == conn) {

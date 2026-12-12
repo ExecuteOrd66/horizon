@@ -1104,6 +1104,14 @@ impl Guest {
         if self.record.is_some() {
             self.note_change(packet);
         }
+        // Far terrain judges nothing of this player until the tick settles it in its new
+        // level, so no tile of the old one is queued after the packet that leaves it.
+        if matches!(
+            packet,
+            play::Clientbound::Respawn(_) | play::Clientbound::Login(_)
+        ) {
+            self.sender.level_changing();
+        }
         if let play::Clientbound::Ping(p) = packet {
             self.pings
                 .lock()
@@ -3063,6 +3071,90 @@ mod tests {
             panic!()
         };
         assert_eq!(p.properties[0].1, "mine");
+    }
+
+    /// A player told of another level is unsettled at far terrain before the packet is queued:
+    /// until the tick settles it again, its requests wait and no tile is sent.
+    #[test]
+    fn a_respawn_unsettles_the_players_far_terrain() {
+        use crate::lod_net::{Request, Service, Wire};
+        #[derive(Default)]
+        struct Tap(std::sync::Mutex<Vec<Vec<u8>>>);
+        impl Wire for Tap {
+            fn send(&self, data: Vec<u8>) {
+                self.0.lock().unwrap().push(data);
+            }
+            fn backlog(&self) -> usize {
+                0
+            }
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let guest = Guest::new(
+            super::Joined {
+                conn: 3,
+                uuid: 3,
+                name: "Alex".into(),
+                properties: Vec::new(),
+                info: horizon_protocol::packets::configuration::ClientInformation::new(8),
+                brand: "horizon".into(),
+                sender: super::PlayerSender::new(tx, Default::default()),
+                latency: Default::default(),
+                address: "127.0.0.1:25565".parse().unwrap(),
+                expected: false,
+            },
+            13,
+            [0.0, 64.0, 0.0],
+            8,
+        );
+        let service = Service::with_workers(64, Vec::new(), 1);
+        let tap = Arc::new(Tap::default());
+        let seat = service.front().seat(3, tap.clone());
+        guest.sender.set_far_seat(&seat);
+        // Out of reach, so that a judged request is refused at once.
+        let far_off = |id| {
+            Request {
+                id,
+                x: 1 << 20,
+                z: 0,
+                stride: 1,
+                approximate: false,
+            }
+            .encode()
+        };
+        let now = std::time::Instant::now();
+        seat.settle([0.0; 3], "minecraft:overworld", None);
+        seat.request(&far_off(1), now);
+        assert_eq!(tap.0.lock().unwrap().len(), 1);
+        guest.send(&play::Clientbound::Respawn(play::Respawn {
+            spawn: play::SpawnInfo {
+                dimension_type: 1,
+                dimension: "minecraft:the_nether".into(),
+                seed: 1,
+                game_type: 0,
+                previous_game_type: None,
+                debug: false,
+                flat: false,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 32,
+            },
+            keep: 3,
+        }));
+        seat.request(&far_off(2), now);
+        assert_eq!(
+            tap.0.lock().unwrap().len(),
+            1,
+            "judged against the old level"
+        );
+        seat.settle([0.0; 3], "minecraft:the_nether", None);
+        assert_eq!(tap.0.lock().unwrap().len(), 2);
+        // Any other packet leaves it settled.
+        guest.send(&play::Clientbound::SetTime(play::SetTime {
+            game_time: 0,
+            clocks: Vec::new(),
+        }));
+        seat.request(&far_off(3), now);
+        assert_eq!(tap.0.lock().unwrap().len(), 3);
     }
 
     /// A consumable a client made goes out as `Consumable.STREAM_CODEC`. A byte
