@@ -10,6 +10,7 @@ const NONE: u32 = u32::MAX;
 pub struct ItemCells {
     heads: crate::fast_hash::FxHashMap<(i32, i32, i32), u32>,
     next: Vec<u32>,
+    cell_of: Vec<Option<(i32, i32, i32)>>,
     near_scratch: Vec<u32>,
 }
 impl ItemCells {
@@ -19,26 +20,56 @@ impl ItemCells {
         cells
     }
     /// Rebuild the spatial index for a new tick's `items`, retaining backing
-    /// capacities in `heads`, `next`, and `near_scratch`.
+    /// capacities in `heads`, `next`, `cell_of`, and `near_scratch`.
     pub fn reset(&mut self, items: &[ItemEntity]) {
         self.heads.clear();
         self.next.clear();
+        self.cell_of.clear();
         self.near_scratch.clear();
         if items.is_empty() {
             if self.next.capacity() > 4096 {
                 self.heads.shrink_to_fit();
                 self.next.shrink_to_fit();
+                self.cell_of.shrink_to_fit();
                 self.near_scratch.shrink_to_fit();
             }
             return;
         }
         self.next.resize(items.len(), NONE);
+        self.cell_of.resize(items.len(), None);
         for (i, item) in items.iter().enumerate() {
             self.add(i, item.position);
         }
     }
     fn cell(p: Vec3) -> (i32, i32, i32) {
         (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
+    }
+    fn unlink(&mut self, i: usize, cell: (i32, i32, i32)) {
+        let target = i as u32;
+        if let Entry::Occupied(mut entry) = self.heads.entry(cell) {
+            let head = *entry.get();
+            if head == target {
+                let next = self.next[i];
+                self.next[i] = NONE;
+                if next == NONE {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() = next;
+                }
+            } else {
+                let mut prev = head;
+                while prev != NONE {
+                    let cur = self.next[prev as usize];
+                    if cur == target {
+                        self.next[prev as usize] = self.next[i];
+                        self.next[i] = NONE;
+                        break;
+                    }
+                    prev = cur;
+                }
+            }
+        }
+        self.cell_of[i] = None;
     }
     fn add(&mut self, i: usize, at: Vec3) {
         assert!(
@@ -47,45 +78,41 @@ impl ItemCells {
         );
         if i >= self.next.len() {
             self.next.resize(i + 1, NONE);
+            self.cell_of.resize(i + 1, None);
         }
-        let head = self.heads.entry(Self::cell(at)).or_insert(NONE);
-        self.next[i] = *head;
-        *head = i as u32;
-    }
-    pub fn remove(&mut self, i: usize, at: Vec3) {
-        if i >= self.next.len() {
-            return;
-        }
-        let target = i as u32;
-        let Entry::Occupied(mut entry) = self.heads.entry(Self::cell(at)) else {
-            return;
-        };
-        let head = *entry.get();
-        if head == target {
-            let next = self.next[i];
-            self.next[i] = NONE;
-            if next == NONE {
-                entry.remove();
-            } else {
-                *entry.get_mut() = next;
-            }
-            return;
-        }
-        let mut prev = head;
-        while prev != NONE {
-            let cur = self.next[prev as usize];
-            if cur == target {
-                self.next[prev as usize] = self.next[i];
-                self.next[i] = NONE;
+        let cell = Self::cell(at);
+        if let Some(old_cell) = self.cell_of[i] {
+            if old_cell == cell {
                 return;
             }
-            prev = cur;
+            self.unlink(i, old_cell);
+        }
+        let head = self.heads.entry(cell).or_insert(NONE);
+        self.next[i] = *head;
+        *head = i as u32;
+        self.cell_of[i] = Some(cell);
+    }
+    pub fn remove(&mut self, i: usize, _at: Vec3) {
+        if i >= self.cell_of.len() {
+            return;
+        }
+        if let Some(cell) = self.cell_of[i] {
+            self.unlink(i, cell);
         }
     }
     pub fn moved(&mut self, i: usize, from: Vec3, to: Vec3) {
-        if Self::cell(from) != Self::cell(to) {
-            self.remove(i, from);
-            self.add(i, to);
+        let to_cell = Self::cell(to);
+        let current = self.cell_of.get(i).copied().flatten();
+        match current {
+            Some(old_cell) if old_cell == to_cell => {}
+            Some(old_cell) => {
+                self.unlink(i, old_cell);
+                self.add(i, to);
+            }
+            None if Self::cell(from) != to_cell => {
+                self.add(i, to);
+            }
+            None => {}
         }
     }
     /// The items whose cells could hold a box meeting `area`, in index order
@@ -494,13 +521,16 @@ mod tests {
         let heads_cap = cells.heads.capacity();
         let next_cap = cells.next.capacity();
         let next_ptr = cells.next.as_ptr();
+        let cell_of_cap = cells.cell_of.capacity();
+        let cell_of_ptr = cells.cell_of.as_ptr();
         let near_cap = cells.near_scratch.capacity();
         let near_ptr = cells.near_scratch.as_ptr();
         assert!(heads_cap > 0);
         assert!(next_cap >= 600);
+        assert!(cell_of_cap >= 600);
         assert!(near_cap > 0);
 
-        // Steady-state ticks: zero reallocations in heads, next, or near_scratch.
+        // Steady-state ticks: zero reallocations in heads, next, cell_of, or near_scratch.
         for _ in 0..20 {
             let mut items = template.clone();
             let mut removed = vec![false; items.len()];
@@ -511,8 +541,39 @@ mod tests {
             assert_eq!(cells.heads.capacity(), heads_cap);
             assert_eq!(cells.next.capacity(), next_cap);
             assert_eq!(cells.next.as_ptr(), next_ptr);
+            assert_eq!(cells.cell_of.capacity(), cell_of_cap);
+            assert_eq!(cells.cell_of.as_ptr(), cell_of_ptr);
             assert_eq!(cells.near_scratch.capacity(), near_cap);
             assert_eq!(cells.near_scratch.as_ptr(), near_ptr);
         }
+    }
+
+    #[test]
+    fn moved_after_untracked_teleport_cannot_create_self_loop() {
+        let mut item = ItemEntity::new(
+            1,
+            ItemStack::new("minecraft:stone", 1),
+            Vec3::new(0.99, 64.0, 0.5),
+            Vec3::ZERO,
+            0.0,
+        );
+        let mut cells = ItemCells::new(&[item.clone()]);
+
+        // Simulate a per-item hook teleporting the item to cell (1, 64, 0) without updating
+        // `cells`, followed by physics moving it back into its original cell (0, 64, 0).
+        let teleported = Vec3::new(1.01, 64.0, 0.5);
+        item.position = Vec3::new(0.91, 64.0, 0.5);
+        cells.moved(0, teleported, item.position);
+
+        let mut out = Vec::new();
+        cells.near(item.bounds().inflate(Vec3::new(0.5, 0.0, 0.5)), &mut out);
+        assert_eq!(out, vec![0]);
+
+        // Also verify moving to a third cell unlinks the actual indexed cell cleanly.
+        let far = Vec3::new(2.5, 64.0, 0.5);
+        cells.moved(0, teleported, far);
+        item.position = far;
+        cells.near(item.bounds().inflate(Vec3::new(0.5, 0.0, 0.5)), &mut out);
+        assert_eq!(out, vec![0]);
     }
 }
