@@ -659,7 +659,7 @@ mod simd_tests {
         // RangeChoiceSampler::choose across all ISAs (including unequal slice lengths).
         let mut expected_rc = firsts.clone();
         for ((v, &inp), &out) in expected_rc.iter_mut().zip(&alphas).zip(&seconds[..31]) {
-            if !(inp >= 0.0 && inp < 1.0) {
+            if !(0.0..1.0).contains(&inp) {
                 *v = out;
             }
         }
