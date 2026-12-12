@@ -298,7 +298,7 @@ impl Simd for Avx2Token {
 }
 
 // ============================================================================
-// AVX-512F (16×f32 — single-instruction `_mm512_permutexvar_ps` LUT, opt-in)
+// AVX-512F (16×f32 — single-instruction `_mm512_permutexvar_ps` LUT)
 // ============================================================================
 
 #[derive(Clone, Copy, Debug)]

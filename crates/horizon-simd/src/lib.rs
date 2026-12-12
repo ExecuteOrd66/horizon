@@ -19,8 +19,8 @@
 //!   `vld1q_f32`).
 //! - **In-register 16-entry `f32` LUT (`Lut16F32` + `lookup_lut16_u8`):** Mirrors Highway's
 //!   `TwoTablesLookupLanes` (`hwy/ops/x86_256-inl.h`) and `TableLookupBytes` (`arm_neon-inl.h`):
-//!   - **AVX-512F** (opt-in via `HORIZON_SIMD=avx512` until hardware-verified): `vpmovzxbd` +
-//!     single `_mm512_permutexvar_ps` (16 lanes in 1 register instruction).
+//!   - **AVX-512F:** `vpmovzxbd` + single `_mm512_permutexvar_ps` (16 lanes in 1 register
+//!     instruction, matching Highway's `TableLookupLanes`).
 //!   - **AVX2:** `vpmovzxbd` + two `_mm256_permutevar8x32_ps` + bit-3 shift + `_mm256_blendv_ps`
 //!     (4 in-register instructions, zero `vgatherdps` stalls and zero scalar-to-vector
 //!     store-forwarding stalls).
@@ -68,8 +68,6 @@ pub enum Isa {
     Sse2,
     Sse41,
     Avx2,
-    /// Full 16-lane AVX-512F backend. Excluded from automatic selection until verified on real
-    /// AVX-512 hardware; explicitly selectable via `HORIZON_SIMD=avx512`.
     Avx512F,
     Neon,
     Wasm128,
@@ -144,15 +142,14 @@ impl Isa {
         }
     }
 
-    /// Returns all automatically eligible ISAs supported by the current CPU, ordered from scalar
-    /// to widest verified hardware ISA. `Avx512F` is excluded from auto-selection until verified
-    /// on AVX-512 hardware (it remains selectable via `HORIZON_SIMD=avx512`).
+    /// Returns all ISAs supported by the current CPU, ordered from scalar to widest hardware ISA.
     pub fn supported_list() -> Vec<Self> {
         let mut out = vec![Self::Scalar];
         for candidate in [
             Self::Sse2,
             Self::Sse41,
             Self::Avx2,
+            Self::Avx512F,
             Self::Neon,
             Self::Wasm128,
         ] {
@@ -179,9 +176,10 @@ impl Isa {
         *DETECTED.get_or_init(|| Self::env_override().unwrap_or_else(Self::detect_hardware))
     }
 
-    /// Detects the widest automatically eligible hardware ISA without consulting `HORIZON_SIMD`.
+    /// Detects the widest hardware-supported ISA without consulting `HORIZON_SIMD`.
     pub fn detect_hardware() -> Self {
         for candidate in [
+            Self::Avx512F,
             Self::Avx2,
             Self::Sse41,
             Self::Sse2,
@@ -514,11 +512,7 @@ mod tests {
         let op = ExhaustiveParityOp { a, b, t, lut, idx };
 
         let reference = dispatch_with(Isa::Scalar, &op);
-        let mut all_isas = Isa::supported_list();
-        if Isa::Avx512F.is_supported() && !all_isas.contains(&Isa::Avx512F) {
-            all_isas.push(Isa::Avx512F);
-        }
-        for isa in all_isas {
+        for isa in Isa::supported_list() {
             let got = dispatch_with(isa, &op);
             for i in 0..32 {
                 assert_eq!(
