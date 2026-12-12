@@ -10216,6 +10216,8 @@ impl Renderer {
                 pack_terrain,
                 terrain_looks: self.terrain_looks,
                 has_external: self.external.is_some(),
+                external_caps: self.executor,
+                has_mirror_plane: mirror_plane.is_some(),
                 has_shadow_view: shadow_view.is_some(),
                 has_lods: !self.lods.is_empty(),
                 cull_non_hiz_active: self.cull_on && self.cull_non_hiz_override,

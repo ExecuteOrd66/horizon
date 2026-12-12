@@ -136,6 +136,8 @@ pub(in crate::gfx) struct MeshGateInputs {
     pub pack_terrain: bool,
     pub terrain_looks: bool,
     pub has_external: bool,
+    pub external_caps: Option<crate::gfx::external::Capabilities>,
+    pub has_mirror_plane: bool,
     pub has_shadow_view: bool,
     pub has_lods: bool,
     pub cull_non_hiz_active: bool,
@@ -145,6 +147,10 @@ pub(in crate::gfx) struct MeshGateInputs {
 /// Decides whether the current world frame may draw solid terrain through the direct mesh
 /// shader pipeline.
 pub(in crate::gfx) fn mesh_frame_allowed(inputs: &MeshGateInputs) -> bool {
+    let external_ok = !inputs.has_external
+        || inputs
+            .external_caps
+            .is_some_and(|caps| !caps.material && !caps.displacement && !caps.looks);
     inputs.has_mesh_terrain
         && !inputs.mesh_oom_backing_off
         && inputs.has_flat
@@ -156,7 +162,9 @@ pub(in crate::gfx) fn mesh_frame_allowed(inputs: &MeshGateInputs) -> bool {
         && !inputs.title
         && !inputs.pack_terrain
         && !inputs.terrain_looks
-        && !inputs.has_external
+        && external_ok
+        // Non-flat water mirror draws `self.draws[..solid_draws]`, which mesh frames leave empty.
+        && !inputs.has_mirror_plane
         && !inputs.has_shadow_view
         && !inputs.has_lods
         // Honor explicit non-Hi-Z occlusion A/B modes (`HORIZON_GPU_CULL=shader|early`)
@@ -2241,6 +2249,8 @@ mod tests {
 
     #[test]
     fn mesh_frame_allowed_truth_table() {
+        use crate::gfx::external::Capabilities;
+
         let base = MeshGateInputs {
             has_mesh_terrain: true,
             mesh_oom_backing_off: false,
@@ -2253,12 +2263,29 @@ mod tests {
             pack_terrain: false,
             terrain_looks: false,
             has_external: false,
+            external_caps: None,
+            has_mirror_plane: false,
             has_shadow_view: false,
             has_lods: false,
             cull_non_hiz_active: false,
             counters_frame: false,
         };
         assert!(mesh_frame_allowed(&base));
+
+        // Post/sky/tonemap-only Horizon v0.2 pack (e.g. golden_hour) is allowed.
+        let post_sky_tonemap_pack = MeshGateInputs {
+            has_external: true,
+            external_caps: Some(Capabilities {
+                replaces_sky: true,
+                tone_curve: true,
+                ..Default::default()
+            }),
+            ..base
+        };
+        assert!(
+            mesh_frame_allowed(&post_sky_tonemap_pack),
+            "post/sky/tonemap-only v0.2 pack must be allowed on mesh path"
+        );
 
         let blocked_cases: &[(&str, fn(&mut MeshGateInputs))] = &[
             ("no mesh_terrain", |g| g.has_mesh_terrain = false),
@@ -2271,7 +2298,44 @@ mod tests {
             ("title frame", |g| g.title = true),
             ("pack_terrain", |g| g.pack_terrain = true),
             ("terrain_looks", |g| g.terrain_looks = true),
-            ("external pipeline", |g| g.has_external = true),
+            ("external pipeline without capabilities", |g| {
+                g.has_external = true;
+                g.external_caps = None;
+            }),
+            ("v0.2 [material] pack", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    material: true,
+                    ..Default::default()
+                });
+            }),
+            ("v0.2 [displacement] pack", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    displacement: true,
+                    ..Default::default()
+                });
+            }),
+            ("v0.2 looks pack", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    looks: true,
+                    ..Default::default()
+                });
+            }),
+            ("water mirror / reflection plane", |g| {
+                g.has_mirror_plane = true;
+            }),
+            ("post/sky pack with active water mirror", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    reflection: true,
+                    replaces_sky: true,
+                    tone_curve: true,
+                    ..Default::default()
+                });
+                g.has_mirror_plane = true;
+            }),
             ("shadow_view", |g| g.has_shadow_view = true),
             ("lods present", |g| g.has_lods = true),
             ("non-Hi-Z cull override", |g| g.cull_non_hiz_active = true),
