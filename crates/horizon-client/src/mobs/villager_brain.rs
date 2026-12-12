@@ -866,15 +866,17 @@ fn chunk_pois(
     (qx, qz): (i32, i32),
     y0: i32,
     y1: i32,
+    lists: &mut Vec<(i32, std::sync::Arc<[(u16, Poi)]>)>,
     mut visit: impl FnMut(Poi, [i32; 3]),
 ) {
     let Some(chunk) = w.world.chunks.get(&(qx, qz)) else {
         return;
     };
     let kind = |state: u32| poi_of_state(w, horizon_world::registry::BlockStateId(state));
-    let (min, mut lists) = (w.world.bottom_y(), Vec::new());
-    w.world.pois.column(chunk, min, (y0, y1), kind, &mut lists);
-    for (base, pois) in &lists {
+    let min = w.world.bottom_y();
+    lists.clear();
+    w.world.pois.column(chunk, min, (y0, y1), kind, lists);
+    for (base, pois) in lists.iter() {
         for &(i, poi) in pois.iter() {
             let i = i32::from(i);
             let y = base + (i >> 8);
@@ -896,6 +898,7 @@ fn pois_in_range(
 ) -> Vec<(Poi, [i32; 3])> {
     let c = block_of(m.position);
     let mut found = Vec::new();
+    let mut lists = Vec::new();
     // Every candidate asks how taken it is: count the others' once.
     let mut taken = None;
     let r2 = i64::from(radius) * i64::from(radius);
@@ -905,7 +908,7 @@ fn pois_in_range(
     let y1 = (c[1] + radius).min(w.world.top_y() - 1);
     for qz in cz - chunks..=cz + chunks {
         for qx in cx - chunks..=cx + chunks {
-            chunk_pois(w, (qx, qz), y0, y1, |poi, p| {
+            chunk_pois(w, (qx, qz), y0, y1, &mut lists, |poi, p| {
                 if (p[0] - c[0]).abs() > radius
                     || (p[2] - c[2]).abs() > radius
                     || dist_sqr(p, c) > r2
@@ -934,6 +937,7 @@ pub(super) fn occupied_pois_in_range(
     radius: i32,
 ) -> Vec<[i32; 3]> {
     let mut found = Vec::new();
+    let mut lists = Vec::new();
     let r2 = i64::from(radius) * i64::from(radius);
     let (cx, cz) = (center[0] >> 4, center[2] >> 4);
     let chunks = radius.div_euclid(16) + 1;
@@ -941,7 +945,7 @@ pub(super) fn occupied_pois_in_range(
     let y1 = (center[1] + radius).min(w.world.top_y() - 1);
     for qz in cz - chunks..=cz + chunks {
         for qx in cx - chunks..=cx + chunks {
-            chunk_pois(w, (qx, qz), y0, y1, |_, p| {
+            chunk_pois(w, (qx, qz), y0, y1, &mut lists, |_, p| {
                 if (p[0] - center[0]).abs() <= radius
                     && (p[2] - center[2]).abs() <= radius
                     && dist_sqr(p, center) <= r2
@@ -1728,23 +1732,25 @@ impl B {
                 if !mem(m).path.present() {
                     return false;
                 }
-                let Some(path) = m.ai.nav.path.clone() else {
-                    return false;
-                };
-                if path.next == 0 || path.is_done() {
-                    return false;
-                }
-                let next = path.next_node();
-                if *last_node == Some(next) {
-                    *cooldown = 20;
-                } else {
-                    *cooldown -= 1;
-                    if *cooldown > 0 {
+                let (from, next) = {
+                    let Some(path) = m.ai.nav.path.as_ref() else {
+                        return false;
+                    };
+                    if path.next == 0 || path.is_done() {
                         return false;
                     }
-                }
-                *last_node = Some(next);
-                let from = path.nodes[path.next - 1];
+                    let next = path.next_node();
+                    if *last_node == Some(next) {
+                        *cooldown = 20;
+                    } else {
+                        *cooldown -= 1;
+                        if *cooldown > 0 {
+                            return false;
+                        }
+                    }
+                    *last_node = Some(next);
+                    (path.nodes[path.next - 1], next)
+                };
                 interact_with_doors(m, cx, from, next);
                 *running = true;
                 true
@@ -2694,12 +2700,13 @@ impl B {
                     return;
                 }
                 // tick
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                let has_nav_path = m.ai.nav.path.is_some();
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
+                if has_nav_path
                     && let Some(last) = *last_target
                     && let Some(walk) = mem(m).walk_target.value()
                     && let Some(now_target) = walk.target.block(cx.w)
@@ -3513,11 +3520,12 @@ fn homes_in_range(m: &Mob, w: &MobWorld, radius: i32) -> Vec<[i32; 3]> {
     let c = block_of(m.position);
     let r2 = i64::from(radius) * i64::from(radius);
     let mut out = Vec::new();
+    let mut lists = Vec::new();
     let y0 = (c[1] - radius).max(w.world.bottom_y());
     let y1 = (c[1] + radius).min(w.world.top_y() - 1);
     for qz in (c[2] - radius) >> 4..=(c[2] + radius) >> 4 {
         for qx in (c[0] - radius) >> 4..=(c[0] + radius) >> 4 {
-            chunk_pois(w, (qx, qz), y0, y1, |poi, p| {
+            chunk_pois(w, (qx, qz), y0, y1, &mut lists, |poi, p| {
                 if poi == Poi::Vanilla(PoiType::Home) && dist_sqr(p, c) <= r2 {
                     out.push(p);
                 }

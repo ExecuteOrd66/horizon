@@ -276,6 +276,12 @@ pub(super) struct Creatures {
     seen_buf: Vec<Seen>,
     /// Per-tick scratch retained between creature ticks.
     event_buf: Vec<MobEvent>,
+    pub(super) tick_keep: Vec<bool>,
+    pub(super) tick_grid: horizon_client::mobs::seen_grid::SeenGrid,
+    pub(super) tick_index: horizon_client::fast_hash::FxHashMap<u32, u32>,
+    pub(super) tick_villager_slots: Vec<u32>,
+    pub(super) tick_solid_slots: Vec<u32>,
+    pub(super) tick_species_slots: horizon_client::mobs::species_slots::SpeciesSlots,
     pickable_projectile_targets: Vec<(Who, Aabb)>,
     pending: std::collections::HashMap<&'static str, PendingMobBatch>,
     /// The mobs whose own tick ran in the last `tick_creature_entities`:

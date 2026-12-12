@@ -1803,31 +1803,28 @@ impl Goal for NearestTarget {
                         }
                 };
                 let mut nearest = None;
-                let candidates: Vec<(u32, Vec3)> = match prey {
-                    Prey::Species(list) | Prey::PlayerOrSpecies(list) => {
-                        cx.w.nearby_species(pos, range, list, accepts)
-                            .map(|s| (s.id, s.position))
-                            .collect()
-                    }
-                    _ => {
-                        cx.w.nearby(pos, range, accepts)
-                            .map(|s| (s.id, s.position))
-                            .collect()
-                    }
-                };
-                for (cid, cpos) in candidates {
-                    if m.distance_sqr(cpos) > cx.w.reach_sqr(cid, m, range) {
-                        continue;
+                let mut check = |s: &Seen| -> bool {
+                    let (cid, cpos) = (s.id, s.position);
+                    if m.distance_sqr(cpos) > w.reach_sqr(cid, m, range) {
+                        return false;
                     }
                     if self.beyond_sqr.is_some_and(|d| m.distance_sqr(cpos) <= d) {
-                        continue;
+                        return false;
                     }
-                    if !m.sees(cx.w, Who::Mob(cid)) {
-                        continue;
+                    if !m.sees(w, Who::Mob(cid)) {
+                        return false;
                     }
                     self.found = Some(Who::Mob(cid));
                     nearest = Some(cpos.distance_squared(pos));
-                    break;
+                    true
+                };
+                match prey {
+                    Prey::Species(list) | Prey::PlayerOrSpecies(list) => {
+                        let _ = w.nearby_species(pos, range, list, accepts).any(&mut check);
+                    }
+                    _ => {
+                        let _ = w.nearby(pos, range, accepts).any(&mut check);
+                    }
                 }
                 // `getNearestEntity` over one list of players and mobs: the
                 // player wins only when it is nearer to the eyes than the
@@ -2747,8 +2744,8 @@ impl Goal for EatBlock {
             m.position.y.floor() as i32,
             m.position.z.floor() as i32,
         );
-        let here = cx.w.block_name(x, y, z).to_owned();
-        cx.w.has_tag("minecraft:edible_for_sheep", &here)
+        let here = cx.w.block_name(x, y, z);
+        cx.w.has_tag("minecraft:edible_for_sheep", here)
             || cx.w.block_name(x, y - 1, z) == "minecraft:grass_block"
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -2778,11 +2775,11 @@ impl Goal for EatBlock {
                 m.position.y.floor() as i32,
                 m.position.z.floor() as i32,
             );
-            let here = cx.w.block_name(x, y, z).to_owned();
+            let here = cx.w.block_name(x, y, z);
             // EatBlockGoal.tick: both halves of the world change sit behind
             // MOB_GRIEFING (`ifeq 89`, `ifeq 182` in the bytecode); `Mob.ate`
             // runs either way, so a sheep still sheds its wool and ages up.
-            if cx.w.has_tag("minecraft:edible_for_sheep", &here) {
+            if cx.w.has_tag("minecraft:edible_for_sheep", here) {
                 if cx.w.can_grief(m.id) {
                     cx.events.push(MobEvent::BreakBlock {
                         pos: [x, y, z],
