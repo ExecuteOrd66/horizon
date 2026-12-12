@@ -2806,6 +2806,7 @@ dependencies = [
  "horizon-mod-vocab",
  "horizon-world",
  "log",
+ "postcard",
  "serde",
  "serde_json",
 ]
