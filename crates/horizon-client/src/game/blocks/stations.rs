@@ -275,14 +275,15 @@ impl CyclingSlot {
         }
     }
     /// What `CyclingSlotBackground.extractRenderState` draws for an empty slot: the icon before
-    /// this one fading out while this one fades in, with their alphas.
-    fn shown(&self, partial: f32) -> Vec<(&'static str, f32)> {
+    /// this one fading out while this one fades in, with their alphas. `delta_ticks` is
+    /// vanilla's `a` (`getIconTransitionTransparency`: `tick % 30 + a`).
+    fn shown(&self, delta_ticks: f32) -> Vec<(&'static str, f32)> {
         if self.icons.is_empty() {
             return Vec::new();
         }
         let fading = self.icons.len() > 1 && self.tick >= Self::CHANGE_TICKS;
         let alpha = if fading {
-            (((self.tick % Self::CHANGE_TICKS) as f32 + partial).min(Self::FADE_TICKS))
+            (((self.tick % Self::CHANGE_TICKS) as f32 + delta_ticks).min(Self::FADE_TICKS))
                 / Self::FADE_TICKS
         } else {
             1.0
@@ -3382,6 +3383,8 @@ mod cycling_tests {
         // one before fades out.
         slot.advance(130, &icons);
         assert_eq!(slot.shown(0.0), vec![("helmet", 1.0), ("sword", 0.0)]);
+        // A fractional frame delta advances the fade (`tick % 30 + a`).
+        assert_eq!(slot.shown(0.5), vec![("helmet", 0.875), ("sword", 0.125)]);
         assert_eq!(slot.shown(2.0), vec![("helmet", 0.5), ("sword", 0.5)]);
         assert_eq!(slot.shown(4.0), vec![("sword", 1.0)]);
         // A new list starts again from its first icon, keeping the tick count.
