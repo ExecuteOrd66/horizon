@@ -711,6 +711,7 @@ impl Game<'_> {
         }
         batch.vertices.clear();
         batch.patches.clear();
+        batch.blends.clear();
         layouts.batch = Some(batch);
         layouts.end_frame();
         self.name_tag_layouts = layouts;
@@ -823,14 +824,9 @@ impl Game<'_> {
             // Font.prepareText, as any text: bold, italic, fonts and each
             // glyph's own box (accented.png's are 12 pixels tall).
             let behind = match layouts.as_deref_mut() {
-                Some(layouts) => layouts.name_tag(
-                    batch,
-                    &self.gui.atlas,
-                    text,
-                    y0,
-                    text_alpha,
-                    background,
-                ),
+                Some(layouts) => {
+                    layouts.name_tag(batch, &self.gui.atlas, text, y0, text_alpha, background)
+                }
                 None => batch.name_tag(
                     &self.gui.atlas,
                     text,
