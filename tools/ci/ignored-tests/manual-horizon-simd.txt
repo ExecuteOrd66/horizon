@@ -1,2 +1,0 @@
-# horizon-simd's ignored tests that never run in the daily shards, and who runs them (README.md: `manual`).
-horizon-simd unpack::tests::benchmark_unpack_all_isas by-hand manual # microbenchmark; run with --ignored --nocapture
