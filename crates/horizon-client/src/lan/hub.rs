@@ -770,6 +770,24 @@ fn requeue_ring(
     queue.sort_by_key(|&(x, z)| i64::from(x - cx).pow(2) + i64::from(z - cz).pow(2));
 }
 
+/// Remove sorted, distinct batch indices, moving each surviving run at most once.
+fn remove_batch(queue: &mut Vec<(i32, i32)>, indices: &[usize]) {
+    let Some((&first, rest)) = indices.split_first() else {
+        return;
+    };
+    let mut write = first;
+    let mut read = first + 1;
+    for &index in rest {
+        if read < index {
+            queue.copy_within(read..index, write);
+            write += index - read;
+        }
+        read = index + 1;
+    }
+    queue.copy_within(read.., write);
+    queue.truncate(queue.len() - indices.len());
+}
+
 /// A player's next chunks (`Hub::next_batch`), with their places in its queues: the view's, then
 /// the far ring's. Missing saved columns stay queued for a later retry.
 struct Batch<'w> {
@@ -3383,27 +3401,23 @@ impl Hub {
                         self.chunk_watches.push(g, ChunkWatchKind::Sent, key);
                     }
                 }
-                let mut seen: Vec<_> = taken
-                    .into_iter()
-                    .rev()
-                    .map(|idx| g.chunk_queue.remove(idx))
-                    .collect();
+                // Keep the original reverse order for snapshots and sent-chunk tracking.
+                let near_keys = taken.iter().rev().map(|&idx| g.chunk_queue[idx]);
+                let far_keys = far.iter().rev().map(|&idx| g.far_queue[idx]);
                 if self.sync_attachments {
                     queue_snapshots(
                         &mut self.attachment_snapshots,
                         g.uuid,
-                        seen.iter().map(|&(x, z)| Holder::Chunk([x, z])),
+                        near_keys.clone().map(|(x, z)| Holder::Chunk([x, z])),
                     );
-                }
-                g.far_cursor -= far.iter().filter(|&&idx| idx < g.far_cursor).count();
-                seen.extend(far.into_iter().rev().map(|idx| {
-                    let key = g.far_queue.remove(idx);
-                    if self.sync_attachments && g.negotiated_attachment_sync() {
-                        g.far_sent_chunks.insert(key);
+                    if g.negotiated_attachment_sync() {
+                        g.far_sent_chunks.extend(far_keys.clone());
                     }
-                    key
-                }));
-                g.sent_chunks.extend(seen);
+                }
+                g.sent_chunks.extend(near_keys.chain(far_keys));
+                g.far_cursor -= far.partition_point(|&idx| idx < g.far_cursor);
+                remove_batch(&mut g.chunk_queue, &taken);
+                remove_batch(&mut g.far_queue, &far);
             });
         }
     }
@@ -3594,7 +3608,7 @@ impl Hub {
                 far.push((idx, column));
             }
             cursor = (start + looked) % len.max(1);
-            // Removal after sending runs backwards through the queue, even when the scan wrapped.
+            // Keep delivery and batch removal in queue order even when the scan wrapped.
             far.sort_unstable_by_key(|(idx, _)| *idx);
         }
         // `update_chunks` subtracts the batch. Covering the near columns keeps that from going
