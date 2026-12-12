@@ -1101,6 +1101,7 @@ pub(in crate::gfx) fn benchmark_candidates(
         hdr_settings: [0.0; 4],
         view_origin: [0.0; 4],
         world_view: [0.0; 4],
+        world_warp: crate::gfx::WorldWarp::uniform(None),
     };
     let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Mesh autotune globals"),
