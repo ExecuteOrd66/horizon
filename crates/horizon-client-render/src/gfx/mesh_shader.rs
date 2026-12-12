@@ -4916,8 +4916,10 @@ mod tests {
         let ref_depth = read_tex_bytes(&depth_tex, 4);
         let ref_surface = read_tex_bytes(&surface_tex, 16);
         let lit_pixels = ref_color
-            .chunks_exact(4)
-            .filter(|px| *px != [0, 0, 0, 0])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px != [0, 0, 0, 0])
             .count();
         assert!(
             lit_pixels > 500,
