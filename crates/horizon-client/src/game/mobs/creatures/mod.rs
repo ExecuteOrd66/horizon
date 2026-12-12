@@ -35,6 +35,7 @@ mod spawn_egg_tests;
 #[cfg(test)]
 #[path = "../../creatures/spectator_view_tests.rs"]
 mod spectator_view_tests;
+mod template_tick;
 mod world_view;
 use super::api_values::TryIntoApi;
 use super::level_sounds::LevelSound;

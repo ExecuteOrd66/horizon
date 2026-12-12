@@ -42,9 +42,11 @@ across passes, the `ordered.born` cutoff holding this tick's joins for the
 next, parked levels untouched, liveness re-checked at every step (a
 listener's removal or dismount takes effect mid-pass), and a transaction
 plus catch around each row's dispatch so a panic or trap rolls the row's
-writes back. The moment fires only for general rows: vanilla families tick
-their own paths, and bringing them to one walk is #6509's, extendable
-later if Ari wants it wider. Wasm crossing is stage 4b; a wasm mod naming
+writes back. The moment fires for general rows and, since #20596, for
+each mob of a type a mod copied from a vanilla template, in the mob pass
+right after the template's tick (the same transaction and catch); vanilla's
+own types tick their family paths, and bringing them to one walk is #6509's,
+extendable later if Ari wants it wider. Wasm crossing is stage 4b; a wasm mod naming
 the hook is refused at load with that reason, never silently skipped.
 
 The remaining sections describe the wider design, not shipped lifecycle support.
