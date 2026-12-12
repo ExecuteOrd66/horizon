@@ -2709,6 +2709,12 @@ fn client_camera_entity_returns_to_player_after_removal() {
         .unwrap();
         game.remote_set_camera(31);
         assert!(!game.controls_camera());
+        game.view.detached = true;
+        assert!(
+            !game.hides_as_camera(31),
+            "a detached camera keeps its entity visible"
+        );
+        game.view.detached = false;
         assert!(game.hides_as_camera(31));
         assert!(game.spectated_post_effect.is_some());
         let attached = camera(game).unwrap();

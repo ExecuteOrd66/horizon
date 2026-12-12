@@ -933,6 +933,10 @@ impl Game<'_> {
     ) {
         self.fire_camera_distance(partial, mirrored, entity, distance);
     }
+    /// Whether client mods see the current camera as detached (`Camera.isDetached`).
+    pub(in crate::game) fn native_camera_detached(&self, detached: &mut Option<bool>) {
+        self.fire_camera_detached(detached);
+    }
     /// Change the colours of `biome` (`minecraft:plains`) on this client: the
     /// grass, foliage (leaves, vines), dry foliage (leaf litter) and water
     /// tints, 0xRRGGBB, as its biome file and the colormaps set them. Asked
