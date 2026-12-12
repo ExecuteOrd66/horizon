@@ -35,8 +35,8 @@ fn slice_meta(wg: vec3<u32>) -> vec3<u32> {
     return vec3<u32>(local_slice, total_slices, slice_base);
 }
 
-// Decodes all 4 corners of a packed non-FULL quad from a single 3-word arena_page load,
-// sharing orientation, palette, UV table, layer, and origin across all 4 corners with
+// Decodes all 4 corners of a packed non-FULL quad (cube or RECT) from a single 3-word arena_page
+// load, sharing orientation, palette, UV table, layer, and origin across all 4 corners with
 // bit-exact parity against `packed_corner` in terrain.wgsl.
 fn emit_packed_terrain_quad(
     lo: vec3<u32>,
@@ -44,14 +44,22 @@ fn emit_packed_terrain_quad(
     origin: vec4<f32>,
     v_out: u32,
 ) {
+    let rect = (hi.z & 0x40000000u) != 0u;
     let orient = (hi.z >> 12u) & 0x3ffffu;
     let block = vec3<u32>(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
-    let axis = (orient >> 12u) & 3u;
+    let axis = select((orient >> 12u) & 3u, (hi.z >> 20u) & 3u, rect);
     let side = (orient >> 14u) & 1u;
-    let start = (orient >> 15u) & 3u;
-    let dir = (orient >> 17u) & 1u;
+    let start = select((orient >> 15u) & 3u, (hi.z >> 22u) & 3u, rect);
+    let dir = select((orient >> 17u) & 1u, (hi.z >> 24u) & 1u, rect);
     let a0 = axis == 0u;
     let a1 = axis == 1u;
+    let base = select(block, vec3<u32>(0u), rect);
+    let plane = select(side, lo.y & 511u, rect);
+    let u_base = (lo.y >> 9u) & 511u;
+    let u_ext = ((lo.y >> 27u) & 15u) + 1u;
+    let w_base = (lo.y >> 18u) & 511u;
+    let w_ext = ((hi.z >> 16u) & 15u) + 1u;
+    let scale = select(1.0, 0.0625, rect);
 
     let sel = lo.z >> 24u;
     let u0 = lo.z & 63u;
@@ -71,12 +79,14 @@ fn emit_packed_terrain_quad(
         let step = (start + select(corner, 4u - corner, dir == 1u)) & 3u;
         let dw = step >> 1u;
         let du = (step ^ dw) & 1u;
+        let along_u = select(du, u_base + du * u_ext, rect);
+        let along_w = select(dw, w_base + dw * w_ext, rect);
         let offset = vec3<u32>(
-            select(select(du, dw, a1), side, a0),
-            select(select(dw, side, a1), du, a0),
-            select(select(side, du, a1), dw, a0),
+            select(select(along_u, along_w, a1), plane, a0),
+            select(select(along_w, plane, a1), along_u, a0),
+            select(select(plane, along_u, a1), along_w, a0),
         );
-        let position = vec3<f32>(block + offset);
+        let position = vec3<f32>(base + offset) * scale;
 
         let us = (sel >> (2u * corner)) & 1u;
         let vs = (sel >> (2u * corner + 1u)) & 1u;
@@ -90,10 +100,11 @@ fn emit_packed_terrain_quad(
         } else if corner == 1u {
             light = hi.y;
         } else if corner == 2u {
-            light = hi.y >> 12u;
+            light = hi.y >> select(12u, 16u, rect);
         }
-        light &= 0xfffu;
-        let light_vec = vec2<u32>((light & 63u) << 2u, ((light >> 6u) & 63u) << 2u);
+        let cube_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
+        let packed_light = select(cube_light, light & 65535u, rect);
+        let light_vec = vec2<u32>(packed_light & 255u, (packed_light >> 8u) & 255u);
 
         let g = (lo.y >> (8u * corner)) & 255u;
         var code = 0u;
@@ -105,10 +116,11 @@ fn emit_packed_terrain_quad(
             code = (hi.y >> 27u) & 7u;
         }
         let alpha = select((code * 51u) << 24u, ta0, code == 0u);
-        let color_u32 = mul_div_255(g, tr)
+        let tinted = mul_div_255(g, tr)
             | (mul_div_255(g, tg) << 8u)
             | (mul_div_255(g, tb) << 16u)
             | alpha;
+        let color_u32 = select(tinted, t, rect);
 
         terrain_mesh_out.vertices[v_out + corner] = to_wire(terrain_vertex(
             position,
