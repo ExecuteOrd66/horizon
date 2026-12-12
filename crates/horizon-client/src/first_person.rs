@@ -1173,6 +1173,115 @@ mod tests {
             assert!(frame.abs_diff_eq(first, 1.0e-3), "{partial}: {frame:?}");
         }
     }
+    /// A world whose crosshair is on nothing and whose hands never swing
+    /// on their own: only the `Clicks` under test may move it.
+    struct StillWorld {
+        swings: u32,
+    }
+    impl HandWorld for StillWorld {
+        type Held = String;
+        fn hit(&mut self) -> Hit {
+            Hit::Miss
+        }
+        fn is_air(&mut self, _pos: [i32; 3]) -> bool {
+            true
+        }
+        fn creative(&self) -> bool {
+            false
+        }
+        fn spectator(&self) -> bool {
+            false
+        }
+        fn instabuild(&self) -> bool {
+            false
+        }
+        fn hands_busy(&self) -> bool {
+            false
+        }
+        fn using_item(&self) -> bool {
+            false
+        }
+        fn item_enabled(&mut self, _hand: Hand) -> bool {
+            true
+        }
+        fn held_empty(&mut self, _hand: Hand) -> bool {
+            true
+        }
+        fn held_count(&mut self, _hand: Hand) -> i32 {
+            0
+        }
+        fn infinite_materials(&self) -> bool {
+            false
+        }
+        fn cannot_attack(&mut self) -> bool {
+            false
+        }
+        fn piercing_weapon(&mut self) -> bool {
+            false
+        }
+        fn attack_animation(&mut self) -> SwingAnimation {
+            SwingAnimation::DEFAULT
+        }
+        fn interact_animation(&mut self, _hand: Hand) -> SwingAnimation {
+            SwingAnimation::DEFAULT
+        }
+        fn piercing_attack(&mut self, _animation: SwingAnimation) {}
+        fn attack_entity(&mut self) -> bool {
+            false
+        }
+        fn block_action_restricted(&mut self, _pos: [i32; 3]) -> bool {
+            false
+        }
+        fn within_border(&mut self, _pos: [i32; 3]) -> bool {
+            true
+        }
+        fn attack_block(&mut self, _pos: [i32; 3]) {}
+        fn destroy_progress(&mut self, _pos: [i32; 3]) -> f32 {
+            0.0
+        }
+        fn destroy_block(&mut self, _pos: [i32; 3]) -> bool {
+            false
+        }
+        fn main_hand_key(&mut self) -> String {
+            String::new()
+        }
+        fn destroy_stage(&mut self, _pos: [i32; 3], _stage: Option<i32>) {}
+        fn swing(&mut self, _hand: Hand, _animation: SwingAnimation) {
+            self.swings += 1;
+        }
+        fn reset_attack_strength(&mut self) {}
+        fn entity_within_border(&mut self) -> bool {
+            false
+        }
+        fn use_on_entity(&mut self, _hand: Hand) -> Option<UseResult> {
+            None
+        }
+        fn use_on_block(&mut self, _hand: Hand) -> UseResult {
+            UseResult::Pass
+        }
+        fn use_item(&mut self, _hand: Hand) -> UseResult {
+            UseResult::Pass
+        }
+        fn item_used(&mut self, _hand: Hand) {}
+        fn release_using(&mut self) {}
+    }
+
+    /// `MouseHandler.grabMouse`'s `missTime = 10000`: `startAttack` is
+    /// blocked while it stands, and `continueAttack` clears it on release.
+    #[test]
+    fn a_grabs_miss_time_blocks_start_attack_until_the_release_clears_it() {
+        let mut clicks = Clicks::<String> {
+            miss_time: 10000,
+            ..Default::default()
+        };
+        let mut world = StillWorld { swings: 0 };
+        assert!(!clicks.start_attack(&mut world));
+        assert_eq!(world.swings, 0);
+        assert_eq!(clicks.miss_time, 10000);
+        clicks.continue_attack(&mut world, false);
+        assert_eq!(clicks.miss_time, 0);
+    }
+
     #[test]
     fn drawing_a_bow_or_holding_a_charged_crossbow_hides_a_hand() {
         let (bow, apple) = (

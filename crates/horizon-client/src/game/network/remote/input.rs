@@ -24,6 +24,22 @@ impl Game<'_> {
             && self.screen == Screen::Playing
             && self.sleeping.is_none()
             && !self.screen_over_playing();
+        // Minecraft.tick: `gui.screen() != null` → `missTime = 10000`, before
+        // handleKeybinds and its count-down, which runs only with no screen.
+        // A remote client never reaches `tick_local_hand`'s else branch, so
+        // the set runs here under the same conditions: a screen of its own
+        // (`Screen::Playing` is vanilla's null), the title screen, sleeping,
+        // or a screen over the world (a book, sign, dialog or prompt is a
+        // vanilla `Screen`). The loading screen rides over `Playing` with
+        // none of these, as on the local path; its close grabs through
+        // `capture_vanilla_grab` instead.
+        let screen_open = self.screen != Screen::Playing
+            || self.title.is_some()
+            || self.sleeping.is_some()
+            || self.screen_over_playing();
+        if screen_open {
+            self.clicks.miss_time = 10000;
+        }
         // MultiPlayerGameMode.tick, first in Minecraft.tick, screen or not: the slot
         // chosen since the last tick (the wheel, the last tick's number keys, the
         // server's SetHeldSlot) goes out before anything else of this tick.
@@ -64,8 +80,9 @@ impl Game<'_> {
             adjusted.use_down,
         );
         // Minecraft.tick counts `missTime` down after `handleKeybinds`, so a miss's 10
-        // ticks start after this tick's attack.
-        if self.clicks.miss_time > 0 {
+        // ticks start after this tick's attack. With a screen open there is
+        // no count-down (the screen tick above keeps it at 10000).
+        if !screen_open && self.clicks.miss_time > 0 {
             self.clicks.miss_time -= 1;
         }
         if let Some(r) = self.remote.as_mut() {
