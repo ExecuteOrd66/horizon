@@ -166,7 +166,8 @@ pub trait EntitiesBackend {
     fn entity_custom_name_visible(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
     /// The category of the entity's type (`EntityType.getCategory`): a mob's
-    /// from its type, `Monster` for the dragon, `Misc` for every other kind.
+    /// from its type, a mod's general entity's as its type declared it
+    /// (`GeneralEntityCategory`), `Monster` for the dragon, `Misc` for every other kind.
     #[access(WorldOnly)]
     fn entity_classification(&self, entity: EntityRef) -> Option<MobCategory>;
     /// Side: both.

@@ -493,6 +493,12 @@ impl GeneralTypeCatalog {
         (entry.width, entry.height)
     }
 
+    /// The type's declared spawn category (`EntityType.getCategory`), which
+    /// the natural spawning caps and `entity_classification` count it under.
+    pub fn category(&self, slot: usize) -> mod_api::GeneralEntityCategory {
+        self.entries[slot].category
+    }
+
     /// The type's declared save policy, the writer of a record consults: a
     /// `noSave` type's rows produce zero persisted records.
     pub fn save_policy(&self, slot: usize) -> mod_api::GeneralSavePolicy {
@@ -538,6 +544,18 @@ pub fn general_type_catalog() -> &'static GeneralTypeCatalog {
         *cached.borrow_mut() = Some((at, catalog));
         catalog
     })
+}
+
+/// The vanilla category a general type counts under (`EntityType.getCategory`).
+pub fn mob_category(category: mod_api::GeneralEntityCategory) -> mod_api::MobCategory {
+    use mod_api::{GeneralEntityCategory as G, MobCategory as M};
+    match category {
+        G::Monster => M::Monster,
+        G::Creature => M::Creature,
+        G::WaterCreature => M::WaterCreature,
+        // `Misc`, and any category this build doesn't know.
+        _ => M::Misc,
+    }
 }
 
 /// The engine's live general rows (arismoko/horizon#792): identity, join identity, type
@@ -1162,6 +1180,10 @@ fn chunk_of(at: Vec3) -> ChunkKey {
 
 #[path = "general/tick.rs"]
 mod tick;
+
+#[cfg(test)]
+#[path = "general/category_tests.rs"]
+mod category_tests;
 
 #[cfg(test)]
 #[path = "general/save_load_tests.rs"]

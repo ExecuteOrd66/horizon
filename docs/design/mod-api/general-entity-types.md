@@ -7,8 +7,11 @@ Provisional answer to [arismoko/horizon#792](https://github.com/arismoko/horizon
 `Hooks::register` receives `&mut dyn Registrar`, whose `GeneralTypesRegistrar`
 supertrait provides `declare_general_entity(path, category, width, height,
 save_policy, summonable, tracking_chunks, update_interval, payload_version,
-required_features)`. Use `GeneralEntityCategory::Misc` and
-`GeneralSavePolicy::{Save, NoSave}`. The path must belong to the declaring
+required_features)`. Use `GeneralEntityCategory::{Misc, Monster, Creature, WaterCreature}` and
+`GeneralSavePolicy::{Save, NoSave}`. A category is a label: a type outside `Misc` gains no natural
+spawning, but natural spawning's `createState` counts its rows under it (the level's caps
+and spawn charges; no player's local cap, since a general row is no `Mob`), and
+`entity_classification` answers it. The path must belong to the declaring
 mod's namespace. Registration is only available during the registration phase,
 requires a both-side package, and refuses duplicates and unavailable required
 mods with `GeneralEntityRegistrationError` while recording a refusal.

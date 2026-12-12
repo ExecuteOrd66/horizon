@@ -210,11 +210,23 @@ impl Game<'_> {
         true
     }
     /// The category of the entity's type (`EntityType.getCategory`): a mob's
-    /// from its type, `Monster` for the dragon, `Misc` for every other kind.
+    /// from its type, a general entity's as its type declared it, `Monster` for
+    /// the dragon, `Misc` for every other kind.
     pub(super) fn entity_classification(&self, entity: EntityRef) -> Option<MobCategory> {
         Some(match self.native_entity_target(entity)? {
             Target::Mob(id) => category_named(self.mobs.iter().find(|m| m.id == id)?.category()),
             Target::Dragon(_) => MobCategory::Monster,
+            // A general row: its type's declared category.
+            Target::General(id) => {
+                let row = self
+                    .resident_entities
+                    .general
+                    .rows
+                    .iter()
+                    .find(|r| r.id == id)?;
+                let catalog = crate::game::general::general_type_catalog();
+                crate::game::general::mob_category(catalog.category(row.type_slot))
+            }
             _ => MobCategory::Misc,
         })
     }
