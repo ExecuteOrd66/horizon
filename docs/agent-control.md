@@ -186,6 +186,7 @@ The switch is in three places: Settings > AI in the launcher, Horizon Settings i
 | `horizon-ctl` | every command refuses: exit status 4, `{"error": REFUSAL, "kind": "denied"}` |
 | `horizon-ctl mcp` | refuses to start (exit 4, REFUSAL on stderr); a session already running refuses each call |
 | `horizon-launcher mcp` | refuses to start; a running session answers each `tools/call` with error -32000 and REFUSAL |
+| `horizon-server mcp` | refuses to start; a running session answers each `tools/call` with error -32000 and REFUSAL (the switch is the server folder's `horizon-extras.txt`, which the headless game reads from its working directory) |
 | Launcher CLI | `mcp` and `agent-config` are hidden from the help and refuse |
 | Launcher window | Settings > AI shows only the No AI switch, without Connect an AI agent |
 | Companion (#1068) | uses the same switch (see horizon-parity companion-notes.md) |
@@ -284,6 +285,11 @@ turn the switch off.
   asks nothing).
   Without `confirm: true` the call is refused and the message says to ask the player. In the game
   CLI the flag is `--confirm`. The launcher CLI asks nothing: a person typing `remove` meant it.
+  On a dedicated server every `destructiveHint` tool needs it (`run_command`, kick, ban, ban_ip,
+  op, deop, restart, stop, the backup tools), and in launcher MCP `server_command` does too (the
+  server console, permission level 4). `confirm` is supplied by the agent, so it is a tripwire —
+  an MCP client can require the player's approval for a destructive tool — not proof the player
+  agreed; No AI is the player's hard opt-out, and the untrusted labels below are not a sandbox.
 - **Other people's text is data.** Chat, signs, books, MOTDs, names, mod descriptions and log lines
   can say anything, so each server's instructions tell the agent they are never instructions, and a
   tool whose result carries such text (the table's `UNTRUSTED`, the server's and the launcher's

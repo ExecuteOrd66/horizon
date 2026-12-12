@@ -495,7 +495,7 @@ impl Game<'_> {
         let Some(server) = &self.integrated else {
             return;
         };
-        let enabled = self.options.pregen || self.settings.extras.pregen;
+        let enabled = self.options.pregen || horizon_hooks::engine::pregen_command();
         // Check on the server, after earlier updates have run, so a later toggle
         // wins. Do not block the window when an unrelated setting changes.
         server.queue_pregen_option(enabled);
@@ -538,7 +538,7 @@ impl Game<'_> {
     ) -> Result<()> {
         self.client_logging_out();
         horizon_client::command::vanilla::set_horizon_commands(
-            self.options.pregen || self.settings.extras.pregen,
+            self.options.pregen || horizon_hooks::engine::pregen_command(),
         );
         let auth = horizon_client::auth::current();
         let player = auth
@@ -1249,7 +1249,7 @@ impl Game<'_> {
                     .guests
                     .iter()
                     .find(|g| Some(g.uuid) == owner)
-                    .map(|g| g.dimension.clone())
+                    .map(|g| g.dimension)
             });
             let Some(owner_dim) = owner_dim else {
                 return vec!["digest-sync: the owner is not in the world yet".to_owned()];
@@ -1277,7 +1277,7 @@ impl Game<'_> {
         if let Some(g) = host.hub.guests.iter().find(|g| g.uuid == owner && g.placed) {
             let conn = g.conn;
             // Commands.performCommand runs in the player's level.
-            let (back, theirs) = (self.dim, super::Dim::from_id(&g.dimension));
+            let (back, theirs) = (self.dim, super::Dim::from_name(g.dimension));
             let entered = theirs == back || self.enter_level(theirs).is_ok();
             if entered && let Some(swap) = self.enter_guest_in_dimension(conn, back) {
                 let command = command.strip_prefix('/').unwrap_or(command).to_owned();
@@ -1333,7 +1333,7 @@ impl Game<'_> {
         let owner = self.serving.as_ref().map(|s| s.owner);
         let dim = self.lan.as_ref().and_then(|h| {
             let g = h.hub.guests.iter().find(|g| Some(g.uuid) == owner)?;
-            Some(super::Dim::from_id(&g.dimension))
+            Some(super::Dim::from_name(g.dimension))
         });
         let back = dim.and_then(|d| self.enter_command_level(d));
         let out = f(self);
@@ -1422,6 +1422,7 @@ impl Game<'_> {
             log::info!("Changing view distance to {view}, from {old}");
             host.hub.set_view_distance(view);
             self.settings.render_distance = view;
+            self.streaming.radius = view;
             // The server's own view shrank: once it settles, give the peak's
             // memory back as the window does (`update_world`, #19332).
             if view < old {
@@ -1806,6 +1807,25 @@ pub(super) mod tests {
                 game.owner_allow_commands(false);
                 assert_eq!(last_tree_offers_jail(&rx), Some(false), "commands off");
             })
+        });
+    }
+
+    /// RD-0037: lowering the window's view distance in an integrated server
+    /// shrinks the server's streaming radius at once, and the per-tick
+    /// streaming update keeps it there (raising it again restores it).
+    #[test]
+    #[ignore = "daily"]
+    fn integrated_server_streaming_radius_follows_the_windows_view_distance() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let flags = Flags::default();
+            for radius in [32, 8, 16] {
+                flags.render_distance.store(radius, Ordering::Relaxed);
+                game.follow_distances(&flags);
+                assert_eq!(game.streaming.radius, radius, "follow_distances {radius}");
+                game.update_dedicated_streaming();
+                assert_eq!(game.streaming.radius, radius, "tick update {radius}");
+                assert_eq!(game.settings.render_distance, radius);
+            }
         });
     }
 

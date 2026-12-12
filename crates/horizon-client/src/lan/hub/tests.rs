@@ -13,6 +13,7 @@ mod glide_landing_tests;
 mod glide_motion_tests;
 mod gravity_floating_tests;
 mod ground_claim_tests;
+mod heard_packet_tests;
 mod impulse_grace_tests;
 mod lag_credit_tests;
 mod latency_tick_tests;
@@ -93,6 +94,28 @@ fn direct_block_broadcasts_share_body_and_charge_each_sender() {
     hub.send_to_holders(&[(0, None)], &body);
     let singleton = hub.guests[0].sender.held_bodies();
     assert!(matches!(&singleton[..], [Body::Owned(bytes)] if bytes == &body));
+    drop(holding);
+}
+
+/// A broadcast to several guests shares one encoded body, while each sender is charged.
+#[test]
+fn broadcasts_share_body_and_charge_each_sender() {
+    let (mut hub, _first) = hub_with_a_guest();
+    let _second = add_broadcast_test_guest(&mut hub, 2);
+    let packet = C::GameEvent(play::GameEvent {
+        event: game_event::IMMEDIATE_RESPAWN,
+        param: 1.0,
+    });
+    let holding = Holding::start();
+    hub.broadcast(&packet);
+    let first = hub.guests[0].sender.held_bodies();
+    let second = hub.guests[1].sender.held_bodies();
+    assert!(matches!((&first[..], &second[..]),
+        ([Body::Shared(a)], [Body::Shared(b)]) if Arc::ptr_eq(a, b)));
+    let first_charge = hub.guests[0].sender.pending.load(Ordering::Relaxed);
+    let second_charge = hub.guests[1].sender.pending.load(Ordering::Relaxed);
+    assert_eq!(first_charge, second_charge);
+    assert!(first_charge > 0);
     drop(holding);
 }
 
@@ -3006,6 +3029,24 @@ fn a_player_list_is_split_into_packets_that_fit_the_frame() {
         info_batches(Hub::INFO_ACTIONS, Vec::new()),
         vec![Vec::<play::PlayerInfo>::new()]
     );
+}
+
+#[test]
+fn removing_a_batch_keeps_unsent_chunks_in_priority_order() {
+    let keys = [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1), (1, 1)];
+    for (selected, remaining) in [
+        (&[][..], &[0usize, 1, 2, 3, 4, 5][..]),
+        (&[1, 2, 3], &[0, 4, 5]),
+        (&[0, 2, 5], &[1, 3, 4]),
+        (&[0, 1, 2, 3, 4, 5], &[]),
+    ] {
+        let mut queue = keys.to_vec();
+        remove_batch(&mut queue, selected);
+        assert_eq!(
+            queue,
+            remaining.iter().map(|&i| keys[i]).collect::<Vec<_>>()
+        );
+    }
 }
 
 /// `requeue` as it was, scanning the queue for each chunk of the view.

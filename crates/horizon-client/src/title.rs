@@ -1345,6 +1345,11 @@ impl Title {
             buffet::drag(buffet, cursor, size);
             return;
         }
+        if let Some(screen) = self.experiments.get_mut().as_mut()
+            && screen.drag_scroll(cursor, size)
+        {
+            return;
+        }
         if self.drag_missing_mods(cursor, size) {
             return;
         }
@@ -1359,6 +1364,9 @@ impl Title {
     pub fn release(&mut self) {
         if let Some(rules) = self.rules.get_mut() {
             rules.release();
+        }
+        if let Some(screen) = self.experiments.get_mut().as_mut() {
+            screen.release_scroll();
         }
         if let Mode::Realms(screen) = &mut self.mode {
             screen.release();
@@ -1378,6 +1386,10 @@ impl Title {
     pub fn scroll_worlds(&mut self, delta: f32, cursor: (f32, f32), size: (f32, f32)) -> bool {
         if let Some(rules) = self.rules.get_mut() {
             rules.wheel(delta, size.1.ceil());
+            return false;
+        }
+        if let Some(screen) = self.experiments.get_mut().as_mut() {
+            screen.wheel(delta, size);
             return false;
         }
         if let Mode::Multiplayer(screen) = &mut self.mode {
@@ -1590,19 +1602,27 @@ impl Title {
         // `LevelStorageSource.validateAndCreateAccess`: a world folder holding
         // a symbolic link is refused before an access is made over it, and
         // `WorldOpenFlows.createWorldAccess` puts the symlink warning where
-        // the world would have gone.
-        if world_management::symlinks(&self.saves, &world.folder)
-            .is_ok_and(|links| !links.is_empty())
-        {
-            self.set_mode(Mode::Error {
-                message: lang::get_or(
-                    "symlink_warning.message.world",
-                    "You are trying to open a world whose folder holds links to other files. That can be a risk to the rest of your files, so the world stays closed.",
-                ),
-                return_to: Box::new(return_to.clone()),
-                alert: Some(Alert::Symlink),
-            });
-            return Action::None;
+        // the world would have gone. A folder whose links cannot be checked
+        // is refused too — no access is made over a folder of unknown links —
+        // but as vanilla routes that io failure: the access-failure toast,
+        // not the symlink warning.
+        match world_management::symlinks(&self.saves, &world.folder) {
+            Ok(links) if links.is_empty() => {}
+            Ok(_) => {
+                self.set_mode(Mode::Error {
+                    message: lang::get_or(
+                        "symlink_warning.message.world",
+                        "You are trying to open a world whose folder holds links to other files. That can be a risk to the rest of your files, so the world stays closed.",
+                    ),
+                    return_to: Box::new(return_to.clone()),
+                    alert: Some(Alert::Symlink),
+                });
+                return Action::None;
+            }
+            Err(_) => {
+                self.pending_toast = Some(WorldToast::AccessFailure(world.folder));
+                return Action::None;
+            }
         }
         if crate::save::SessionLock::acquire(&self.saves.join(&world.folder)).is_err() {
             self.pending_toast = Some(WorldToast::AccessFailure(world.folder));
@@ -3660,6 +3680,16 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
         }
         if self.experiments.borrow().is_some() {
+            // A press that holds the scrollbar takes no switch and sounds
+            // no button.
+            if self
+                .experiments
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.press_scroll(atlas, cursor, size))
+            {
+                return false;
+            }
             let click = self
                 .experiments
                 .borrow()

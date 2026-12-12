@@ -66,10 +66,10 @@ class FarTimingTests(unittest.TestCase):
         lines = (
             '[INFO] [far] 10s: sent 300 (0 cached, 30.0/s) | queue ms avg 10.0 max 40.0 | sample ms avg 4.0 max 9.0 '
             '| worker busy 50% | tick wait ms avg 20.0 max 50.0 | queued to sent ms avg 34.0 max 80.0 '
-            '| refused: 2 slots full, 0 other; 0 ignored; 1 held for backlog\n'
+            '| refused: 2 slots full, 0 other; 0 ignored; 1 held for backlog | 5 workers, 4 allowed\n'
             '[far] 10s: sent 100 (100 cached, 10.0/s) | queue ms avg 30.0 max 60.0 | sample ms - '
             '| worker busy 10% | tick wait ms avg 40.0 max 55.0 | queued to sent ms avg 70.0 max 90.0 '
-            '| refused: 0 slots full, 3 other; 0 ignored; 0 held for backlog | 3 workers\n'
+            '| refused: 0 slots full, 3 other; 0 ignored; 0 held for backlog | 3 workers, 2 allowed\n'
             'unrelated line\n')
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / 'server.log'
@@ -83,8 +83,22 @@ class FarTimingTests(unittest.TestCase):
         self.assertEqual(got['sample_ms'], {'avg': 4.0, 'max': 9.0})
         self.assertEqual(got['tick_wait_ms'], {'avg': 25.0, 'max': 55.0})
         self.assertEqual(got['worker_busy_percent'], 30)
-        self.assertEqual(got['workers'], 3)
+        # Both lines carry a worker suffix, and every value differs: ignoring
+        # the allowed count (falling back to the workers) would give 3, not 2.
+        self.assertEqual((got['workers'], got['allowed_min']), (5, 2))
         self.assertEqual((got['refused_slots_full'], got['refused_other'], got['held_for_backlog']), (2, 3, 1))
+
+    def test_legacy_summary_lines_without_a_worker_suffix_default_to_one(self):
+        # Before the suffix existed, a line said neither workers nor allowed.
+        lines = (
+            '[far] 10s: sent 10 (0 cached, 1.0/s) | queue ms avg 1.0 max 2.0 | sample ms avg 1.0 max 2.0 '
+            '| worker busy 10% | tick wait ms avg 1.0 max 2.0 | queued to sent ms avg 1.0 max 2.0 '
+            '| refused: 0 slots full, 0 other; 0 ignored; 0 held for backlog\n')
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / 'server.log'
+            log.write_text(lines)
+            got = bench.timing(log)
+        self.assertEqual((got['workers'], got['allowed_min']), (1, 1))
 
 
 if __name__ == '__main__':

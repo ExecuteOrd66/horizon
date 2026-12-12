@@ -35,6 +35,7 @@ mod spawn_egg_tests;
 #[cfg(test)]
 #[path = "../../creatures/spectator_view_tests.rs"]
 mod spectator_view_tests;
+mod template_tick;
 mod world_view;
 use super::api_values::TryIntoApi;
 use super::level_sounds::LevelSound;
@@ -3056,7 +3057,84 @@ impl Game<'_> {
                     // player target is the one the alerting mob saw when it sent this, not
                     // the receiver's nearest, nor whom an earlier alert in the batch rebound
                     // the alerting mob to.
-                    self.set_event_ai_target(mob, Some(target), player);
+                    let previous = self
+                        .mobs
+                        .iter()
+                        .find(|m| m.id == mob)
+                        .and_then(|m| m.ai.target);
+                    let accepted = self.set_event_ai_target(mob, Some(target), player);
+                    // `PiglinAi.setAngerTarget` (broadcast recipients): a
+                    // hoglin anger target also starts the recipient's hunt
+                    // wait. `setAngerTargetIfCloserThanCurrent` does not
+                    // re-set a target the piglin already holds, and
+                    // `broadcastAngerTarget` skips a hoglin that cannot be
+                    // hunted, so the wait starts only when the accepted
+                    // target actually changes to a huntable hoglin.
+                    let wait = {
+                        let changed_to_hoglin = {
+                            let m = self.mobs.iter().find(|m| m.id == mob);
+                            m.is_some_and(|m| {
+                                m.ai.target.is_some()
+                                    && m.ai.target != previous
+                                    && matches!(m.ai.target, Some(Who::Mob(id)) if self
+                                        .mobs
+                                        .iter()
+                                        .any(|t| t.id == id
+                                            && t.species() == Species::Hoglin
+                                            && !t.is_baby()
+                                            && !t.extra.cannot_be_hunted))
+                            })
+                        };
+                        let recipient_ok =
+                            self.mobs.iter().find(|m| m.id == mob).is_some_and(|m| {
+                                m.species() == Species::Piglin
+                                    && !m.is_baby()
+                                    && horizon_client::mobs::piglin::can_hunt(m)
+                            });
+                        if accepted && recipient_ok && changed_to_hoglin {
+                            Some(
+                                horizon_core::random::RandomSource::next_int_between_inclusive(
+                                    &mut self.world.random,
+                                    600,
+                                    2400,
+                                )
+                                .unwrap_or(600),
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    // `PiglinAi.broadcastAngerTarget` (and a brute's): a piglin or
+                    // brute handed a target is angry at it, which outranks its
+                    // player and nemesis branches while it stands. The hunt
+                    // wait in this handler is the guarded `wait` above:
+                    // `set_anger_target`'s own hoglin roll is kept only where
+                    // that guard passes.
+                    if accepted
+                        && let Some(at) = self.mobs.iter().position(|m| {
+                            m.id == mob
+                                && matches!(m.species(), Species::Piglin | Species::PiglinBrute)
+                        })
+                        && let Some(who) = self.mobs[at].ai.target
+                    {
+                        // The resulting target's species, for `setAngerTarget`'s
+                        // hoglin hunt wait.
+                        let species = match who {
+                            Who::Mob(id) => self
+                                .mobs
+                                .iter()
+                                .find(|m| m.id == id)
+                                .map(|m| m.species()),
+                            Who::Player => None,
+                        };
+                        let hunt_before = self.mobs[at].extra.ints[0];
+                        horizon_client::mobs::piglin::set_anger_target(
+                            &mut self.mobs[at],
+                            who,
+                            species,
+                        );
+                        self.mobs[at].extra.ints[0] = wait.unwrap_or(hunt_before);
+                    }
                 }
                 MobEvent::PiglinAlertTarget(alert) => self.piglin_alert_target(alert),
                 MobEvent::PiglinUniversalAnger {
@@ -3081,7 +3159,30 @@ impl Game<'_> {
                             .as_ref()
                             .and_then(|host| host.mob_players.get(&mob).copied())
                             .or(self.lan_acting);
-                        self.set_event_ai_target(mob, Some(Who::Mob(target)), player);
+                        if self.set_event_ai_target(mob, Some(Who::Mob(target)), player)
+                            && let Some(at) = self.mobs.iter().position(|m| m.id == mob)
+                            && let Some(who) = self.mobs[at].ai.target
+                        {
+                            // `StartHuntingHoglin`'s `broadcastAngerTarget`:
+                            // the joined piglin is angry at the hoglin too.
+                            // A listener may have redirected the hunt target
+                            // (or cleared it, handled by the `who` above), so
+                            // the anger follows the accepted target, as in
+                            // the `SetTarget` arm.
+                            let species = match who {
+                                Who::Mob(id) => self
+                                    .mobs
+                                    .iter()
+                                    .find(|m| m.id == id)
+                                    .map(|m| m.species()),
+                                Who::Player => None,
+                            };
+                            horizon_client::mobs::piglin::set_anger_target(
+                                &mut self.mobs[at],
+                                who,
+                                species,
+                            );
+                        }
                     }
                 }
                 MobEvent::Projectile(p) => self.launch_mob_projectile(p),
@@ -4630,23 +4731,31 @@ impl Game<'_> {
         let mut vehicle_winds = self.vehicle_winds();
         let targets = self.projectile_targets();
         // A stand without gravity has `noPhysics`: hurting projectiles skip it.
-        let free_stands = self.armor_stands.iter().any(|a| a.no_gravity);
+        let free_stands = self
+            .armor_stands
+            .iter()
+            .any(|a| a.no_physics.unwrap_or(a.marker || a.no_gravity));
         let breezes: Vec<u32> = self
             .mobs
             .iter()
             .filter(|m| m.alive() && m.species() == Species::Breeze)
             .map(|m| m.id)
             .collect();
-        // Mobs' projectiles also hit the guests (game/network/lan_mobs.rs).
-        let guests = self.lan_projectile_targets();
-        let has_guests = !guests.is_empty();
-        let targets_guests = if has_guests {
-            let mut targets_guests = targets.clone();
-            targets_guests.extend(guests);
-            targets_guests
+        // Mobs' projectiles also hit the guests (game/network/lan_mobs.rs). Their boxes are gathered at the
+        // first projectile that asks for them: a pass of stuck arrows and wind charges asks for none.
+        let has_guests = self.lan_has_projectile_targets();
+        let lazy = has_guests && self.lan_projectile_guests_lazy();
+        let mut guests_due = lazy;
+        let (mut targets_guests, mut cells_guests) = if has_guests && !lazy {
+            self.lan_projectile_guest_cells(&targets)
         } else {
-            Vec::new()
+            Default::default()
         };
+        // Each projectile is handed the boxes within its reach and the ones it names (its owner, a
+        // shulker bullet's target), in list order: the same hits as the whole list, which with
+        // thousands of players was players x projectiles boxes and a copy of them per projectile.
+        let mut cells = horizon_client::projectile_reach::TargetCells::new(&targets);
+        let mut near: Vec<(Who, Aabb)> = Vec::new();
         let border = Some(self.border.bounds());
         // Every guest, not only the ones a projectile can hit: a dead or
         // spectating guest's pearl or arrow still resolves to them.
@@ -4685,26 +4794,20 @@ impl Game<'_> {
             // arrow or a trident can strike it (`Projectile.isPickable`,
             // `Projectile.onHit`).
             winds.clear();
+            // A stuck arrow reads no box this tick (`arrows::reads_targets`).
             if matches!(projectiles[i].kind, ProjectileKind::EnderPearl)
                 || projectiles[i].arrow.is_some()
+                    && horizon_client::arrows::reads_targets(&projectiles[i])
             {
                 pickable_projectile_hitboxes_into(&projectiles, &keep_flags, i, &mut winds);
             }
             let mut redirect = None;
             {
-                let w = self.mob_world_base(&[]);
+                // A projectile's tick reads blocks, fluids and boxes, never the teams: their pass over
+                // every entity ran once per projectile (`mob_teams`).
+                let w = self.mob_world_base_without_teams(&[]);
                 let rain = self.arrow_rain();
                 let scene = self.arrow_scene(&rain);
-                let pw = ProjWorld {
-                    w: &w,
-                    targets: &targets,
-                    border,
-                };
-                let pw_guests = ProjWorld {
-                    w: &w,
-                    targets: &targets_guests,
-                    border,
-                };
                 projectiles.update(i, |p| {
                     if vanish
                         && matches!(p.kind, ProjectileKind::EnderPearl)
@@ -4731,51 +4834,49 @@ impl Game<'_> {
                         p.owner = shooter;
                     }
                     let use_guests = (mob_shot || pvp) && has_guests;
-                    let (keep, hit) = match (p.arrow.is_some(), use_guests, winds.is_empty()) {
-                        (true, false, true) => horizon_client::arrows::tick(p, &scene, pw.targets),
-                        (true, true, true) => {
-                            horizon_client::arrows::tick(p, &scene, pw_guests.targets)
+                    if p.arrow.is_some() && !horizon_client::arrows::reads_targets(p) {
+                        // A stuck arrow's tick asks no box: none is gathered for it (thousands of
+                        // arrows lie in the ground after a battle).
+                        near.clear();
+                    } else {
+                        let reach = horizon_client::projectile_reach::TargetCells::reach(
+                            p.position,
+                            p.velocity,
+                            p.acceleration_power().unwrap_or(0.0),
+                        );
+                        let shulker_target = match p.kind {
+                            ProjectileKind::ShulkerBullet { target, .. } => target,
+                            _ => None,
+                        };
+                        let mut named = [Who::Player; 2];
+                        let mut n = 0;
+                        for who in p.collision_owner().into_iter().chain(shulker_target) {
+                            named[n] = who;
+                            n += 1;
                         }
-                        (true, with_guests, false) => {
-                            let mut targets = if with_guests {
-                                pw_guests.targets.to_vec()
-                            } else {
-                                pw.targets.to_vec()
-                            };
-                            targets.extend_from_slice(&winds);
-                            horizon_client::arrows::tick(p, &scene, &targets)
-                        }
-                        (false, with_guests, no_winds) if free_stands => {
-                            let mut targets = if with_guests {
-                                pw_guests.targets.to_vec()
-                            } else {
-                                pw.targets.to_vec()
-                            };
-                            if !no_winds {
-                                targets.extend_from_slice(&winds);
+                        if use_guests {
+                            if std::mem::take(&mut guests_due) {
+                                (targets_guests, cells_guests) =
+                                    self.lan_projectile_guest_cells(&targets);
                             }
-                            self.drop_no_physics_stands(&p.kind, &mut targets);
-                            p.tick(&ProjWorld {
-                                w: if with_guests { pw_guests.w } else { pw.w },
-                                targets: &targets,
-                                border,
-                            })
+                            cells_guests.select(&targets_guests, reach, &named[..n], &mut near);
+                        } else {
+                            cells.select(&targets, reach, &named[..n], &mut near);
                         }
-                        (false, false, true) => p.tick(&pw),
-                        (false, true, true) => p.tick(&pw_guests),
-                        (false, pvp_shot, false) => {
-                            let mut targets = if pvp_shot {
-                                pw_guests.targets.to_vec()
-                            } else {
-                                pw.targets.to_vec()
-                            };
-                            targets.extend_from_slice(&winds);
-                            p.tick(&ProjWorld {
-                                w: if pvp_shot { pw_guests.w } else { pw.w },
-                                targets: &targets,
-                                border,
-                            })
+                        // The pickable projectiles come after the entities.
+                        near.extend_from_slice(&winds);
+                    }
+                    let (keep, hit) = if p.arrow.is_some() {
+                        horizon_client::arrows::tick(p, &scene, &near)
+                    } else {
+                        if free_stands {
+                            self.drop_no_physics_stands(&p.kind, &mut near);
                         }
+                        p.tick(&ProjWorld {
+                            w: &w,
+                            targets: &near,
+                            border,
+                        })
                     };
                     // A contact of a projectile without horizontal motion makes nothing (`powder_snow_particle`:
                     // `particle_velocity` refuses it before any draw), so its sweep is skipped: every arrow stuck in
@@ -6558,6 +6659,7 @@ impl Game<'_> {
                     speed: [0.0; 3],
                     count: 2,
                     randomization: 0,
+                    force: false,
                 });
                 self.audio
                     .play("minecraft:entity.shulker_bullet.hit", Some(atp), 1.0, 1.0);
@@ -7531,6 +7633,7 @@ impl Game<'_> {
                 speed: [0.2; 3],
                 count: count as i32,
                 randomization: 0,
+                force: false,
             });
         }
         // PlayerInteractTrigger: the item used on the mob, once the interaction took.
@@ -9970,6 +10073,9 @@ mod love_mode_tests;
 
 #[cfg(test)]
 mod projectile_batch_tests;
+
+#[cfg(test)]
+mod projectile_reach_tests;
 
 #[cfg(test)]
 mod breeze_random_tests {

@@ -1011,6 +1011,10 @@ impl Tracker {
     pub fn is_empty(&self) -> bool {
         self.seen.is_empty()
     }
+    /// Whether [`Self::take_events`] has any starts or stops to give.
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
     /// The starts and stops since the last call, in order.
     pub fn take_events(&mut self) -> Vec<TrackEvent> {
         std::mem::take(&mut self.events)
@@ -2581,6 +2585,45 @@ mod tests {
         assert_eq!(
             sent,
             vec![(8, serializer::OPTIONAL_BLOCK_POS, Value::OptPos(None))]
+        );
+    }
+
+    /// `ServerEntity.handleMinecartPosRot`: the steps the server cart
+    /// recorded this tick (drained into the state by `lan_entities`) go out
+    /// as one `MoveMinecartAlongTrack` to every client tracking the cart —
+    /// the integrated host window is a tracking client like any guest, so
+    /// its rider camera plays the same curve a remote client's does.
+    #[test]
+    fn a_minecarts_recorded_steps_go_out_as_move_minecart_along_track() {
+        let mut e = state(0.0);
+        e.kind = "minecraft:minecart".into();
+        let mut s = added(&e);
+        let step = play::MinecartStep {
+            position: [1.0, 64.0, 0.0],
+            movement: [0.0; 3],
+            yaw: 0,
+            pitch: 0,
+            weight: 1.0,
+        };
+        e.needs_sync = true;
+        e.minecart_steps = Some(vec![step.clone(), step]);
+        let out = changes(&mut s, &e);
+        let sent = out.iter().find_map(|p| match p {
+            play::Clientbound::MoveMinecartAlongTrack(m) => Some(m),
+            _ => None,
+        });
+        let sent = sent.expect("the recorded steps are sent");
+        assert_eq!(sent.id, 7);
+        assert_eq!(sent.steps.len(), 2);
+        assert_eq!(sent.steps[0].position, [1.0, 64.0, 0.0]);
+        assert!(
+            !out.iter().any(|p| matches!(
+                p,
+                play::Clientbound::MoveEntityPos(_)
+                    | play::Clientbound::MoveEntityPosRot(_)
+                    | play::Clientbound::EntityPositionSync(_)
+            )),
+            "a new-behavior cart moves by its steps alone: {out:?}"
         );
     }
 
