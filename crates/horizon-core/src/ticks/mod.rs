@@ -736,7 +736,7 @@ mod tests {
         assert!(!level.deadlines.has_due(i64::MAX));
     }
     #[test]
-    #[ignore = "manual performance benchmark for future-only deadline scans"]
+    #[ignore]
     fn benchmark_future_only_deadline_scans() {
         const WIDTH: i32 = 100;
         const CHUNKS: i32 = WIDTH * WIDTH;
