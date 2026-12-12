@@ -4,6 +4,7 @@ use horizon_core::{
     noise::{DensityVolume, PerlinNoise},
     random::{LegacyRandom, RandomSource},
 };
+use horizon_simd::{Isa, SIMD_ENV_VAR};
 use std::time::Instant;
 
 fn rand_mask(rng: &mut LegacyRandom, cols: usize, pct: u32) -> Vec<u64> {
@@ -21,6 +22,24 @@ fn rand_mask(rng: &mut LegacyRandom, cols: usize, pct: u32) -> Vec<u64> {
 }
 
 fn main() {
+    let raw_env = std::env::var(SIMD_ENV_VAR).ok();
+    let effective = Isa::env_override();
+    let supported: Vec<&str> = Isa::supported_list().into_iter().map(Isa::as_str).collect();
+    if let Some(ref raw) = raw_env
+        && !raw.trim().is_empty()
+        && !raw.trim().eq_ignore_ascii_case("auto")
+        && effective.is_none()
+    {
+        eprintln!(
+            "warning: {SIMD_ENV_VAR}={raw:?} is unsupported on this CPU (supported: {supported:?}); falling back to auto"
+        );
+    }
+    println!(
+        "# {SIMD_ENV_VAR}={} | effective={} | detected={} | supported={supported:?}",
+        raw_env.as_deref().unwrap_or("auto"),
+        effective.map(Isa::as_str).unwrap_or("auto"),
+        Isa::detect().as_str(),
+    );
     let noise = PerlinNoise::new(&mut LegacyRandom::new(0x5eed_1234));
     let mut rng = LegacyRandom::new(0xdead_beef);
     let cases: Vec<(&str, DensityVolume, f64, f64, Option<Vec<u64>>, usize)> = vec![

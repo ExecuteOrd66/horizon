@@ -41,6 +41,7 @@ mod wasm;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86;
 
+use core::ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign};
 use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -250,6 +251,130 @@ pub trait Simd: private::Sealed + Copy + Sized {
     }
 }
 
+/// Zero-overhead `f32` vector wrapper pairing a backend SIMD register with its zero-sized ISA
+/// proof token `S`.
+///
+/// Provides natural `+`, `-`, `*`, `+=`, `-=`, `*=` operators plus [`F32::lerp`] while enforcing
+/// strict IEEE-754 separate multiply and add (Rust never contracts `a * b + c` into FMA). Every
+/// method is `#[inline(always)]` so LLVM compiles it identically to raw [`Simd`] method calls.
+pub struct F32<S: Simd> {
+    raw: S::F32,
+    simd: S,
+}
+
+impl<S: Simd> Copy for F32<S> {}
+
+impl<S: Simd> Clone for F32<S> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: Simd> F32<S> {
+    #[inline(always)]
+    pub fn from_raw(simd: S, raw: S::F32) -> Self {
+        Self { raw, simd }
+    }
+
+    #[inline(always)]
+    pub fn raw(self) -> S::F32 {
+        self.raw
+    }
+
+    #[inline(always)]
+    pub fn splat(simd: S, value: f32) -> Self {
+        Self {
+            raw: simd.splat_f32(value),
+            simd,
+        }
+    }
+
+    #[inline(always)]
+    pub fn load(simd: S, slice: &[f32]) -> Self {
+        Self {
+            raw: simd.load_f32(slice),
+            simd,
+        }
+    }
+
+    #[inline(always)]
+    pub fn store(self, slice: &mut [f32]) {
+        self.simd.store_f32(slice, self.raw);
+    }
+
+    #[inline(always)]
+    pub fn lookup_lut16(simd: S, lut: &S::Lut16F32, idx: &[u8]) -> Self {
+        Self {
+            raw: simd.lookup_lut16_u8(lut, idx),
+            simd,
+        }
+    }
+
+    /// Strict IEEE-754 linear interpolation `a + self * (b - a)`.
+    #[inline(always)]
+    pub fn lerp(self, a: Self, b: Self) -> Self {
+        Self {
+            raw: self.simd.lerp_f32(self.raw, a.raw, b.raw),
+            simd: self.simd,
+        }
+    }
+}
+
+impl<S: Simd> Add for F32<S> {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            raw: self.simd.add_f32(self.raw, rhs.raw),
+            simd: self.simd,
+        }
+    }
+}
+
+impl<S: Simd> Sub for F32<S> {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            raw: self.simd.sub_f32(self.raw, rhs.raw),
+            simd: self.simd,
+        }
+    }
+}
+
+impl<S: Simd> Mul for F32<S> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            raw: self.simd.mul_f32(self.raw, rhs.raw),
+            simd: self.simd,
+        }
+    }
+}
+
+impl<S: Simd> AddAssign for F32<S> {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        self.raw = self.simd.add_f32(self.raw, rhs.raw);
+    }
+}
+
+impl<S: Simd> SubAssign for F32<S> {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.raw = self.simd.sub_f32(self.raw, rhs.raw);
+    }
+}
+
+impl<S: Simd> MulAssign for F32<S> {
+    #[inline(always)]
+    fn mul_assign(&mut self, rhs: Self) {
+        self.raw = self.simd.mul_f32(self.raw, rhs.raw);
+    }
+}
+
 /// Polymorphic SIMD operation invoked via [`dispatch`] or [`dispatch_with`].
 ///
 /// The trait method is monomorphized per ISA inside each backend's `#[target_feature]` thunk so
@@ -311,6 +436,165 @@ pub fn dispatch_with<Op: WithSimd>(isa: Isa, op: Op) -> Op::Output {
 #[inline]
 pub fn dispatch<Op: WithSimd>(op: Op) -> Op::Output {
     dispatch_with(Isa::detect(), op)
+}
+
+/// Lazily calibrated, cached FFTW3-style CPU wisdom for a kernel family.
+///
+/// Store one `static` per kernel family and dispatch through [`Wisdom::dispatch`] or by passing
+/// `&WISDOM` to a [`kernel!`] function (via `From<&Wisdom> for Isa`).
+///
+/// # Re-entrancy
+/// The `calibrate` function **must** run the kernel via an explicit [`Isa`] target (e.g.
+/// [`dispatch_with`]), never through the same [`Wisdom`] static, or [`OnceLock`] will deadlock.
+///
+/// # Dispatch granularity
+/// Always dispatch once outside a coarse batch or volume — never per sample or inner-loop
+/// iteration — so runtime dispatch and x86 `vzeroupper` transitions stay amortized.
+pub struct Wisdom {
+    calibrate: fn() -> CpuWisdom,
+    cell: OnceLock<CpuWisdom>,
+}
+
+impl Wisdom {
+    pub const fn new(calibrate: fn() -> CpuWisdom) -> Self {
+        Self {
+            calibrate,
+            cell: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self) -> &CpuWisdom {
+        self.cell.get_or_init(self.calibrate)
+    }
+
+    #[inline]
+    pub fn isa(&self) -> Isa {
+        self.get().winner
+    }
+
+    #[inline]
+    pub fn dispatch<Op: WithSimd>(&self, op: Op) -> Op::Output {
+        dispatch_with(self.isa(), op)
+    }
+}
+
+impl From<&Wisdom> for Isa {
+    #[inline]
+    fn from(wisdom: &Wisdom) -> Self {
+        wisdom.isa()
+    }
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __kernel_ret {
+    () => {
+        ()
+    };
+    ($ret:ty) => {
+        $ret
+    };
+}
+
+/// Defines a target-specialized SIMD kernel function without boilerplate [`WithSimd`] structs.
+///
+/// The generated function accepts `target: impl Into<Isa>` (either a concrete [`Isa`] or
+/// `&Wisdom`) followed by the declared arguments, and automatically enforces `#[inline(always)]`
+/// on `WithSimd::with_simd` so all SIMD intrinsics inline cleanly into each backend's
+/// `#[target_feature]` thunk.
+///
+/// # Example
+/// ```ignore
+/// horizon_simd::kernel! {
+///     fn saxpy<'a, S: Simd>(s: S, a: f32, x: &'a [f32], y: &'a mut [f32]) {
+///         let va = horizon_simd::F32::splat(s, a);
+///         let n = S::F32_LANES;
+///         let mut i = 0;
+///         while i + n <= x.len().min(y.len()) {
+///             let vx = horizon_simd::F32::load(s, &x[i..i + n]);
+///             let vy = horizon_simd::F32::load(s, &y[i..i + n]);
+///             (va * vx + vy).store(&mut y[i..i + n]);
+///             i += n;
+///         }
+///     }
+/// }
+/// ```
+///
+/// # Important
+/// Any helper function generic over `S: Simd` called from inside the kernel body should also be
+/// marked `#[inline(always)]`, and closures inside the kernel must not capture or touch `S::F32`
+/// values (closures do not inherit `#[target_feature]`).
+#[macro_export]
+macro_rules! kernel {
+    (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident<$($lt:lifetime,)* $simd_ty:ident $(: $simd_bound:path)?>(
+            $simd_arg:ident : $simd_ty_ref:ident
+            $(, $arg:ident : $arg_ty:ty)* $(,)?
+        ) $(-> $ret:ty)?
+        $body:block
+    ) => {
+        $(#[$meta])*
+        #[inline]
+        $vis fn $name<$($lt),*>(
+            target: impl ::core::convert::Into<$crate::Isa>
+            $(, $arg : $arg_ty)*
+        ) $(-> $ret)? {
+            #[allow(non_camel_case_types)]
+            struct __HorizonSimdKernel<$($lt),*> {
+                $($arg: $arg_ty,)*
+            }
+            impl<$($lt),*> $crate::WithSimd for __HorizonSimdKernel<$($lt),*> {
+                type Output = $crate::__kernel_ret!($($ret)?);
+                #[inline(always)]
+                fn with_simd<$simd_ty: $crate::Simd>(self, $simd_arg: $simd_ty) -> Self::Output {
+                    let Self { $($arg,)* } = self;
+                    $body
+                }
+            }
+            $crate::dispatch_with(
+                ::core::convert::Into::into(target),
+                __HorizonSimdKernel { $($arg,)* },
+            )
+        }
+    };
+}
+
+/// Cross-ISA verification helpers for external SIMD kernel unit tests.
+pub mod testing {
+    use crate::Isa;
+
+    /// Evaluates `eval` on every runtime-supported ISA and asserts bit-for-bit `f32` equality
+    /// against `expected` (or against [`Isa::Scalar`] when `expected` is `None`).
+    pub fn assert_all_isas_bit_exact<F>(label: &str, expected: Option<&[f32]>, mut eval: F)
+    where
+        F: FnMut(Isa) -> Vec<f32>,
+    {
+        let owned_ref;
+        let reference: &[f32] = match expected {
+            Some(exp) => exp,
+            None => {
+                owned_ref = eval(Isa::Scalar);
+                &owned_ref
+            }
+        };
+        for isa in Isa::supported_list() {
+            let got = eval(isa);
+            assert_eq!(
+                got.len(),
+                reference.len(),
+                "{label}: length mismatch on {isa:?}"
+            );
+            for (i, (e, g)) in reference.iter().zip(&got).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    e.to_bits(),
+                    "{label}: bit mismatch on {isa:?} at index {i} (got={g:?}, expected={e:?})"
+                );
+            }
+        }
+    }
 }
 
 /// Measured timing for one candidate ISA during FFTW3-style CPU wisdom calibration.
@@ -552,7 +836,9 @@ mod tests {
             dispatch_with(isa, AddOne(&mut sink));
         });
         assert!(wisdom.winner.is_supported());
-        assert!(sink[0] > 0.0);
+        if !wisdom.forced {
+            assert!(sink[0] > 0.0);
+        }
     }
 
     #[test]
@@ -594,5 +880,46 @@ mod tests {
             },
         ];
         assert_eq!(choose_winner_with_hysteresis(&throttled), Isa::Avx2);
+    }
+
+    #[test]
+    fn kernel_macro_f32_wrapper_and_wisdom_work_end_to_end() {
+        kernel! {
+            fn affine_kernel<'a, S: Simd>(s: S, a: f32, x: &'a [f32], y: &'a [f32], out: &'a mut [f32]) {
+                let va = F32::splat(s, a);
+                let n = S::F32_LANES;
+                let mut i = 0;
+                while i + n <= out.len() {
+                    let vx = F32::load(s, &x[i..i + n]);
+                    let vy = F32::load(s, &y[i..i + n]);
+                    (va * vx + vy).store(&mut out[i..i + n]);
+                    i += n;
+                }
+            }
+        }
+
+        static TEST_WISDOM: Wisdom = Wisdom::new(|| {
+            let x = [1.25_f32; 32];
+            let y = [-0.5_f32; 32];
+            let mut out = [0.0_f32; 32];
+            select_best_isa(|isa| {
+                affine_kernel(isa, 0.75, &x, &y, &mut out);
+                std::hint::black_box(out[0]);
+            })
+        });
+
+        let x: Vec<f32> = (0..32).map(|i| (i as f32 - 15.5) * 0.375).collect();
+        let y: Vec<f32> = (0..32).map(|i| (16.25 - i as f32) * 0.625).collect();
+
+        testing::assert_all_isas_bit_exact("affine_kernel", None, |isa| {
+            let mut out = vec![0.0_f32; 32];
+            affine_kernel(isa, 0.75, &x, &y, &mut out);
+            out
+        });
+
+        let mut via_wisdom = vec![0.0_f32; 32];
+        affine_kernel(&TEST_WISDOM, 0.75, &x, &y, &mut via_wisdom);
+        assert!(TEST_WISDOM.isa().is_supported());
+        assert_eq!(via_wisdom[0].to_bits(), (0.75 * x[0] + y[0]).to_bits());
     }
 }
