@@ -10,7 +10,7 @@ mod cauldron_wire;
 mod payloads;
 use super::config_payloads::ConfigIo;
 use super::{
-    Body, Joined, NetEvent, Out, Shared,
+    Body, Joined, NetEvent, Out, Shared, chunk_cache,
     data::{CORE_PACK, SyncData},
     forwarding,
     io_pool::{self, Session as _},
@@ -3487,22 +3487,61 @@ struct SharedFrames {
     frames: Mutex<FrameCache>,
     /// [`SHARED_FRAME_BYTES`].
     limit: usize,
+    /// Whether the frames are kept by `chunk_cache`'s policy (age, and a budget shared with the
+    /// chunk encoders') rather than by `limit` alone.
+    adaptive: bool,
+    /// Keep no frame past the moment it is made (`noframes`, a diagnostic).
+    keep_none: bool,
 }
 type FrameKey = (usize, u128, usize);
 /// A frame's contents, made once: whoever asks while another thread
 /// compresses the same body waits for it rather than compressing it again.
 type Frame = Arc<std::sync::OnceLock<Result<Arc<[u8]>, String>>>;
+/// A frame, with what `chunk_cache` counts of it.
+struct FrameEntry {
+    frame: Frame,
+    /// `now_ms` when it was asked for first, and when it was finished.
+    asked: u32,
+    made: u32,
+    hits: u32,
+    /// What compressing it took (µs), and its bytes once made (counted in `bytes`).
+    cost_us: u32,
+    bytes: usize,
+}
 #[derive(Default)]
 struct FrameCache {
-    frames: crate::fast_hash::FxHashMap<FrameKey, Frame>,
+    frames: crate::fast_hash::FxHashMap<FrameKey, FrameEntry>,
     order: std::collections::VecDeque<FrameKey>,
     /// The bytes of the frames made and still here.
     bytes: usize,
 }
+impl FrameCache {
+    /// Drop the oldest frame for `why`.
+    fn pop(&mut self, why: chunk_cache::Why) -> bool {
+        let Some(old) = self.order.pop_front() else {
+            return false;
+        };
+        if let Some(entry) = self.frames.remove(&old) {
+            self.bytes -= entry.bytes;
+            if entry.bytes > 0 {
+                chunk_cache::stats()
+                    .frames
+                    .dropped(why, entry.bytes, entry.hits);
+            }
+        }
+        true
+    }
+}
 impl SharedFrames {
     fn get() -> &'static Self {
         static FRAMES: std::sync::OnceLock<SharedFrames> = std::sync::OnceLock::new();
-        FRAMES.get_or_init(|| Self::new(SHARED_FRAME_BYTES))
+        FRAMES.get_or_init(|| {
+            let policy = chunk_cache::Policy::get();
+            let mut frames = Self::new(SHARED_FRAME_BYTES);
+            frames.adaptive = !policy.legacy;
+            frames.keep_none = !policy.frames;
+            frames
+        })
     }
     fn new(limit: usize) -> Self {
         use std::hash::{BuildHasher, Hasher};
@@ -3518,6 +3557,8 @@ impl SharedFrames {
             secret,
             frames: Mutex::default(),
             limit,
+            adaptive: false,
+            keep_none: false,
         }
     }
     fn cache(&self) -> std::sync::MutexGuard<'_, FrameCache> {
@@ -3528,23 +3569,114 @@ impl SharedFrames {
         let cache = self.cache();
         (cache.frames.len(), cache.bytes)
     }
+    /// Drop the frames nobody has asked for in as long as the policy lets them stay (longer
+    /// while players' views overlap, a moment when they do not), and the oldest while the
+    /// caches hold more than their shared budget.
+    fn evict(&self, cache: &mut FrameCache) {
+        if !self.adaptive {
+            while cache.bytes > self.limit && cache.pop(chunk_cache::Why::Budget) {}
+            // `noframes`, a diagnostic: none kept for later, whatever else the policy is.
+            if self.keep_none {
+                while cache.pop(chunk_cache::Why::Old) {}
+            }
+            return;
+        }
+        let policy = chunk_cache::Policy::get();
+        let ttl = match (policy.frames, chunk_cache::retaining()) {
+            (false, _) => 0,
+            (true, true) => policy.frame_ttl_ms,
+            (true, false) => policy.frame_idle_ttl_ms,
+        };
+        let now = chunk_cache::now_ms();
+        while let Some(front) = cache.order.front() {
+            let old = cache
+                .frames
+                .get(front)
+                .is_some_and(|e| e.bytes > 0 && now.wrapping_sub(e.made.max(e.asked)) > ttl);
+            if !old || !cache.pop(chunk_cache::Why::Old) {
+                break;
+            }
+        }
+        while cache.bytes > 0
+            && chunk_cache::retained_bytes() > chunk_cache::budget()
+            && cache.pop(chunk_cache::Why::Budget)
+        {}
+    }
     /// `frame::contents(body, Some(threshold))`, compressed only when no
     /// connection has sent the same body lately or compresses it now.
-    fn contents(&self, body: &[u8], threshold: usize) -> horizon_protocol::Result<Arc<[u8]>> {
+    fn contents(
+        &self,
+        body: &[u8],
+        threshold: usize,
+        shared: bool,
+    ) -> horizon_protocol::Result<Arc<[u8]>> {
+        let stats = chunk_cache::stats();
+        if self.adaptive && !shared {
+            // Sent to one connection: nobody else will ask for it.
+            let start = Instant::now();
+            let contents = horizon_protocol::frame::contents(body, Some(threshold))?;
+            stats.compressions.fetch_add(1, Ordering::Relaxed);
+            stats
+                .compress_in
+                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_out
+                .fetch_add(contents.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_ns
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return Ok(contents.into());
+        }
         let hash = xxhash_rust::xxh3::xxh3_128_with_secret(body, &self.secret);
         let key = (body.len(), hash, threshold);
         let (frame, made_here) = {
             let mut cache = self.cache();
-            match cache.frames.get(&key) {
-                Some(frame) => (frame.clone(), false),
+            stats.frames.lookups.fetch_add(1, Ordering::Relaxed);
+            let now = chunk_cache::now_ms();
+            match cache.frames.get_mut(&key) {
+                Some(entry) => {
+                    let frame = entry.frame.clone();
+                    match frame.get() {
+                        Some(Ok(contents)) => {
+                            stats.frames.hit(
+                                contents.len(),
+                                now.wrapping_sub(entry.made),
+                                u64::from(entry.cost_us) * 1000,
+                            );
+                            entry.hits += 1;
+                            // A read keeps it for another while.
+                            entry.asked = now;
+                        }
+                        _ => {
+                            // Another thread is compressing it right now.
+                            stats.frame_waits.fetch_add(1, Ordering::Relaxed);
+                            stats
+                                .frames
+                                .hit(0, 0, u64::from(entry.cost_us.max(1)) * 1000);
+                            entry.hits += 1;
+                        }
+                    }
+                    (frame, false)
+                }
                 None => {
                     let frame = Frame::default();
-                    cache.frames.insert(key, frame.clone());
+                    cache.frames.insert(
+                        key,
+                        FrameEntry {
+                            frame: frame.clone(),
+                            asked: now,
+                            made: now,
+                            hits: 0,
+                            cost_us: 0,
+                            bytes: 0,
+                        },
+                    );
                     cache.order.push_back(key);
                     (frame, true)
                 }
             }
         };
+        let start = Instant::now();
         let contents = frame
             .get_or_init(|| {
                 horizon_protocol::frame::contents(body, Some(threshold))
@@ -3554,23 +3686,30 @@ impl SharedFrames {
             .clone()
             .map_err(horizon_protocol::Error::new)?;
         if made_here {
+            let took = start.elapsed();
+            stats.compressions.fetch_add(1, Ordering::Relaxed);
+            stats
+                .compress_in
+                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_out
+                .fetch_add(contents.len() as u64, Ordering::Relaxed);
+            stats
+                .compress_ns
+                .fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
             let mut cache = self.cache();
             // Unless pushed out while it was being made.
-            if cache
-                .frames
-                .get(&key)
-                .is_some_and(|f| Arc::ptr_eq(f, &frame))
+            if let Some(entry) = cache.frames.get_mut(&key)
+                && Arc::ptr_eq(&entry.frame, &frame)
             {
+                entry.bytes = contents.len();
+                entry.made = chunk_cache::now_ms();
+                entry.asked = entry.made;
+                entry.cost_us = took.as_micros().min(u128::from(u32::MAX)) as u32;
+                stats.frames.stored(contents.len(), took.as_nanos() as u64);
                 cache.bytes += contents.len();
             }
-            while cache.bytes > self.limit
-                && let Some(old) = cache.order.pop_front()
-            {
-                let made = cache.frames.remove(&old);
-                cache.bytes -= made
-                    .and_then(|f| f.get()?.as_ref().ok().map(|c| c.len()))
-                    .unwrap_or(0);
-            }
+            self.evict(&mut cache);
         }
         Ok(contents)
     }
@@ -3585,25 +3724,39 @@ pub fn shared_frame_census() -> (usize, usize) {
 /// memory: nobody is on to send them to. A frame being made is still handed to
 /// whoever waits for it.
 pub fn forget_shared_frames() {
-    *SharedFrames::get().cache() = FrameCache::default();
+    let mut cache = SharedFrames::get().cache();
+    while cache.pop(chunk_cache::Why::Other) {}
+    *cache = FrameCache::default();
+}
+
+/// Drop the compressed frames nobody has asked for lately (`SharedFrames::evict`), which only
+/// a new frame does on its own.
+pub fn sweep_shared_frames() {
+    let frames = SharedFrames::get();
+    let mut cache = frames.cache();
+    frames.evict(&mut cache);
 }
 
 /// Frame one packet body into `out`: a large one compressed through
 /// [`SharedFrames`], so a chunk column sent to fifty players is compressed
 /// once, not fifty times. The bytes on the wire are the same.
+///
+/// `shared`: the body goes to several connections (a `Body::Shared`), so its frame is worth
+/// keeping for them; one for a single connection is compressed on its own, nothing hashed or kept.
 pub(super) fn frame_body(
     writer: &mut ConnWriter,
     body: &[u8],
     out: &mut Vec<u8>,
+    shared: bool,
 ) -> horizon_protocol::Result<()> {
     // Renumbered first for a client of an older release; one with no such packet gets nothing, and what a packet
     // brought with it (a boat's wood, an experience orb's value) follows it.
     // A client of this release takes the body as it is: no allocation per packet.
     if !writer.serves_older_client() {
-        return frame_one(writer, body, out);
+        return frame_one(writer, body, out, shared);
     }
     for body in writer.for_client(body)? {
-        frame_one(writer, &body, out)?;
+        frame_one(writer, &body, out, shared)?;
     }
     Ok(())
 }
@@ -3613,12 +3766,13 @@ fn frame_one(
     writer: &mut ConnWriter,
     body: &[u8],
     out: &mut Vec<u8>,
+    shared: bool,
 ) -> horizon_protocol::Result<()> {
     match writer.framing() {
         horizon_protocol::connection::Framing::Network(Some(t))
             if body.len() >= t.max(SHARED_FRAME_MIN) =>
         {
-            writer.frame_into(&SharedFrames::get().contents(body, t)?, out);
+            writer.frame_into(&SharedFrames::get().contents(body, t, shared)?, out);
         }
         // At `MAX_FRAME` or over, `contents` refuses it before anything is written (a threshold
         // above 2 MiB).
@@ -3640,6 +3794,7 @@ pub(super) fn frame_body_tallied(
     body: &[u8],
     out: &mut Vec<u8>,
     tally: &mut (i64, i64),
+    shared: bool,
 ) -> horizon_protocol::Result<()> {
     if let horizon_protocol::connection::Framing::Network(Some(t)) = writer.framing()
         && body.len() < t
@@ -3650,7 +3805,7 @@ pub(super) fn frame_body_tallied(
         tally.0 += 1;
         return Ok(());
     }
-    frame_body(writer, body, out)
+    frame_body(writer, body, out, shared)
 }
 
 /// The keep-alive clock of a play connection, shared by its network thread
@@ -3692,18 +3847,18 @@ mod tests {
         let ((_a, mut refused), (_b, mut fresh)) = (writer(), writer());
         let long = vec![1u8; MAX_FRAME];
         let mut out = Vec::new();
-        assert!(frame_body(&mut refused, &long, &mut out).is_err());
+        assert!(frame_body(&mut refused, &long, &mut out, true).is_err());
         let mut tally = (0, 0);
-        assert!(frame_body_tallied(&mut refused, &long, &mut out, &mut tally).is_err());
+        assert!(frame_body_tallied(&mut refused, &long, &mut out, &mut tally, true).is_err());
         assert!(out.is_empty());
         assert_eq!(tally, (0, 0));
         // One byte shorter still fits.
         let mut framed = Vec::new();
-        frame_body(&mut writer().1, &long[1..], &mut framed).unwrap();
+        frame_body(&mut writer().1, &long[1..], &mut framed, true).unwrap();
         assert!(!framed.is_empty());
         let (mut after, mut want) = (Vec::new(), Vec::new());
-        frame_body(&mut refused, &[1, 2, 3], &mut after).unwrap();
-        frame_body(&mut fresh, &[1, 2, 3], &mut want).unwrap();
+        frame_body(&mut refused, &[1, 2, 3], &mut after, true).unwrap();
+        frame_body(&mut fresh, &[1, 2, 3], &mut want, true).unwrap();
         assert_eq!(after, want);
     }
 
@@ -5338,7 +5493,7 @@ mod tests {
         let mut b = a.clone();
         b[20_000] ^= 1;
         for (body, threshold) in [(&a, 256), (&b, 256), (&a, 256), (&a, 64), (&b, 256)] {
-            let shared = frames.contents(body, threshold).unwrap();
+            let shared = frames.contents(body, threshold, true).unwrap();
             assert_eq!(*shared, *frame::contents(body, Some(threshold)).unwrap());
         }
         // One frame per body and threshold.
@@ -5357,7 +5512,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        frames.contents(&body, 256).unwrap()
+                        frames.contents(&body, 256, true).unwrap()
                     })
                 })
                 .collect();
@@ -5369,15 +5524,42 @@ mod tests {
         assert_eq!(cache.bytes, made[0].len());
     }
 
+    /// With the policy in charge, a frame nobody asks for goes after its time, the idle one
+    /// short, and the frame is the same bytes as one made on its own.
+    #[test]
+    fn adaptive_shared_frames_age_out_what_nobody_asks_for() {
+        let mut frames = SharedFrames::new(usize::MAX);
+        frames.adaptive = true;
+        let want = SharedFrames::new(usize::MAX)
+            .contents(&[3; 9000], 256, true)
+            .unwrap();
+        assert_eq!(frames.contents(&[3; 9000], 256, true).unwrap(), want);
+        frames.contents(&[4; 9000], 256, true).unwrap();
+        {
+            let mut cache = frames.cache();
+            assert_eq!(cache.frames.len(), 2);
+            // A day without being asked for.
+            for entry in cache.frames.values_mut() {
+                entry.made = entry.made.wrapping_sub(86_400_000);
+                entry.asked = entry.made;
+            }
+            frames.evict(&mut cache);
+            assert!(cache.frames.is_empty() && cache.order.is_empty());
+            assert_eq!(cache.bytes, 0);
+        }
+        // Made again when asked again.
+        assert_eq!(frames.contents(&[3; 9000], 256, true).unwrap(), want);
+    }
+
     #[test]
     fn shared_frames_keep_the_newest_within_their_limit() {
         let first = SharedFrames::new(0)
-            .contents(&[1; 9000], 256)
+            .contents(&[1; 9000], 256, true)
             .unwrap()
             .len();
         let frames = SharedFrames::new(first * 2);
         for n in 0..5u8 {
-            frames.contents(&[n; 9000], 256).unwrap();
+            frames.contents(&[n; 9000], 256, true).unwrap();
         }
         let cache = frames.frames.lock().unwrap();
         assert!((1..=2).contains(&cache.frames.len()));
@@ -5387,7 +5569,7 @@ mod tests {
             cache
                 .frames
                 .values()
-                .map(|f| f.get().unwrap().as_ref().unwrap().len())
+                .map(|f| f.frame.get().unwrap().as_ref().unwrap().len())
                 .sum::<usize>()
         );
         assert!(cache.bytes <= first * 2);
