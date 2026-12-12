@@ -277,6 +277,9 @@ impl Game<'_> {
     /// `Player.attack` then skips the hurt, so the victim's shoulder parrots
     /// stay and no sound plays.
     pub(super) fn pvp_strike(&mut self, victim: u32) -> Option<Strike> {
+        // The combat view of the held weapon (`item_combat_stack`) is built once for
+        // this strike: its damage, its smash bonus and its damage type take the one view.
+        let _strike = horizon_client::stack_memo::strike::StrikeScope::enter();
         let p = self.player.as_ref()?;
         let from = [p.position.x, p.position.y, p.position.z];
         let ((amount, scale, crit, magic), admitted) =
