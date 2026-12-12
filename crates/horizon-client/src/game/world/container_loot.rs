@@ -144,10 +144,7 @@ impl Game<'_> {
         let biome = self
             .biome_name_at(super::Vec3::new(pos.0 as f64, pos.1 as f64, pos.2 as f64))
             .unwrap_or_default();
-        let mut entity = player.map(|_| self.killer_loot_entity(None));
-        if let Some(entity) = &mut entity {
-            entity.on_fire = self.player.as_ref().is_some_and(|p| p.fire_ticks > 0);
-        }
+        let entity = player.map(|_| self.killer_loot_entity(None));
         let luck = if player.is_some() {
             self.player
                 .as_mut()
