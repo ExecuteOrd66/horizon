@@ -3104,10 +3104,36 @@ impl Game<'_> {
                             None
                         }
                     };
-                    if let Some(wait) = wait
-                        && let Some(m) = self.mobs.iter_mut().find(|m| m.id == mob)
+                    // `PiglinAi.broadcastAngerTarget` (and a brute's): a piglin or
+                    // brute handed a target is angry at it, which outranks its
+                    // player and nemesis branches while it stands. The hunt
+                    // wait in this handler is the guarded `wait` above:
+                    // `set_anger_target`'s own hoglin roll is kept only where
+                    // that guard passes.
+                    if accepted
+                        && let Some(at) = self.mobs.iter().position(|m| {
+                            m.id == mob
+                                && matches!(m.species(), Species::Piglin | Species::PiglinBrute)
+                        })
+                        && let Some(who) = self.mobs[at].ai.target
                     {
-                        m.extra.ints[0] = wait;
+                        // The resulting target's species, for `setAngerTarget`'s
+                        // hoglin hunt wait.
+                        let species = match who {
+                            Who::Mob(id) => self
+                                .mobs
+                                .iter()
+                                .find(|m| m.id == id)
+                                .map(|m| m.species()),
+                            Who::Player => None,
+                        };
+                        let hunt_before = self.mobs[at].extra.ints[0];
+                        horizon_client::mobs::piglin::set_anger_target(
+                            &mut self.mobs[at],
+                            who,
+                            species,
+                        );
+                        self.mobs[at].extra.ints[0] = wait.unwrap_or(hunt_before);
                     }
                 }
                 MobEvent::PiglinAlertTarget(alert) => self.piglin_alert_target(alert),
@@ -3133,7 +3159,30 @@ impl Game<'_> {
                             .as_ref()
                             .and_then(|host| host.mob_players.get(&mob).copied())
                             .or(self.lan_acting);
-                        self.set_event_ai_target(mob, Some(Who::Mob(target)), player);
+                        if self.set_event_ai_target(mob, Some(Who::Mob(target)), player)
+                            && let Some(at) = self.mobs.iter().position(|m| m.id == mob)
+                            && let Some(who) = self.mobs[at].ai.target
+                        {
+                            // `StartHuntingHoglin`'s `broadcastAngerTarget`:
+                            // the joined piglin is angry at the hoglin too.
+                            // A listener may have redirected the hunt target
+                            // (or cleared it, handled by the `who` above), so
+                            // the anger follows the accepted target, as in
+                            // the `SetTarget` arm.
+                            let species = match who {
+                                Who::Mob(id) => self
+                                    .mobs
+                                    .iter()
+                                    .find(|m| m.id == id)
+                                    .map(|m| m.species()),
+                                Who::Player => None,
+                            };
+                            horizon_client::mobs::piglin::set_anger_target(
+                                &mut self.mobs[at],
+                                who,
+                                species,
+                            );
+                        }
                     }
                 }
                 MobEvent::Projectile(p) => self.launch_mob_projectile(p),
