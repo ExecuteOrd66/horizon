@@ -476,8 +476,10 @@ pub(super) enum ServicesKeys {
     /// `canValidateProfileKeys()` is false: none could be had.
     Missing,
 }
-/// The signed-in account's `/minecraft/profile` fetch after joining.
-enum OwnProfile {
+/// The signed-in account's `/minecraft/profile` fetch.
+#[derive(Default)]
+pub(super) enum OwnProfile {
+    #[default]
     Idle,
     Fetching(std::sync::mpsc::Receiver<Option<horizon_client::skins::Textures>>),
     Done(Option<horizon_client::skins::Textures>),
