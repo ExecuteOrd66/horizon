@@ -1145,7 +1145,9 @@ impl ClientSession {
                 }
                 return Ok(Some(Vec::new()));
             }
-            (State::Configuration, cfg::SELECT_KNOWN_PACKS) => {
+            (State::Configuration, cfg::SELECT_KNOWN_PACKS)
+                if synced::own_core_pack(self.version) =>
+            {
                 Some(synced::core_pack_down(self.version, payload)?)
             }
             (State::Configuration, cfg::REGISTRY_DATA) => {
@@ -2205,6 +2207,42 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn the_current_client_keeps_its_core_pack() {
+        use packet_ids::configuration::clientbound as cfg_cb;
+
+        let mut w = Writer::new();
+        configuration::SelectKnownPacks::write(
+            &configuration::SelectKnownPacks {
+                packs: vec![configuration::KnownPack {
+                    namespace: "minecraft".into(),
+                    id: "core".into(),
+                    version: crate::GAME_VERSION.into(),
+                }],
+            },
+            &mut w,
+        );
+        let s = ClientSession::new(ServerVersion::Current);
+        s.writing
+            .store(to_u8(State::Configuration), Ordering::Release);
+        let sent = s
+            .clientbound(&body(cfg_cb::SELECT_KNOWN_PACKS, &w.data))
+            .unwrap()
+            .unwrap();
+        let mut r = Reader::new(&sent);
+        assert_eq!(r.varint().unwrap(), cfg_cb::SELECT_KNOWN_PACKS);
+        assert_eq!(
+            configuration::SelectKnownPacks::read(&mut r).unwrap(),
+            configuration::SelectKnownPacks {
+                packs: vec![configuration::KnownPack {
+                    namespace: "minecraft".into(),
+                    id: "core".into(),
+                    version: crate::GAME_VERSION.into(),
+                }],
+            }
+        );
     }
 
     /// An old client's advancements reach the icon renumbering through the session, with the layout switch off.
