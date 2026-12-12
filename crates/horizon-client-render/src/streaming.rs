@@ -2376,6 +2376,19 @@ impl Streaming {
         plan: StreamingUpdate,
     ) -> (Vec<((i32, i32, i32), SectionMesh)>, Vec<Arc<Chunk>>) {
         let (commit, protos) = self.prepare_commit(world, plan);
+        self.submit_commit(world, commit, protos)
+    }
+
+    /// Submit a prepared commit's proto saves, then schedule the next round
+    /// of work (`complete_commit`). Splitting `finish_update` here lets the
+    /// caller snapshot the protos between the two: the mod hooks on a proto
+    /// save run before its save job starts.
+    pub fn submit_commit(
+        &mut self,
+        world: &mut World,
+        commit: StreamingCommit,
+        protos: Vec<ProtoSave>,
+    ) -> (Vec<((i32, i32, i32), SectionMesh)>, Vec<Arc<Chunk>>) {
         self.submit_protos(protos);
         self.complete_commit(world, commit)
     }

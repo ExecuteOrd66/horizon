@@ -56,7 +56,30 @@ impl InterpolatedSampler {
             self.cell_size,
         )?;
         context.with_buffer(coarse.size(), |context, samples| {
-            if !self.samples_from_lattice(context, samples, coarse)? {
+            if let Some(mut tiles) = context.tiles.take() {
+                // Nested interpolators belong to the original coarse evaluation,
+                // never to the tiled graph. Reuse only this exact sampler.
+                let key = std::ptr::from_ref(self).addr();
+                if tiles.get(key).is_none() {
+                    let mut values = vec![0.0; tiles.coarse.size()];
+                    if !self.samples_from_lattice(context, &mut values, tiles.coarse)? {
+                        self.input
+                            .sample_volume(context, &mut values, tiles.coarse)?;
+                    }
+                    tiles.corners.push((key, values));
+                }
+                let values = tiles.get(key).unwrap();
+                let offset = tiles.coarse.index_of_block(minimum).unwrap();
+                let [sx, sy, _] = tiles.coarse.sizes();
+                let len = coarse.sizes()[1];
+                for (dst, col) in samples
+                    .chunks_exact_mut(len)
+                    .zip([0, sy, sx * sy, (sx + 1) * sy])
+                {
+                    dst.copy_from_slice(&values[offset + col..][..len]);
+                }
+                context.tiles = Some(tiles);
+            } else if !self.samples_from_lattice(context, samples, coarse)? {
                 self.input.sample_volume(context, samples, coarse)?;
             }
             if self.fill_whole_cells(output, volume, coarse, samples) {
@@ -466,6 +489,35 @@ fn lerp(alpha: f32, first: f32, second: f32) -> f32 {
     first + alpha * (second - first)
 }
 impl DensitySampler for InterpolatedSampler {
+    fn cell_range(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        _: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        if cell.sizes() != self.cell_size.map(|s| s as usize) {
+            return None;
+        }
+        let Some(tiles) = &context.tiles else {
+            return Some(Interval::NAI);
+        };
+        let samples = tiles.get(std::ptr::from_ref(self).addr())?;
+        let offset = tiles.coarse.index_of_block(cell.minimum())?;
+        let [sx, sy, _] = tiles.coarse.sizes();
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for column in [0, sy, sx * sy, (sx + 1) * sy] {
+            for &value in &samples[offset + column..][..2] {
+                if !value.is_finite() {
+                    return Some(Interval::NAI);
+                }
+                lo = lo.min(value);
+                hi = hi.max(value);
+            }
+        }
+        Some(Interval::new(lo, hi).ok()?.widened())
+    }
+
     fn sample_value(
         &self,
         context: &mut SamplerContext,

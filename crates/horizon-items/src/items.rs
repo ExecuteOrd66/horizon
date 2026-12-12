@@ -290,6 +290,11 @@ pub struct ItemInfo {
     /// behaviour it has where Horizon follows the template (`ItemInfo::is`).
     /// None for vanilla's items.
     pub template: Option<Arc<str>>,
+    /// `Item.requiredFeatures`: the feature flags the item needs a level to
+    /// enable (`ItemStack.isItemEnabled`). Empty is vanilla's default set,
+    /// `FeatureFlags.VANILLA_SET` (`minecraft:vanilla`), which every item the
+    /// resource tables load declares.
+    pub required_features: Vec<String>,
 }
 impl ItemInfo {
     /// Whether this item is the vanilla item `vanilla`, or a content mod's item
@@ -1183,6 +1188,9 @@ impl Items {
                         .map(|(_, rest)| (*rest).to_owned())
                         .or_else(|| mod_remainders.get(name).cloned()),
                     template: mod_templates.get(name).map(|t| Arc::from(t.as_str())),
+                    // The resource tables record no required features: every
+                    // loaded item declares vanilla's default set when empty.
+                    required_features: Vec::new(),
                     villager_food: c["minecraft:villager_food"]["nutrition"]
                         .as_i64()
                         .map(|n| n as i32),
