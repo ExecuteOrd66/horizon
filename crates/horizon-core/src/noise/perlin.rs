@@ -3,6 +3,68 @@ use super::{
     smoothstep_derivative, wrap,
 };
 use crate::{geometry::floor_i32, random::RandomSource};
+use horizon_simd::{CpuWisdom, Isa, Simd, WithSimd};
+use std::sync::OnceLock;
+
+/// Constant Y-component (`PERLIN_GRADIENTS[g][1]`) for all 16 Perlin gradients, pre-packed as a
+/// contiguous 64-byte table so AVX-512 / AVX2 / NEON keep it hot in 1–2 SIMD registers.
+const Y_GRADS_16: [f32; 16] = [
+    PERLIN_GRADIENTS[0][1],
+    PERLIN_GRADIENTS[1][1],
+    PERLIN_GRADIENTS[2][1],
+    PERLIN_GRADIENTS[3][1],
+    PERLIN_GRADIENTS[4][1],
+    PERLIN_GRADIENTS[5][1],
+    PERLIN_GRADIENTS[6][1],
+    PERLIN_GRADIENTS[7][1],
+    PERLIN_GRADIENTS[8][1],
+    PERLIN_GRADIENTS[9][1],
+    PERLIN_GRADIENTS[10][1],
+    PERLIN_GRADIENTS[11][1],
+    PERLIN_GRADIENTS[12][1],
+    PERLIN_GRADIENTS[13][1],
+    PERLIN_GRADIENTS[14][1],
+    PERLIN_GRADIENTS[15][1],
+];
+
+static PERLIN_VOLUME_WISDOM: OnceLock<CpuWisdom> = OnceLock::new();
+
+/// Returns the cached FFTW3-style CPU wisdom for `PerlinNoise::add_to_volume`, calibrating once
+/// across all automatically eligible runtime ISAs on a realistic Overworld `5 × 49 × 5` fixture.
+pub(crate) fn perlin_volume_wisdom() -> &'static CpuWisdom {
+    PERLIN_VOLUME_WISDOM.get_or_init(|| {
+        let noise = PerlinNoise::new(&mut crate::random::LegacyRandom::new(0x5eed_1234));
+        let vol = DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4])
+            .expect("valid calibration volume");
+        let mut buf = vec![0.0_f32; vol.size()];
+        let sparse_mask = [0x0001_5555_5555_5555_u64; 25];
+        horizon_simd::select_best_isa(|isa| {
+            // Exercise low-frequency (same-cell), high-frequency (mixed-cell LUT), and sparse
+            // masked volumes so wisdom reflects all hot Perlin regimes.
+            noise
+                .add_volume_with_isa::<true>(
+                    &mut buf, vol, 0.015_625, 0.015_625, 0.5, None, None, isa,
+                )
+                .expect("calibration volume fits buffer");
+            noise
+                .add_volume_with_isa::<true>(&mut buf, vol, 0.25, 0.25, 0.25, None, None, isa)
+                .expect("calibration volume fits buffer");
+            noise
+                .add_volume_with_isa::<true>(
+                    &mut buf,
+                    vol,
+                    0.25,
+                    0.25,
+                    0.25,
+                    None,
+                    Some(&sparse_mask),
+                    isa,
+                )
+                .expect("calibration volume fits buffer");
+            std::hint::black_box(buf[0]);
+        })
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct PerlinNoise {
@@ -133,20 +195,6 @@ impl PerlinNoise {
             dot_hi(g7, dx1, dz1),
         ];
         lerp3([smoothstep(dx), self.y0_fade_y, smoothstep(dz)], values)
-    }
-
-    #[inline(always)]
-    fn plane_grads(&self, p: i32, q: i32, y_cell: i32, cell_z: i32) -> [usize; 4] {
-        let r0 = i32::from(self.perm[(p.wrapping_add(y_cell) & 255) as usize]);
-        let r1 = i32::from(self.perm[(q.wrapping_add(y_cell) & 255) as usize]);
-        let z0 = (r0.wrapping_add(cell_z) & 255) as usize;
-        let z1 = (r1.wrapping_add(cell_z) & 255) as usize;
-        [
-            usize::from(self.perm_grad[z0]),
-            usize::from(self.perm_grad[z1]),
-            usize::from(self.perm_grad[z0 + 1]),
-            usize::from(self.perm_grad[z1 + 1]),
-        ]
     }
 
     #[inline(always)]
@@ -371,6 +419,37 @@ impl PerlinNoise {
         fudge_y_scale: Option<f64>,
         needed: Option<&[u64]>,
     ) -> Result<(), DensityError> {
+        let isa = if BATCH {
+            perlin_volume_wisdom().winner
+        } else {
+            Isa::Scalar
+        };
+        self.add_volume_with_isa::<BATCH>(
+            buffer,
+            volume,
+            xz_scale,
+            y_scale,
+            amplitude,
+            fudge_y_scale,
+            needed,
+            isa,
+        )
+    }
+
+    /// Evaluates [`Self::add_volume`] explicitly specialized for `isa` (used by FFTW3-style CPU
+    /// wisdom calibration and cross-ISA bit-exact parity tests).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_volume_with_isa<const BATCH: bool>(
+        &self,
+        buffer: &mut [f32],
+        volume: DensityVolume,
+        xz_scale: f64,
+        y_scale: f64,
+        amplitude: f32,
+        fudge_y_scale: Option<f64>,
+        needed: Option<&[u64]>,
+        isa: Isa,
+    ) -> Result<(), DensityError> {
         if buffer.len() < volume.size() {
             return Err(DensityError::BufferTooShort);
         }
@@ -552,13 +631,128 @@ impl PerlinNoise {
         // gradients. When the cell changes often, tabulate per column each of the
         // sixteen gradients' terms once instead of computing them per cell.
         let tabulate = BATCH && changes >= TABULATE_CHANGES;
+        if BATCH {
+            // Precompute consecutive equal-cell run lengths once per volume so the inner SIMD
+            // loop checks `same_run[y] >= N` and cell-boundary snapping in O(1).
+            let mut run_stack = [0_u16; STACK_Y];
+            let mut run_heap = Vec::new();
+            let same_run: &mut [u16] = if size_y <= STACK_Y {
+                &mut run_stack[..size_y]
+            } else {
+                run_heap.resize(size_y, 0);
+                &mut run_heap[..]
+            };
+            if size_y > 0 {
+                same_run[size_y - 1] = 1;
+                for y in (0..size_y - 1).rev() {
+                    same_run[y] = if cells[y] == cells[y + 1] {
+                        same_run[y + 1].saturating_add(1)
+                    } else {
+                        1
+                    };
+                }
+            }
+            // Precompute Z coordinates and the scratch `(x, y)` permutation buffer once outside
+            // `dispatch_with` so neither `AddVolumeFullSimd` nor `AddVolumeMaskedSimd` allocates
+            // inside the `#[target_feature]` thunk.
+            let mut z_stack = ([0_i32; STACK_X], [0.0_f32; STACK_X], [0.0_f32; STACK_X]);
+            let mut z_heap = (Vec::new(), Vec::new(), Vec::new());
+            let (z_cell, z_dz, z_fade): (&mut [i32], &mut [f32], &mut [f32]) = if size_z <= STACK_X
+            {
+                (
+                    &mut z_stack.0[..size_z],
+                    &mut z_stack.1[..size_z],
+                    &mut z_stack.2[..size_z],
+                )
+            } else {
+                z_heap.0.resize(size_z, 0);
+                z_heap.1.resize(size_z, 0.0);
+                z_heap.2.resize(size_z, 0.0);
+                (&mut z_heap.0[..], &mut z_heap.1[..], &mut z_heap.2[..])
+            };
+            for z in 0..size_z {
+                let shifted_z =
+                    wrap(f64::from(volume.coordinate(2, z)) * xz_scale) + self.table.offsets[2];
+                let cz = floor_i32(shifted_z);
+                let dz = (shifted_z - f64::from(cz)) as f32;
+                z_cell[z] = cz;
+                z_dz[z] = dz;
+                z_fade[z] = smoothstep(dz);
+            }
+            let mut xy_stack = [[0_u8; 4]; STACK_XY_PERM];
+            let mut xy_heap = Vec::new();
+            let xy_all_len = size_x.saturating_mul(size_y);
+            let hoist_all_x = needed.is_none() && xy_all_len <= STACK_XY_PERM;
+            let xy_perm: &mut [[u8; 4]] = if hoist_all_x {
+                &mut xy_stack[..xy_all_len]
+            } else if size_y <= STACK_XY_PERM {
+                &mut xy_stack[..size_y]
+            } else {
+                xy_heap.resize(size_y, [0; 4]);
+                &mut xy_heap[..]
+            };
+            if let Some(needed) = needed {
+                horizon_simd::dispatch_with(
+                    isa,
+                    AddVolumeMaskedSimd {
+                        noise: self,
+                        buffer,
+                        amplitude,
+                        size_x,
+                        size_y,
+                        size_z,
+                        changes,
+                        cells,
+                        fades,
+                        offsets,
+                        same_run,
+                        x_dx,
+                        x_fade,
+                        x_p,
+                        x_q,
+                        z_cell,
+                        z_dz,
+                        z_fade,
+                        xy_perm,
+                        needed,
+                        tabulate,
+                    },
+                );
+            } else {
+                horizon_simd::dispatch_with(
+                    isa,
+                    AddVolumeFullSimd {
+                        noise: self,
+                        buffer,
+                        amplitude,
+                        size_x,
+                        size_y,
+                        size_z,
+                        cells,
+                        fades,
+                        offsets,
+                        same_run,
+                        x_dx,
+                        x_fade,
+                        x_p,
+                        x_q,
+                        z_cell,
+                        z_dz,
+                        z_fade,
+                        xy_perm,
+                        hoist_all_x,
+                        tabulate,
+                    },
+                );
+            }
+            return Ok(());
+        }
         let mut index = 0;
         for z in 0..size_z {
             let shifted_z =
                 wrap(f64::from(volume.coordinate(2, z)) * xz_scale) + self.table.offsets[2];
             let cell_z = floor_i32(shifted_z);
             let dz = (shifted_z - f64::from(cell_z)) as f32;
-            let dz1 = dz - 1.0;
             let fade_z = smoothstep(dz);
             for x in 0..size_x {
                 // The Ys of this column the caller reads, if not all of them.
@@ -568,300 +762,34 @@ impl PerlinNoise {
                     continue;
                 }
                 let dx = x_dx[x];
-                let dx1 = dx - 1.0;
                 let fade_x = x_fade[x];
                 let p = i32::from(x_p[x]);
                 let q = i32::from(x_q[x]);
                 let column = &mut buffer[index..index + size_y];
-                if !BATCH {
-                    let mut has_prev = false;
-                    let mut previous_y = 0;
-                    let mut xz_dots = [0.0_f32; 8];
-                    let mut y_gradients = [0.0_f32; 8];
-                    for y in 0..size_y {
-                        if wanted.is_some_and(|wanted| (wanted >> y) & 1 == 0) {
-                            continue;
-                        }
-                        let cell = cells[y];
-                        if !has_prev || previous_y != cell {
-                            let gradients = self.gradients_at(p, q, cell, cell_z);
-                            for i in 0..8 {
-                                xz_dots[i] = gradients[i][0] * (dx - (i & 1) as f32)
-                                    + gradients[i][2] * (dz - ((i >> 2) & 1) as f32);
-                                y_gradients[i] = gradients[i][1];
-                            }
-                            previous_y = cell;
-                            has_prev = true;
-                        }
-                        let dy = offsets[y];
-                        let values = std::array::from_fn(|i| {
-                            xz_dots[i] + y_gradients[i] * (dy - ((i >> 1) & 1) as f32)
-                        });
-                        column[y] += amplitude * lerp3([fade_x, fades[y], fade_z], values);
-                    }
-                    index += size_y;
-                    continue;
-                }
-                let terms = tabulate.then(|| CornerTerms::new(dx, dz));
                 let mut has_prev = false;
-                let mut prev_y = 0_i32;
-                let mut prev_bottom = [0_usize; 4];
-                let mut prev_top = [0_usize; 4];
-                let mut dots_valid = false;
+                let mut previous_y = 0;
                 let mut xz_dots = [0.0_f32; 8];
                 let mut y_gradients = [0.0_f32; 8];
-                let advance_cell = |cell: i32,
-                                    has_prev: &mut bool,
-                                    prev_y: &mut i32,
-                                    prev_bottom: &mut [usize; 4],
-                                    prev_top: &mut [usize; 4],
-                                    dots_valid: &mut bool| {
-                    if *has_prev && cell == *prev_y {
-                        return;
+                for y in 0..size_y {
+                    if wanted.is_some_and(|wanted| (wanted >> y) & 1 == 0) {
+                        continue;
                     }
-                    if *has_prev && cell == prev_y.wrapping_add(1) {
-                        *prev_bottom = *prev_top;
-                        *prev_top = self.plane_grads(p, q, cell.wrapping_add(1), cell_z);
-                    } else {
-                        (*prev_bottom, *prev_top) = self.cell_grads(p, q, cell, cell_z);
-                        *has_prev = true;
-                    }
-                    *prev_y = cell;
-                    *dots_valid = false;
-                };
-                let fill_dots = |bottom: [usize; 4],
-                                 top: [usize; 4],
-                                 terms: Option<&CornerTerms>,
-                                 xz_dots: &mut [f32; 8],
-                                 y_gradients: &mut [f32; 8]| {
-                    if let Some(terms) = terms {
-                        [xz_dots[0], y_gradients[0]] = terms.0[0][bottom[0] & 15];
-                        [xz_dots[1], y_gradients[1]] = terms.0[1][bottom[1] & 15];
-                        [xz_dots[2], y_gradients[2]] = terms.0[0][top[0] & 15];
-                        [xz_dots[3], y_gradients[3]] = terms.0[1][top[1] & 15];
-                        [xz_dots[4], y_gradients[4]] = terms.0[2][bottom[2] & 15];
-                        [xz_dots[5], y_gradients[5]] = terms.0[3][bottom[3] & 15];
-                        [xz_dots[6], y_gradients[6]] = terms.0[2][top[2] & 15];
-                        [xz_dots[7], y_gradients[7]] = terms.0[3][top[3] & 15];
-                    } else {
-                        let grads = [
-                            bottom[0], bottom[1], top[0], top[1], bottom[2], bottom[3], top[2],
-                            top[3],
-                        ];
-                        let dxs = [dx, dx1, dx, dx1, dx, dx1, dx, dx1];
-                        let dzs = [dz, dz, dz, dz, dz1, dz1, dz1, dz1];
+                    let cell = cells[y];
+                    if !has_prev || previous_y != cell {
+                        let gradients = self.gradients_at(p, q, cell, cell_z);
                         for i in 0..8 {
-                            let [gx, gy, gz] = PERLIN_GRADIENTS[grads[i] & 15];
-                            xz_dots[i] = gx * dxs[i] + gz * dzs[i];
-                            y_gradients[i] = gy;
+                            xz_dots[i] = gradients[i][0] * (dx - (i & 1) as f32)
+                                + gradients[i][2] * (dz - ((i >> 2) & 1) as f32);
+                            y_gradients[i] = gradients[i][1];
                         }
+                        previous_y = cell;
+                        has_prev = true;
                     }
-                };
-                if let Some(mask) = wanted {
-                    let valid_mask = if size_y == 64 {
-                        u64::MAX
-                    } else {
-                        (1_u64 << size_y) - 1
-                    };
-                    let mut rem = mask & valid_mask;
-                    while rem != 0 {
-                        let y = rem.trailing_zeros() as usize;
-                        let cell = cells[y];
-                        let group_needed = ((rem >> y) & 0xF).count_ones();
-                        if y + 4 <= size_y && group_needed >= 2 {
-                            if cells[y + 1] == cell && cells[y + 2] == cell && cells[y + 3] == cell
-                            {
-                                advance_cell(
-                                    cell,
-                                    &mut has_prev,
-                                    &mut prev_y,
-                                    &mut prev_bottom,
-                                    &mut prev_top,
-                                    &mut dots_valid,
-                                );
-                                if !dots_valid {
-                                    fill_dots(
-                                        prev_bottom,
-                                        prev_top,
-                                        terms.as_ref(),
-                                        &mut xz_dots,
-                                        &mut y_gradients,
-                                    );
-                                    dots_valid = true;
-                                }
-                                add_four_same(
-                                    &mut column[y..y + 4],
-                                    &offsets[y..y + 4],
-                                    &fades[y..y + 4],
-                                    &xz_dots,
-                                    &y_gradients,
-                                    [fade_x, fade_z],
-                                    amplitude,
-                                );
-                                rem &= !(0xF_u64 << y);
-                                continue;
-                            }
-                            if let Some(terms) = &terms {
-                                let mut bottoms = [[0_usize; 4]; 4];
-                                let mut tops = [[0_usize; 4]; 4];
-                                for lane in 0..4 {
-                                    advance_cell(
-                                        cells[y + lane],
-                                        &mut has_prev,
-                                        &mut prev_y,
-                                        &mut prev_bottom,
-                                        &mut prev_top,
-                                        &mut dots_valid,
-                                    );
-                                    bottoms[lane] = prev_bottom;
-                                    tops[lane] = prev_top;
-                                }
-                                add_four_mixed(
-                                    &mut column[y..y + 4],
-                                    &offsets[y..y + 4],
-                                    &fades[y..y + 4],
-                                    terms,
-                                    &bottoms,
-                                    &tops,
-                                    [fade_x, fade_z],
-                                    amplitude,
-                                );
-                                rem &= !(0xF_u64 << y);
-                                continue;
-                            }
-                        }
-                        advance_cell(
-                            cell,
-                            &mut has_prev,
-                            &mut prev_y,
-                            &mut prev_bottom,
-                            &mut prev_top,
-                            &mut dots_valid,
-                        );
-                        if !dots_valid {
-                            fill_dots(
-                                prev_bottom,
-                                prev_top,
-                                terms.as_ref(),
-                                &mut xz_dots,
-                                &mut y_gradients,
-                            );
-                            dots_valid = true;
-                        }
-                        let dy = offsets[y];
-                        let dy1 = dy - 1.0;
-                        let values = [
-                            xz_dots[0] + y_gradients[0] * dy,
-                            xz_dots[1] + y_gradients[1] * dy,
-                            xz_dots[2] + y_gradients[2] * dy1,
-                            xz_dots[3] + y_gradients[3] * dy1,
-                            xz_dots[4] + y_gradients[4] * dy,
-                            xz_dots[5] + y_gradients[5] * dy,
-                            xz_dots[6] + y_gradients[6] * dy1,
-                            xz_dots[7] + y_gradients[7] * dy1,
-                        ];
-                        column[y] += amplitude * lerp3([fade_x, fades[y], fade_z], values);
-                        rem &= rem - 1;
-                    }
-                } else {
-                    let mut y = 0;
-                    while y < size_y {
-                        let cell = cells[y];
-                        if y + 4 <= size_y {
-                            if cells[y + 1] == cell && cells[y + 2] == cell && cells[y + 3] == cell
-                            {
-                                advance_cell(
-                                    cell,
-                                    &mut has_prev,
-                                    &mut prev_y,
-                                    &mut prev_bottom,
-                                    &mut prev_top,
-                                    &mut dots_valid,
-                                );
-                                if !dots_valid {
-                                    fill_dots(
-                                        prev_bottom,
-                                        prev_top,
-                                        terms.as_ref(),
-                                        &mut xz_dots,
-                                        &mut y_gradients,
-                                    );
-                                    dots_valid = true;
-                                }
-                                add_four_same(
-                                    &mut column[y..y + 4],
-                                    &offsets[y..y + 4],
-                                    &fades[y..y + 4],
-                                    &xz_dots,
-                                    &y_gradients,
-                                    [fade_x, fade_z],
-                                    amplitude,
-                                );
-                                y += 4;
-                                continue;
-                            }
-                            if let Some(terms) = &terms {
-                                let mut bottoms = [[0_usize; 4]; 4];
-                                let mut tops = [[0_usize; 4]; 4];
-                                for lane in 0..4 {
-                                    advance_cell(
-                                        cells[y + lane],
-                                        &mut has_prev,
-                                        &mut prev_y,
-                                        &mut prev_bottom,
-                                        &mut prev_top,
-                                        &mut dots_valid,
-                                    );
-                                    bottoms[lane] = prev_bottom;
-                                    tops[lane] = prev_top;
-                                }
-                                add_four_mixed(
-                                    &mut column[y..y + 4],
-                                    &offsets[y..y + 4],
-                                    &fades[y..y + 4],
-                                    terms,
-                                    &bottoms,
-                                    &tops,
-                                    [fade_x, fade_z],
-                                    amplitude,
-                                );
-                                y += 4;
-                                continue;
-                            }
-                        }
-                        advance_cell(
-                            cell,
-                            &mut has_prev,
-                            &mut prev_y,
-                            &mut prev_bottom,
-                            &mut prev_top,
-                            &mut dots_valid,
-                        );
-                        if !dots_valid {
-                            fill_dots(
-                                prev_bottom,
-                                prev_top,
-                                terms.as_ref(),
-                                &mut xz_dots,
-                                &mut y_gradients,
-                            );
-                            dots_valid = true;
-                        }
-                        let dy = offsets[y];
-                        let dy1 = dy - 1.0;
-                        let values = [
-                            xz_dots[0] + y_gradients[0] * dy,
-                            xz_dots[1] + y_gradients[1] * dy,
-                            xz_dots[2] + y_gradients[2] * dy1,
-                            xz_dots[3] + y_gradients[3] * dy1,
-                            xz_dots[4] + y_gradients[4] * dy,
-                            xz_dots[5] + y_gradients[5] * dy,
-                            xz_dots[6] + y_gradients[6] * dy1,
-                            xz_dots[7] + y_gradients[7] * dy1,
-                        ];
-                        column[y] += amplitude * lerp3([fade_x, fades[y], fade_z], values);
-                        y += 1;
-                    }
+                    let dy = offsets[y];
+                    let values = std::array::from_fn(|i| {
+                        xz_dots[i] + y_gradients[i] * (dy - ((i >> 1) & 1) as f32)
+                    });
+                    column[y] += amplitude * lerp3([fade_x, fades[y], fade_z], values);
                 }
                 index += size_y;
             }
@@ -870,31 +798,1046 @@ impl PerlinNoise {
     }
 }
 
+/// Populates `xy_perm[y] = [perm[py], perm[qy], perm[py + 1], perm[qy + 1]]` once per X
+/// column so all `size_z` Z-slices share the X-to-Y permutation rows.
+#[inline(always)]
+fn fill_xy_perm(
+    xy_perm: &mut [[u8; 4]],
+    cells: &[i32],
+    same_run: &[u16],
+    perm: &[u8; 257],
+    p: i32,
+    q: i32,
+) {
+    let mut y = 0;
+    let size_y = xy_perm.len();
+    while y < size_y {
+        let cell_y = cells[y];
+        let run = usize::from(same_run[y]);
+        let py = (p.wrapping_add(cell_y) & 255) as usize;
+        let qy = (q.wrapping_add(cell_y) & 255) as usize;
+        let row = [perm[py], perm[qy], perm[py + 1], perm[qy + 1]];
+        xy_perm[y..y + run].fill(row);
+        y += run;
+    }
+}
+
+/// Populates only the runs of `xy_perm` whose bit range overlaps `needed_ext` (the column's
+/// union mask extended by `n - 1` bits so SIMD windows never read stale rows from previous X).
+#[inline(always)]
+fn fill_xy_perm_masked(
+    xy_perm: &mut [[u8; 4]],
+    cells: &[i32],
+    same_run: &[u16],
+    perm: &[u8; 257],
+    p: i32,
+    q: i32,
+    needed_ext: u64,
+) {
+    let mut y = 0;
+    let size_y = xy_perm.len();
+    while y < size_y {
+        let run = usize::from(same_run[y]);
+        let run_mask = if run >= 64 {
+            u64::MAX
+        } else {
+            ((1_u64 << run) - 1) << y
+        };
+        if (needed_ext & run_mask) != 0 {
+            let cell_y = cells[y];
+            let py = (p.wrapping_add(cell_y) & 255) as usize;
+            let qy = (q.wrapping_add(cell_y) & 255) as usize;
+            let row = [perm[py], perm[qy], perm[py + 1], perm[qy + 1]];
+            xy_perm[y..y + run].fill(row);
+        }
+        y += run;
+    }
+}
+
+/// 4-lane nibble acceptance masks indexed by `nibble = ((rem >> y) & 0xF) as usize` — avoids
+/// software `count_ones()` on SSE2 / SSE4.1 CPUs lacking `POPCNT`.
+/// - `SAME_OK_4`: bits `nibble.count_ones() >= 2` (0b0011, 0b0101..0b1111 = `0xFEE8`).
+const SAME_OK_4: u16 = 0xFEE8;
+/// - `MIXED_OK_4_FAST`: `>= 2` bits set on hardware-LUT 4-lane ISAs (NEON).
+const MIXED_OK_4_FAST: u16 = 0xFEE8;
+/// - `MIXED_OK_4_EMULATED`: `4/4` dense-only on emulated-LUT 4-lane ISAs (SSE2, SSE4.1, WASM128)
+///   so sparse masked columns never regress below scalar.
+const MIXED_OK_4_EMULATED: u16 = 0x8000;
+
+/// Evaluates one full `(z, x)` column of length `size_y` using `xy_perm_ref`.
+#[inline(always)]
+fn eval_full_column<S: Simd>(
+    s: S,
+    column: &mut [f32],
+    offsets: &[f32],
+    fades: &[f32],
+    same_run: &[u16],
+    xy_perm_ref: &[[u8; 4]],
+    perm_grad: &[u8; 257],
+    lut_y_grads: &S::Lut16F32,
+    cell_z: i32,
+    dx: f32,
+    dx1: f32,
+    dz: f32,
+    dz1: f32,
+    fade_x: f32,
+    fade_z: f32,
+    v_fade_x: S::F32,
+    v_fade_z: S::F32,
+    v_one: S::F32,
+    v_amp: S::F32,
+    amplitude: f32,
+    tabulate: bool,
+) {
+    let n = S::F32_LANES;
+    let size_y = column.len();
+    let terms = tabulate.then(|| CornerTerms::new(dx, dz));
+    let mut y = 0;
+    while y < size_y {
+        let run = usize::from(same_run[y]);
+        if n >= 4 && y + n <= size_y {
+            if run >= n {
+                let (xz_dots, y_gradients) = cell_dots_from_xy(
+                    xy_perm_ref[y],
+                    cell_z,
+                    perm_grad,
+                    terms.as_ref(),
+                    dx,
+                    dx1,
+                    dz,
+                    dz1,
+                );
+                let step = (run / n) * n;
+                add_simd_same_run(
+                    s,
+                    &mut column[y..y + step],
+                    &offsets[y..y + step],
+                    &fades[y..y + step],
+                    &xz_dots,
+                    &y_gradients,
+                    v_fade_x,
+                    v_fade_z,
+                    v_one,
+                    v_amp,
+                );
+                y += step;
+                continue;
+            }
+            // Cell-boundary snapping: if the immediately following cell has a full `n`-wide run,
+            // finish this short partial cell cleanly rather than straddling every subsequent cell
+            // boundary with mixed LUT steps.
+            let next_y = y + run;
+            let snaps_to_same = next_y < size_y && usize::from(same_run[next_y]) >= n;
+            if !snaps_to_same
+                && S::HAS_FAST_LUT16
+                && let Some(ref terms) = terms
+            {
+                add_simd_mixed_xy(
+                    s,
+                    &mut column[y..y + n],
+                    &offsets[y..y + n],
+                    &fades[y..y + n],
+                    &xy_perm_ref[y..y + n],
+                    cell_z,
+                    perm_grad,
+                    terms,
+                    lut_y_grads,
+                    v_fade_x,
+                    v_fade_z,
+                    v_one,
+                    v_amp,
+                );
+                y += n;
+                continue;
+            }
+        }
+        if run >= 4 && y + 4 <= size_y {
+            let (xz_dots, y_gradients) = cell_dots_from_xy(
+                xy_perm_ref[y],
+                cell_z,
+                perm_grad,
+                terms.as_ref(),
+                dx,
+                dx1,
+                dz,
+                dz1,
+            );
+            add_four_same(
+                &mut column[y..y + 4],
+                &offsets[y..y + 4],
+                &fades[y..y + 4],
+                &xz_dots,
+                &y_gradients,
+                [fade_x, fade_z],
+                amplitude,
+            );
+            y += 4;
+            continue;
+        }
+        // Handle 4-wide mixed windows for Scalar (`n == 1`), emulated-LUT 4-lane ISAs
+        // (`!S::HAS_FAST_LUT16`), and 4-wide tails on 8/16-lane ISAs.
+        if (n != 4 || !S::HAS_FAST_LUT16) && y + 4 <= size_y {
+            let snap_width = n.max(4);
+            let next_y = y + run;
+            let snaps_to_same = next_y < size_y && usize::from(same_run[next_y]) >= snap_width;
+            if !snaps_to_same && let Some(ref terms) = terms {
+                let mut bottoms = [[0_usize; 4]; 4];
+                let mut tops = [[0_usize; 4]; 4];
+                for lane in 0..4 {
+                    let [r00, r10, r01, r11] = xy_perm_ref[y + lane];
+                    let z00 = (i32::from(r00).wrapping_add(cell_z) & 255) as usize;
+                    let z10 = (i32::from(r10).wrapping_add(cell_z) & 255) as usize;
+                    let z01 = (i32::from(r01).wrapping_add(cell_z) & 255) as usize;
+                    let z11 = (i32::from(r11).wrapping_add(cell_z) & 255) as usize;
+                    bottoms[lane] = [
+                        usize::from(perm_grad[z00]),
+                        usize::from(perm_grad[z10]),
+                        usize::from(perm_grad[z00 + 1]),
+                        usize::from(perm_grad[z10 + 1]),
+                    ];
+                    tops[lane] = [
+                        usize::from(perm_grad[z01]),
+                        usize::from(perm_grad[z11]),
+                        usize::from(perm_grad[z01 + 1]),
+                        usize::from(perm_grad[z11 + 1]),
+                    ];
+                }
+                add_four_mixed(
+                    &mut column[y..y + 4],
+                    &offsets[y..y + 4],
+                    &fades[y..y + 4],
+                    terms,
+                    &bottoms,
+                    &tops,
+                    [fade_x, fade_z],
+                    amplitude,
+                );
+                y += 4;
+                continue;
+            }
+        }
+        let (xz_dots, y_gradients) = cell_dots_from_xy(
+            xy_perm_ref[y],
+            cell_z,
+            perm_grad,
+            terms.as_ref(),
+            dx,
+            dx1,
+            dz,
+            dz1,
+        );
+        let end = (y + run).min(size_y);
+        for k in y..end {
+            let dy = offsets[k];
+            let dy1 = dy - 1.0;
+            let values = [
+                xz_dots[0] + y_gradients[0] * dy,
+                xz_dots[1] + y_gradients[1] * dy,
+                xz_dots[2] + y_gradients[2] * dy1,
+                xz_dots[3] + y_gradients[3] * dy1,
+                xz_dots[4] + y_gradients[4] * dy,
+                xz_dots[5] + y_gradients[5] * dy,
+                xz_dots[6] + y_gradients[6] * dy1,
+                xz_dots[7] + y_gradients[7] * dy1,
+            ];
+            column[k] += amplitude * lerp3([fade_x, fades[k], fade_z], values);
+        }
+        y = end;
+    }
+}
+
+/// Outer-boundary SIMD volume kernel for full volumes (`needed == None`). When `hoist_all_x` is
+/// set (`size_x * size_y <= STACK_XY_PERM`, covering all standard chunks in < 4 KB of stack),
+/// `(x, y)` permutation rows are precomputed once for every X while streaming Z-outer, X-inner in
+/// sequential buffer order (zero large TLB strides on wide volumes).
+struct AddVolumeFullSimd<'a> {
+    noise: &'a PerlinNoise,
+    buffer: &'a mut [f32],
+    amplitude: f32,
+    size_x: usize,
+    size_y: usize,
+    size_z: usize,
+    cells: &'a [i32],
+    fades: &'a [f32],
+    offsets: &'a [f32],
+    same_run: &'a [u16],
+    x_dx: &'a [f32],
+    x_fade: &'a [f32],
+    x_p: &'a [u8],
+    x_q: &'a [u8],
+    z_cell: &'a [i32],
+    z_dz: &'a [f32],
+    z_fade: &'a [f32],
+    xy_perm: &'a mut [[u8; 4]],
+    hoist_all_x: bool,
+    tabulate: bool,
+}
+
+impl WithSimd for AddVolumeFullSimd<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, s: S) {
+        let v_one = s.splat_f32(1.0);
+        let v_amp = s.splat_f32(self.amplitude);
+        let lut_y_grads = s.prepare_lut16_f32(&Y_GRADS_16);
+        let perm = &self.noise.perm;
+        let perm_grad = &self.noise.perm_grad;
+
+        if self.hoist_all_x {
+            for x in 0..self.size_x {
+                let slice = &mut self.xy_perm[x * self.size_y..(x + 1) * self.size_y];
+                fill_xy_perm(
+                    slice,
+                    self.cells,
+                    self.same_run,
+                    perm,
+                    i32::from(self.x_p[x]),
+                    i32::from(self.x_q[x]),
+                );
+            }
+            let xy_all: &[[u8; 4]] = self.xy_perm;
+            let mut index = 0;
+            for z in 0..self.size_z {
+                let cell_z = self.z_cell[z];
+                let dz = self.z_dz[z];
+                let dz1 = dz - 1.0;
+                let fade_z = self.z_fade[z];
+                let v_fade_z = s.splat_f32(fade_z);
+                for x in 0..self.size_x {
+                    let dx = self.x_dx[x];
+                    let dx1 = dx - 1.0;
+                    let fade_x = self.x_fade[x];
+                    let v_fade_x = s.splat_f32(fade_x);
+                    let xy_ref = &xy_all[x * self.size_y..(x + 1) * self.size_y];
+                    eval_full_column(
+                        s,
+                        &mut self.buffer[index..index + self.size_y],
+                        self.offsets,
+                        self.fades,
+                        self.same_run,
+                        xy_ref,
+                        perm_grad,
+                        &lut_y_grads,
+                        cell_z,
+                        dx,
+                        dx1,
+                        dz,
+                        dz1,
+                        fade_x,
+                        fade_z,
+                        v_fade_x,
+                        v_fade_z,
+                        v_one,
+                        v_amp,
+                        self.amplitude,
+                        self.tabulate,
+                    );
+                    index += self.size_y;
+                }
+            }
+            return;
+        }
+
+        // Large/wide volumes: stream Z-outer, X-inner in sequential buffer order to avoid large
+        // TLB strides across columns.
+        let mut index = 0;
+        for z in 0..self.size_z {
+            let cell_z = self.z_cell[z];
+            let dz = self.z_dz[z];
+            let dz1 = dz - 1.0;
+            let fade_z = self.z_fade[z];
+            let v_fade_z = s.splat_f32(fade_z);
+            for x in 0..self.size_x {
+                let dx = self.x_dx[x];
+                let dx1 = dx - 1.0;
+                let fade_x = self.x_fade[x];
+                let v_fade_x = s.splat_f32(fade_x);
+                fill_xy_perm(
+                    self.xy_perm,
+                    self.cells,
+                    self.same_run,
+                    perm,
+                    i32::from(self.x_p[x]),
+                    i32::from(self.x_q[x]),
+                );
+                eval_full_column(
+                    s,
+                    &mut self.buffer[index..index + self.size_y],
+                    self.offsets,
+                    self.fades,
+                    self.same_run,
+                    self.xy_perm,
+                    perm_grad,
+                    &lut_y_grads,
+                    cell_z,
+                    dx,
+                    dx1,
+                    dz,
+                    dz1,
+                    fade_x,
+                    fade_z,
+                    v_fade_x,
+                    v_fade_z,
+                    v_one,
+                    v_amp,
+                    self.amplitude,
+                    self.tabulate,
+                );
+                index += self.size_y;
+            }
+        }
+    }
+}
+
+/// Outer-boundary SIMD volume kernel for masked volumes (`needed == Some(...)`), using nibble
+/// bitmask tables on 4-lane ISAs, distinct-cell `CornerTerms` gating, and union-extended partial
+/// `xy_perm` fills so sparse columns never regress below scalar.
+struct AddVolumeMaskedSimd<'a> {
+    noise: &'a PerlinNoise,
+    buffer: &'a mut [f32],
+    amplitude: f32,
+    size_x: usize,
+    size_y: usize,
+    size_z: usize,
+    changes: usize,
+    cells: &'a [i32],
+    fades: &'a [f32],
+    offsets: &'a [f32],
+    same_run: &'a [u16],
+    x_dx: &'a [f32],
+    x_fade: &'a [f32],
+    x_p: &'a [u8],
+    x_q: &'a [u8],
+    z_cell: &'a [i32],
+    z_dz: &'a [f32],
+    z_fade: &'a [f32],
+    xy_perm: &'a mut [[u8; 4]],
+    needed: &'a [u64],
+    tabulate: bool,
+}
+
+impl WithSimd for AddVolumeMaskedSimd<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, s: S) {
+        let n = S::F32_LANES;
+        let v_one = s.splat_f32(1.0);
+        let v_amp = s.splat_f32(self.amplitude);
+        let lut_y_grads = s.prepare_lut16_f32(&Y_GRADS_16);
+        let perm = &self.noise.perm;
+        let perm_grad = &self.noise.perm_grad;
+        let valid_mask = if self.size_y == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << self.size_y) - 1
+        };
+        let n_mask = if n >= 64 { u64::MAX } else { (1_u64 << n) - 1 };
+        let same_min_bits = (n as u32 / 2).max(2);
+        let mixed_min_bits = if S::HAS_FAST_LUT16 {
+            (n as u32 / 2).max(2)
+        } else {
+            n as u32
+        };
+        let mixed_ok_4 = if S::HAS_FAST_LUT16 {
+            MIXED_OK_4_FAST
+        } else {
+            MIXED_OK_4_EMULATED
+        };
+        // Maximum span a SIMD or 4-wide tail window can read from a set bit `y`.
+        let max_win = n.max(4);
+
+        for x in 0..self.size_x {
+            let mut x_union = 0_u64;
+            for z in 0..self.size_z {
+                x_union |= self.needed[x + z * self.size_x] & valid_mask;
+            }
+            if x_union == 0 {
+                continue;
+            }
+            // Extend `x_union` by `max_win - 1` bits so every lane read by a SIMD or 4-wide
+            // window starting at any set bit is guaranteed to have a fresh `xy_perm` row.
+            let mut x_union_ext = x_union;
+            for shift in 1..max_win {
+                x_union_ext |= x_union.wrapping_shl(shift as u32);
+            }
+            x_union_ext &= valid_mask;
+
+            let dx = self.x_dx[x];
+            let dx1 = dx - 1.0;
+            let fade_x = self.x_fade[x];
+            let v_fade_x = s.splat_f32(fade_x);
+            let p = i32::from(self.x_p[x]);
+            let q = i32::from(self.x_q[x]);
+            fill_xy_perm_masked(
+                self.xy_perm,
+                self.cells,
+                self.same_run,
+                perm,
+                p,
+                q,
+                x_union_ext,
+            );
+            let xy_perm_ref: &[[u8; 4]] = self.xy_perm;
+
+            for z in 0..self.size_z {
+                let mut rem = self.needed[x + z * self.size_x] & valid_mask;
+                if rem == 0 {
+                    continue;
+                }
+                let cell_z = self.z_cell[z];
+                let dz = self.z_dz[z];
+                let dz1 = dz - 1.0;
+                let fade_z = self.z_fade[z];
+                let v_fade_z = s.splat_f32(fade_z);
+                let col_start = (z * self.size_x + x) * self.size_y;
+                let column = &mut self.buffer[col_start..col_start + self.size_y];
+                // Gate `CornerTerms` (and therefore the mixed LUT path) on an upper bound of
+                // distinct cells touched in this column: sparse columns touching < 4 cells skip
+                // the 64-dot table setup completely.
+                let needed_count = rem.count_ones() as usize;
+                let terms = (self.tabulate
+                    && needed_count.min(self.changes + 1) >= TABULATE_CHANGES)
+                    .then(|| CornerTerms::new(dx, dz));
+
+                let mut prev_cell = 0_i32;
+                let mut has_dots = false;
+                let mut xz_dots = [0.0_f32; 8];
+                let mut y_gradients = [0.0_f32; 8];
+
+                while rem != 0 {
+                    let y = rem.trailing_zeros() as usize;
+                    let cell = self.cells[y];
+                    if n == 4 && y + 4 <= self.size_y {
+                        let nibble = ((rem >> y) & 0xF) as usize;
+                        if ((SAME_OK_4 >> nibble) & 1) != 0 && usize::from(self.same_run[y]) >= 4 {
+                            if !has_dots || cell != prev_cell {
+                                (xz_dots, y_gradients) = cell_dots_from_xy(
+                                    xy_perm_ref[y],
+                                    cell_z,
+                                    perm_grad,
+                                    terms.as_ref(),
+                                    dx,
+                                    dx1,
+                                    dz,
+                                    dz1,
+                                );
+                                prev_cell = cell;
+                                has_dots = true;
+                            }
+                            add_simd_same_run(
+                                s,
+                                &mut column[y..y + 4],
+                                &self.offsets[y..y + 4],
+                                &self.fades[y..y + 4],
+                                &xz_dots,
+                                &y_gradients,
+                                v_fade_x,
+                                v_fade_z,
+                                v_one,
+                                v_amp,
+                            );
+                            rem &= !(0xF_u64 << y);
+                            continue;
+                        }
+                        if S::HAS_FAST_LUT16
+                            && ((mixed_ok_4 >> nibble) & 1) != 0
+                            && let Some(ref terms) = terms
+                        {
+                            add_simd_mixed_xy(
+                                s,
+                                &mut column[y..y + 4],
+                                &self.offsets[y..y + 4],
+                                &self.fades[y..y + 4],
+                                &xy_perm_ref[y..y + 4],
+                                cell_z,
+                                perm_grad,
+                                terms,
+                                &lut_y_grads,
+                                v_fade_x,
+                                v_fade_z,
+                                v_one,
+                                v_amp,
+                            );
+                            rem &= !(0xF_u64 << y);
+                            continue;
+                        }
+                        if !S::HAS_FAST_LUT16
+                            && ((mixed_ok_4 >> nibble) & 1) != 0
+                            && let Some(ref terms) = terms
+                        {
+                            let mut bottoms = [[0_usize; 4]; 4];
+                            let mut tops = [[0_usize; 4]; 4];
+                            for lane in 0..4 {
+                                let [r00, r10, r01, r11] = xy_perm_ref[y + lane];
+                                let z00 = (i32::from(r00).wrapping_add(cell_z) & 255) as usize;
+                                let z10 = (i32::from(r10).wrapping_add(cell_z) & 255) as usize;
+                                let z01 = (i32::from(r01).wrapping_add(cell_z) & 255) as usize;
+                                let z11 = (i32::from(r11).wrapping_add(cell_z) & 255) as usize;
+                                bottoms[lane] = [
+                                    usize::from(perm_grad[z00]),
+                                    usize::from(perm_grad[z10]),
+                                    usize::from(perm_grad[z00 + 1]),
+                                    usize::from(perm_grad[z10 + 1]),
+                                ];
+                                tops[lane] = [
+                                    usize::from(perm_grad[z01]),
+                                    usize::from(perm_grad[z11]),
+                                    usize::from(perm_grad[z01 + 1]),
+                                    usize::from(perm_grad[z11 + 1]),
+                                ];
+                            }
+                            add_four_mixed(
+                                &mut column[y..y + 4],
+                                &self.offsets[y..y + 4],
+                                &self.fades[y..y + 4],
+                                terms,
+                                &bottoms,
+                                &tops,
+                                [fade_x, fade_z],
+                                self.amplitude,
+                            );
+                            rem &= !(0xF_u64 << y);
+                            continue;
+                        }
+                    } else if n > 4 && y + n <= self.size_y {
+                        let bits = ((rem >> y) & n_mask).count_ones();
+                        if bits >= same_min_bits && usize::from(self.same_run[y]) >= n {
+                            if !has_dots || cell != prev_cell {
+                                (xz_dots, y_gradients) = cell_dots_from_xy(
+                                    xy_perm_ref[y],
+                                    cell_z,
+                                    perm_grad,
+                                    terms.as_ref(),
+                                    dx,
+                                    dx1,
+                                    dz,
+                                    dz1,
+                                );
+                                prev_cell = cell;
+                                has_dots = true;
+                            }
+                            add_simd_same_run(
+                                s,
+                                &mut column[y..y + n],
+                                &self.offsets[y..y + n],
+                                &self.fades[y..y + n],
+                                &xz_dots,
+                                &y_gradients,
+                                v_fade_x,
+                                v_fade_z,
+                                v_one,
+                                v_amp,
+                            );
+                            rem &= !(n_mask << y);
+                            continue;
+                        }
+                        if bits >= mixed_min_bits
+                            && let Some(ref terms) = terms
+                        {
+                            add_simd_mixed_xy(
+                                s,
+                                &mut column[y..y + n],
+                                &self.offsets[y..y + n],
+                                &self.fades[y..y + n],
+                                &xy_perm_ref[y..y + n],
+                                cell_z,
+                                perm_grad,
+                                terms,
+                                &lut_y_grads,
+                                v_fade_x,
+                                v_fade_z,
+                                v_one,
+                                v_amp,
+                            );
+                            rem &= !(n_mask << y);
+                            continue;
+                        }
+                    }
+                    if n != 4 && y + 4 <= self.size_y {
+                        let nibble = ((rem >> y) & 0xF) as usize;
+                        if ((SAME_OK_4 >> nibble) & 1) != 0 && usize::from(self.same_run[y]) >= 4 {
+                            if !has_dots || cell != prev_cell {
+                                (xz_dots, y_gradients) = cell_dots_from_xy(
+                                    xy_perm_ref[y],
+                                    cell_z,
+                                    perm_grad,
+                                    terms.as_ref(),
+                                    dx,
+                                    dx1,
+                                    dz,
+                                    dz1,
+                                );
+                                prev_cell = cell;
+                                has_dots = true;
+                            }
+                            add_four_same(
+                                &mut column[y..y + 4],
+                                &self.offsets[y..y + 4],
+                                &self.fades[y..y + 4],
+                                &xz_dots,
+                                &y_gradients,
+                                [fade_x, fade_z],
+                                self.amplitude,
+                            );
+                            rem &= !(0xF_u64 << y);
+                            continue;
+                        }
+                        if n == 1
+                            && ((MIXED_OK_4_EMULATED >> nibble) & 1) != 0
+                            && let Some(ref terms) = terms
+                        {
+                            let mut bottoms = [[0_usize; 4]; 4];
+                            let mut tops = [[0_usize; 4]; 4];
+                            for lane in 0..4 {
+                                let [r00, r10, r01, r11] = xy_perm_ref[y + lane];
+                                let z00 = (i32::from(r00).wrapping_add(cell_z) & 255) as usize;
+                                let z10 = (i32::from(r10).wrapping_add(cell_z) & 255) as usize;
+                                let z01 = (i32::from(r01).wrapping_add(cell_z) & 255) as usize;
+                                let z11 = (i32::from(r11).wrapping_add(cell_z) & 255) as usize;
+                                bottoms[lane] = [
+                                    usize::from(perm_grad[z00]),
+                                    usize::from(perm_grad[z10]),
+                                    usize::from(perm_grad[z00 + 1]),
+                                    usize::from(perm_grad[z10 + 1]),
+                                ];
+                                tops[lane] = [
+                                    usize::from(perm_grad[z01]),
+                                    usize::from(perm_grad[z11]),
+                                    usize::from(perm_grad[z01 + 1]),
+                                    usize::from(perm_grad[z11 + 1]),
+                                ];
+                            }
+                            add_four_mixed(
+                                &mut column[y..y + 4],
+                                &self.offsets[y..y + 4],
+                                &self.fades[y..y + 4],
+                                terms,
+                                &bottoms,
+                                &tops,
+                                [fade_x, fade_z],
+                                self.amplitude,
+                            );
+                            rem &= !(0xF_u64 << y);
+                            continue;
+                        }
+                    }
+                    if !has_dots || cell != prev_cell {
+                        (xz_dots, y_gradients) = cell_dots_from_xy(
+                            xy_perm_ref[y],
+                            cell_z,
+                            perm_grad,
+                            terms.as_ref(),
+                            dx,
+                            dx1,
+                            dz,
+                            dz1,
+                        );
+                        prev_cell = cell;
+                        has_dots = true;
+                    }
+                    let dy = self.offsets[y];
+                    let dy1 = dy - 1.0;
+                    let values = [
+                        xz_dots[0] + y_gradients[0] * dy,
+                        xz_dots[1] + y_gradients[1] * dy,
+                        xz_dots[2] + y_gradients[2] * dy1,
+                        xz_dots[3] + y_gradients[3] * dy1,
+                        xz_dots[4] + y_gradients[4] * dy,
+                        xz_dots[5] + y_gradients[5] * dy,
+                        xz_dots[6] + y_gradients[6] * dy1,
+                        xz_dots[7] + y_gradients[7] * dy1,
+                    ];
+                    column[y] += self.amplitude * lerp3([fade_x, self.fades[y], fade_z], values);
+                    rem &= rem - 1;
+                }
+            }
+        }
+    }
+}
+
+/// Resolves the 8 corner XZ dot products and Y gradients for one cell from its hoisted
+/// `(x, y)` permutation row `[r00, r10, r01, r11]` and `cell_z`.
+#[inline(always)]
+fn cell_dots_from_xy(
+    xy_row: [u8; 4],
+    cell_z: i32,
+    perm_grad: &[u8; 257],
+    terms: Option<&CornerTerms>,
+    dx: f32,
+    dx1: f32,
+    dz: f32,
+    dz1: f32,
+) -> ([f32; 8], [f32; 8]) {
+    let [r00, r10, r01, r11] = xy_row;
+    let z00 = (i32::from(r00).wrapping_add(cell_z) & 255) as usize;
+    let z10 = (i32::from(r10).wrapping_add(cell_z) & 255) as usize;
+    let z01 = (i32::from(r01).wrapping_add(cell_z) & 255) as usize;
+    let z11 = (i32::from(r11).wrapping_add(cell_z) & 255) as usize;
+    let b0 = usize::from(perm_grad[z00]) & 15;
+    let b1 = usize::from(perm_grad[z10]) & 15;
+    let t0 = usize::from(perm_grad[z01]) & 15;
+    let t1 = usize::from(perm_grad[z11]) & 15;
+    let b2 = usize::from(perm_grad[z00 + 1]) & 15;
+    let b3 = usize::from(perm_grad[z10 + 1]) & 15;
+    let t2 = usize::from(perm_grad[z01 + 1]) & 15;
+    let t3 = usize::from(perm_grad[z11 + 1]) & 15;
+    if let Some(terms) = terms {
+        (
+            [
+                terms.dots[0][b0],
+                terms.dots[1][b1],
+                terms.dots[0][t0],
+                terms.dots[1][t1],
+                terms.dots[2][b2],
+                terms.dots[3][b3],
+                terms.dots[2][t2],
+                terms.dots[3][t3],
+            ],
+            [
+                Y_GRADS_16[b0],
+                Y_GRADS_16[b1],
+                Y_GRADS_16[t0],
+                Y_GRADS_16[t1],
+                Y_GRADS_16[b2],
+                Y_GRADS_16[b3],
+                Y_GRADS_16[t2],
+                Y_GRADS_16[t3],
+            ],
+        )
+    } else {
+        let grads = [b0, b1, t0, t1, b2, b3, t2, t3];
+        let dxs = [dx, dx1, dx, dx1, dx, dx1, dx, dx1];
+        let dzs = [dz, dz, dz, dz, dz1, dz1, dz1, dz1];
+        let mut xz_dots = [0.0_f32; 8];
+        let mut y_gradients = [0.0_f32; 8];
+        for i in 0..8 {
+            let [gx, gy, gz] = PERLIN_GRADIENTS[grads[i]];
+            xz_dots[i] = gx * dxs[i] + gz * dzs[i];
+            y_gradients[i] = gy;
+        }
+        (xz_dots, y_gradients)
+    }
+}
+
+/// Evaluates `S::F32_LANES` mixed-cell Y samples directly from hoisted `xy_perm` rows, using
+/// `u8` gradient indices (`lookup_lut16_u8`) to avoid scalar-to-vector store-forwarding stalls.
+#[inline(always)]
+fn add_simd_mixed_xy<S: Simd>(
+    s: S,
+    out: &mut [f32],
+    offsets: &[f32],
+    fades: &[f32],
+    xy_rows: &[[u8; 4]],
+    cell_z: i32,
+    perm_grad: &[u8; 257],
+    terms: &CornerTerms,
+    lut_y_grads: &S::Lut16F32,
+    v_fade_x: S::F32,
+    v_fade_z: S::F32,
+    v_one: S::F32,
+    v_amp: S::F32,
+) {
+    const {
+        assert!(S::F32_LANES <= 16);
+    }
+    let n = S::F32_LANES;
+    let mut z00 = [0_u8; 16];
+    let mut z10 = [0_u8; 16];
+    let mut z01 = [0_u8; 16];
+    let mut z11 = [0_u8; 16];
+    for lane in 0..n {
+        let [r00, r10, r01, r11] = xy_rows[lane];
+        z00[lane] = (i32::from(r00).wrapping_add(cell_z) & 255) as u8;
+        z10[lane] = (i32::from(r10).wrapping_add(cell_z) & 255) as u8;
+        z01[lane] = (i32::from(r01).wrapping_add(cell_z) & 255) as u8;
+        z11[lane] = (i32::from(r11).wrapping_add(cell_z) & 255) as u8;
+    }
+
+    let dy = s.load_f32(offsets);
+    let dy1 = s.sub_f32(dy, v_one);
+    let fy = s.load_f32(fades);
+
+    // Front Z plane (`cell_z`): corners 0 and 1.
+    let mut b_idx = [0_u8; 16];
+    let mut t_idx = [0_u8; 16];
+    for lane in 0..n {
+        b_idx[lane] = perm_grad[usize::from(z00[lane])];
+        t_idx[lane] = perm_grad[usize::from(z01[lane])];
+    }
+    let (v0, v2) = mixed_corner_pair(s, &terms.dots[0], lut_y_grads, &b_idx, &t_idx, dy, dy1);
+
+    for lane in 0..n {
+        b_idx[lane] = perm_grad[usize::from(z10[lane])];
+        t_idx[lane] = perm_grad[usize::from(z11[lane])];
+    }
+    let (v1, v3) = mixed_corner_pair(s, &terms.dots[1], lut_y_grads, &b_idx, &t_idx, dy, dy1);
+    let x00 = s.lerp_f32(v_fade_x, v0, v1);
+    let x01 = s.lerp_f32(v_fade_x, v2, v3);
+    let y0 = s.lerp_f32(fy, x00, x01);
+
+    // Back Z plane (`cell_z + 1`): corners 2 and 3.
+    for lane in 0..n {
+        b_idx[lane] = perm_grad[usize::from(z00[lane]) + 1];
+        t_idx[lane] = perm_grad[usize::from(z01[lane]) + 1];
+    }
+    let (v4, v6) = mixed_corner_pair(s, &terms.dots[2], lut_y_grads, &b_idx, &t_idx, dy, dy1);
+
+    for lane in 0..n {
+        b_idx[lane] = perm_grad[usize::from(z10[lane]) + 1];
+        t_idx[lane] = perm_grad[usize::from(z11[lane]) + 1];
+    }
+    let (v5, v7) = mixed_corner_pair(s, &terms.dots[3], lut_y_grads, &b_idx, &t_idx, dy, dy1);
+    let x10 = s.lerp_f32(v_fade_x, v4, v5);
+    let x11 = s.lerp_f32(v_fade_x, v6, v7);
+    let y1 = s.lerp_f32(fy, x10, x11);
+
+    let res = s.lerp_f32(v_fade_z, y0, y1);
+    let cur = s.load_f32(out);
+    s.store_f32(out, s.add_f32(cur, s.mul_f32(v_amp, res)));
+}
+
+/// Evaluates a contiguous run (`len` = multiple of `S::F32_LANES`) of Y samples in the same
+/// cell, streaming front (`y0`) and back (`y1`) planes so AVX2 stays inside 16 YMM registers
+/// without spills.
+#[inline(always)]
+fn add_simd_same_run<S: Simd>(
+    s: S,
+    out: &mut [f32],
+    offsets: &[f32],
+    fades: &[f32],
+    xz_dots: &[f32; 8],
+    y_gradients: &[f32; 8],
+    v_fade_x: S::F32,
+    v_fade_z: S::F32,
+    v_one: S::F32,
+    v_amp: S::F32,
+) {
+    let n = S::F32_LANES;
+    let mut i = 0;
+    while i + n <= out.len() {
+        let dy = s.load_f32(&offsets[i..i + n]);
+        let dy1 = s.sub_f32(dy, v_one);
+        let fy = s.load_f32(&fades[i..i + n]);
+
+        let x00 = s.lerp_f32(
+            v_fade_x,
+            s.add_f32(
+                s.splat_f32(xz_dots[0]),
+                s.mul_f32(s.splat_f32(y_gradients[0]), dy),
+            ),
+            s.add_f32(
+                s.splat_f32(xz_dots[1]),
+                s.mul_f32(s.splat_f32(y_gradients[1]), dy),
+            ),
+        );
+        let x01 = s.lerp_f32(
+            v_fade_x,
+            s.add_f32(
+                s.splat_f32(xz_dots[2]),
+                s.mul_f32(s.splat_f32(y_gradients[2]), dy1),
+            ),
+            s.add_f32(
+                s.splat_f32(xz_dots[3]),
+                s.mul_f32(s.splat_f32(y_gradients[3]), dy1),
+            ),
+        );
+        let y0 = s.lerp_f32(fy, x00, x01);
+
+        let x10 = s.lerp_f32(
+            v_fade_x,
+            s.add_f32(
+                s.splat_f32(xz_dots[4]),
+                s.mul_f32(s.splat_f32(y_gradients[4]), dy),
+            ),
+            s.add_f32(
+                s.splat_f32(xz_dots[5]),
+                s.mul_f32(s.splat_f32(y_gradients[5]), dy),
+            ),
+        );
+        let x11 = s.lerp_f32(
+            v_fade_x,
+            s.add_f32(
+                s.splat_f32(xz_dots[6]),
+                s.mul_f32(s.splat_f32(y_gradients[6]), dy1),
+            ),
+            s.add_f32(
+                s.splat_f32(xz_dots[7]),
+                s.mul_f32(s.splat_f32(y_gradients[7]), dy1),
+            ),
+        );
+        let y1 = s.lerp_f32(fy, x10, x11);
+
+        let res = s.lerp_f32(v_fade_z, y0, y1);
+        let cur = s.load_f32(&out[i..i + n]);
+        s.store_f32(&mut out[i..i + n], s.add_f32(cur, s.mul_f32(v_amp, res)));
+        i += n;
+    }
+}
+
+/// Evaluates bottom + top corner dot products for one XZ corner using Highway's in-register
+/// 16-entry LUT. Must be an `#[inline(always)]` free function (not a closure) so `#[target_feature]`
+/// propagates cleanly with zero `vzeroupper` transitions.
+#[inline(always)]
+fn mixed_corner_pair<S: Simd>(
+    s: S,
+    dot_table: &[f32; 16],
+    lut_y_grads: &S::Lut16F32,
+    bot_idxs: &[u8; 16],
+    top_idxs: &[u8; 16],
+    dy: S::F32,
+    dy1: S::F32,
+) -> (S::F32, S::F32) {
+    let n = S::F32_LANES;
+    let lut = s.prepare_lut16_f32(dot_table);
+    let bi = &bot_idxs[..n];
+    let ti = &top_idxs[..n];
+    let v_bot = s.add_f32(
+        s.lookup_lut16_u8(&lut, bi),
+        s.mul_f32(s.lookup_lut16_u8(lut_y_grads, bi), dy),
+    );
+    let v_top = s.add_f32(
+        s.lookup_lut16_u8(&lut, ti),
+        s.mul_f32(s.lookup_lut16_u8(lut_y_grads, ti), dy1),
+    );
+    (v_bot, v_top)
+}
+
 /// Y columns up to this height keep their per-Y samples on the stack (covers
 /// full 384-block Overworld columns as well as 96-quart climate and ore volumes).
 const STACK_Y: usize = 385;
-/// X rows up to this width keep their per-X samples on the stack.
+/// Stack capacity for precomputed `(x, y)` permutation rows (`1024 × 4 B = 4 KiB`), hoisting all
+/// X columns simultaneously for standard chunks (`5 × 49 = 245`, `5 × 97 = 485`) while keeping
+/// streaming Z-outer memory order.
+const STACK_XY_PERM: usize = 1024;
+/// X and Z axes up to this width keep their per-coordinate samples on the stack.
 const STACK_X: usize = 32;
 /// Y cell changes per column from which [`CornerTerms`] are tabulated: building the
 /// table costs about as much as computing the terms for a few cells.
 const TABULATE_CHANGES: usize = 4;
 
-/// One column's corner terms by XZ corner (bit 0 X, bit 1 Z) and gradient index:
-/// the XZ dot product, computed exactly as for a single cell, and the Y gradient.
-struct CornerTerms([[[f32; 2]; 16]; 4]);
+/// One column's XZ dot products stored in SoA layout (`4 × [f32; 16]`, 64 bytes per corner)
+/// so AVX-512F / AVX2 / NEON load each corner's 16-entry LUT directly into 1–2 SIMD registers.
+struct CornerTerms {
+    dots: [[f32; 16]; 4],
+}
 
 impl CornerTerms {
+    #[inline(always)]
     fn new(dx: f32, dz: f32) -> Self {
         let dxs = [dx, dx - 1.0];
         let dzs = [dz, dz - 1.0];
-        Self(std::array::from_fn(|corner| {
-            let cx = dxs[corner & 1];
-            let cz = dzs[corner >> 1];
-            std::array::from_fn(|gradient| {
-                let [gx, gy, gz] = PERLIN_GRADIENTS[gradient];
-                [gx * cx + gz * cz, gy]
-            })
-        }))
+        Self {
+            dots: std::array::from_fn(|corner| {
+                let cx = dxs[corner & 1];
+                let cz = dzs[corner >> 1];
+                std::array::from_fn(|gradient| {
+                    let [gx, _, gz] = PERLIN_GRADIENTS[gradient];
+                    gx * cx + gz * cz
+                })
+            }),
+        }
     }
 }
 
@@ -1095,29 +2038,29 @@ fn add_four_mixed(
     let dy1 = [dy[0] - 1.0, dy[1] - 1.0, dy[2] - 1.0, dy[3] - 1.0];
     let fy = [fades[0], fades[1], fades[2], fades[3]];
     let lane_lo = |xz: usize| {
-        let table = &terms.0[xz];
-        let t0 = table[bottom[0][xz] & 15];
-        let t1 = table[bottom[1][xz] & 15];
-        let t2 = table[bottom[2][xz] & 15];
-        let t3 = table[bottom[3][xz] & 15];
+        let table = &terms.dots[xz];
+        let g0 = bottom[0][xz] & 15;
+        let g1 = bottom[1][xz] & 15;
+        let g2 = bottom[2][xz] & 15;
+        let g3 = bottom[3][xz] & 15;
         [
-            t0[0] + t0[1] * dy[0],
-            t1[0] + t1[1] * dy[1],
-            t2[0] + t2[1] * dy[2],
-            t3[0] + t3[1] * dy[3],
+            table[g0] + Y_GRADS_16[g0] * dy[0],
+            table[g1] + Y_GRADS_16[g1] * dy[1],
+            table[g2] + Y_GRADS_16[g2] * dy[2],
+            table[g3] + Y_GRADS_16[g3] * dy[3],
         ]
     };
     let lane_hi = |xz: usize| {
-        let table = &terms.0[xz];
-        let t0 = table[top[0][xz] & 15];
-        let t1 = table[top[1][xz] & 15];
-        let t2 = table[top[2][xz] & 15];
-        let t3 = table[top[3][xz] & 15];
+        let table = &terms.dots[xz];
+        let g0 = top[0][xz] & 15;
+        let g1 = top[1][xz] & 15;
+        let g2 = top[2][xz] & 15;
+        let g3 = top[3][xz] & 15;
         [
-            t0[0] + t0[1] * dy1[0],
-            t1[0] + t1[1] * dy1[1],
-            t2[0] + t2[1] * dy1[2],
-            t3[0] + t3[1] * dy1[3],
+            table[g0] + Y_GRADS_16[g0] * dy1[0],
+            table[g1] + Y_GRADS_16[g1] * dy1[1],
+            table[g2] + Y_GRADS_16[g2] * dy1[2],
+            table[g3] + Y_GRADS_16[g3] * dy1[3],
         ]
     };
     let res = lerp3_4(
@@ -1709,6 +2652,392 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Verifies that every runtime-supported ISA (`Scalar`, `Sse2`, `Sse41`, `Avx2`, `Avx512F`,
+    /// `Neon`, `Wasm128`) produces bit-for-bit identical output to `ref_add_to_volume` across
+    /// heights, edge scales, `NaN`/`-0.0`/`±∞`, `fudge`, and `needed` masks.
+    #[test]
+    fn all_supported_isas_match_reference_bit_for_bit() {
+        let isas = Isa::supported_list();
+        assert!(!isas.is_empty());
+        let scales = [
+            0.0,
+            -0.0,
+            0.015_625,
+            0.125,
+            0.25,
+            1.0,
+            -0.75,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        for seed in [0_i64, -1, 1234] {
+            let mut rng = LegacyRandom::new(seed);
+            let noise = PerlinNoise::new(&mut rng);
+            for height in [1, 3, 4, 7, 8, 9, 16, 17, 49, 64, 65] {
+                let vol = DensityVolume::new([3, height, 3], [-16, -64, 32], [4, 8, 4]).unwrap();
+                let needed: Vec<u64> = (0..9).map(|_| rng.next_long() as u64).collect();
+                for &scale in &scales {
+                    for fudge in [None, Some(0.125)] {
+                        let initial: Vec<f32> = (0..vol.size())
+                            .map(|i| [0.0, -0.0, 1.25, f32::from_bits(1)][i % 4])
+                            .collect();
+                        let mut expected = initial.clone();
+                        crate::noise::reference::ref_add_to_volume(
+                            noise.table(),
+                            &mut expected,
+                            vol,
+                            scale,
+                            scale,
+                            0.5,
+                            fudge,
+                        )
+                        .unwrap();
+                        for &isa in &isas {
+                            let mut full = initial.clone();
+                            noise
+                                .add_volume_with_isa::<true>(
+                                    &mut full, vol, scale, scale, 0.5, fudge, None, isa,
+                                )
+                                .unwrap();
+                            for (i, (exp, got)) in expected.iter().zip(&full).enumerate() {
+                                assert_eq!(
+                                    exp.to_bits(),
+                                    got.to_bits(),
+                                    "full mismatch isa={isa:?} seed={seed} h={height} scale={scale:?} fudge={fudge:?} idx={i}"
+                                );
+                            }
+                            let mut masked = initial.clone();
+                            noise
+                                .add_volume_with_isa::<true>(
+                                    &mut masked,
+                                    vol,
+                                    scale,
+                                    scale,
+                                    0.5,
+                                    fudge,
+                                    Some(&needed),
+                                    isa,
+                                )
+                                .unwrap();
+                            for (i, (exp, got)) in expected.iter().zip(&masked).enumerate() {
+                                let (col, y) = (i / height as usize, i % height as usize);
+                                let read = height > 64 || ((needed[col] >> y) & 1 == 1);
+                                if read || got.to_bits() != initial[i].to_bits() {
+                                    assert_eq!(
+                                        exp.to_bits(),
+                                        got.to_bits(),
+                                        "masked mismatch isa={isa:?} seed={seed} h={height} scale={scale:?} fudge={fudge:?} idx={i}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Exercises heap/large-volume paths (`size_x > STACK_X`, `size_z > STACK_X`,
+    /// `size_y > STACK_Y`, and `same_run` `u16` saturation at `height > 65_535`) plus poisoned
+    /// partial `xy_perm` multi-X masked columns across every supported ISA.
+    #[test]
+    fn all_supported_isas_handle_wide_tall_and_sparse_edge_cases() {
+        let isas = Isa::supported_list();
+        let noise = PerlinNoise::new(&mut LegacyRandom::new(0x1357_2468));
+
+        // 1. Wide X (> STACK_X), wide Z (> STACK_X), and tall Y (> STACK_Y).
+        for (dims, scale) in [
+            ([36, 17, 3], 0.25_f64),
+            ([3, 17, 36], 0.25_f64),
+            ([2, 400, 2], 0.125_f64),
+        ] {
+            let vol = DensityVolume::new(dims, [-13, -64, 29], [3, 2, 5]).unwrap();
+            let initial = vec![0.25_f32; vol.size()];
+            let mut expected = initial.clone();
+            crate::noise::reference::ref_add_to_volume(
+                noise.table(),
+                &mut expected,
+                vol,
+                scale,
+                scale,
+                0.5,
+                None,
+            )
+            .unwrap();
+            for &isa in &isas {
+                let mut got = initial.clone();
+                noise
+                    .add_volume_with_isa::<true>(&mut got, vol, scale, scale, 0.5, None, None, isa)
+                    .unwrap();
+                for (i, (e, g)) in expected.iter().zip(&got).enumerate() {
+                    assert_eq!(
+                        e.to_bits(),
+                        g.to_bits(),
+                        "dims={dims:?} isa={isa:?} idx={i}"
+                    );
+                }
+            }
+        }
+
+        // 2. `same_run` u16 saturation: `height = 65_600` with tiny `y_scale` so one cell spans
+        //    more than `u16::MAX` consecutive Y samples.
+        let sat_vol = DensityVolume::new([1, 65_600, 1], [3, 0, -5], [1, 1, 1]).unwrap();
+        let mut sat_expected = vec![0.0_f32; sat_vol.size()];
+        crate::noise::reference::ref_add_to_volume(
+            noise.table(),
+            &mut sat_expected,
+            sat_vol,
+            0.25,
+            1e-6,
+            0.5,
+            None,
+        )
+        .unwrap();
+        for &isa in &isas {
+            let mut sat_got = vec![0.0_f32; sat_vol.size()];
+            noise
+                .add_volume_with_isa::<true>(
+                    &mut sat_got,
+                    sat_vol,
+                    0.25,
+                    1e-6,
+                    0.5,
+                    None,
+                    None,
+                    isa,
+                )
+                .unwrap();
+            for (i, (e, g)) in sat_expected.iter().zip(&sat_got).enumerate() {
+                assert_eq!(e.to_bits(), g.to_bits(), "sat_u16 isa={isa:?} idx={i}");
+            }
+        }
+
+        // 3. Multi-X sparse masks alternating disjoint bit positions between adjacent X columns
+        //    so any stale `xy_perm` row left over from `x - 1` would corrupt unneeded/needed lanes.
+        let sparse_vol = DensityVolume::new([6, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap();
+        let [sx, sy, sz] = sparse_vol.sizes();
+        let mut needed = vec![0_u64; sx * sz];
+        for z in 0..sz {
+            for x in 0..sx {
+                needed[x + z * sx] = match x % 3 {
+                    0 => 0x0000_0000_0000_0055, // low bits only
+                    1 => 0x0001_5500_0000_0000, // high bits only
+                    _ => 0x0000_00AA_AA00_0000, // middle alternating bits
+                };
+            }
+        }
+        let initial: Vec<f32> = (0..sparse_vol.size())
+            .map(|i| [0.0, -0.0, 1.5, -2.25][i % 4])
+            .collect();
+        let mut expected = initial.clone();
+        crate::noise::reference::ref_add_to_volume(
+            noise.table(),
+            &mut expected,
+            sparse_vol,
+            0.25,
+            0.25,
+            0.5,
+            None,
+        )
+        .unwrap();
+        for &isa in &isas {
+            let mut got = initial.clone();
+            noise
+                .add_volume_with_isa::<true>(
+                    &mut got,
+                    sparse_vol,
+                    0.25,
+                    0.25,
+                    0.5,
+                    None,
+                    Some(&needed),
+                    isa,
+                )
+                .unwrap();
+            for (i, (e, g)) in expected.iter().zip(&got).enumerate() {
+                let (col, y) = (i / sy, i % sy);
+                let read = ((needed[col] >> y) & 1) == 1;
+                if read || g.to_bits() != initial[i].to_bits() {
+                    assert_eq!(
+                        e.to_bits(),
+                        g.to_bits(),
+                        "sparse stale xy isa={isa:?} idx={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run with --ignored --nocapture"]
+    fn bench_perlin_volume_local_hardware() {
+        use std::time::Instant;
+
+        let wisdom = perlin_volume_wisdom();
+        println!("=== FFTW3 CPU Wisdom ===");
+        println!("Winner: {:?} (forced={})", wisdom.winner, wisdom.forced);
+        for t in &wisdom.timings {
+            println!(
+                "  {:?}: min={} ns, median={} ns",
+                t.isa, t.min_ns, t.median_ns
+            );
+        }
+
+        let noise = PerlinNoise::new(&mut LegacyRandom::new(0x5eed_1234));
+        let mut rng = LegacyRandom::new(0xdead_beef);
+        let rand_mask = |rng: &mut LegacyRandom, cols: usize, pct: u32| -> Vec<u64> {
+            (0..cols)
+                .map(|_| {
+                    let mut m = 0_u64;
+                    for bit in 0..49 {
+                        if (rng.next_int_bound(100).unwrap() as u32) < pct {
+                            m |= 1_u64 << bit;
+                        }
+                    }
+                    m
+                })
+                .collect()
+        };
+        let cases: Vec<(&str, DensityVolume, f64, f64, Option<Vec<u64>>, usize)> = vec![
+            (
+                "full_5x49x5_lowfreq (y=0.015625)",
+                DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+                0.015_625,
+                0.015_625,
+                None,
+                4_000,
+            ),
+            (
+                "full_5x49x5_midfreq (y=0.125)",
+                DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+                0.125,
+                0.125,
+                None,
+                4_000,
+            ),
+            (
+                "full_5x49x5_highfreq (y=0.25)",
+                DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+                0.25,
+                0.25,
+                None,
+                4_000,
+            ),
+            (
+                "full_5x97x5_climate (y=0.5)",
+                DensityVolume::new([5, 97, 5], [-16, -64, 32], [4, 4, 4]).unwrap(),
+                0.5,
+                0.5,
+                None,
+                2_000,
+            ),
+            (
+                "sparse_10pct_rand_highfreq (y=0.25)",
+                DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+                0.25,
+                0.25,
+                Some(rand_mask(&mut rng, 25, 10)),
+                4_000,
+            ),
+            (
+                "sparse_25pct_rand_highfreq (y=0.25)",
+                DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+                0.25,
+                0.25,
+                Some(rand_mask(&mut rng, 25, 25)),
+                4_000,
+            ),
+            (
+                "sparse_50pct_alt_highfreq (y=0.25)",
+                DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+                0.25,
+                0.25,
+                Some(vec![0x0001_5555_5555_5555_u64; 25]),
+                4_000,
+            ),
+            (
+                "sparse_50pct_band_highfreq (y=0.25)",
+                DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+                0.25,
+                0.25,
+                Some(vec![0x0000_000F_FFFF_FC00_u64; 25]),
+                4_000,
+            ),
+            (
+                "sparse_50pct_rand_lowfreq (y=0.015625)",
+                DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+                0.015_625,
+                0.015_625,
+                Some(rand_mask(&mut rng, 25, 50)),
+                4_000,
+            ),
+            (
+                "sparse_75pct_rand_highfreq (y=0.25)",
+                DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+                0.25,
+                0.25,
+                Some(rand_mask(&mut rng, 25, 75)),
+                4_000,
+            ),
+            (
+                "sparse_50pct_z1_highfreq (5x49x1)",
+                DensityVolume::new([5, 49, 1], [-16, -64, 32], [4, 8, 4]).unwrap(),
+                0.25,
+                0.25,
+                Some(vec![0x0001_5555_5555_5555_u64; 5]),
+                8_000,
+            ),
+        ];
+
+        for (label, vol, xzs, ys, mask, iters) in &cases {
+            println!("\n--- {label} ({} samples) ---", vol.size());
+            let mut buf = vec![0.0_f32; vol.size()];
+            let mut scalar_batched_ns = 0.0_f64;
+            for isa in Isa::supported_list() {
+                for _ in 0..200 {
+                    noise
+                        .add_volume_with_isa::<true>(
+                            &mut buf,
+                            *vol,
+                            *xzs,
+                            *ys,
+                            0.5,
+                            None,
+                            mask.as_deref(),
+                            isa,
+                        )
+                        .unwrap();
+                }
+                let t0 = Instant::now();
+                for _ in 0..*iters {
+                    noise
+                        .add_volume_with_isa::<true>(
+                            &mut buf,
+                            *vol,
+                            *xzs,
+                            *ys,
+                            0.5,
+                            None,
+                            mask.as_deref(),
+                            isa,
+                        )
+                        .unwrap();
+                    std::hint::black_box(&buf[0]);
+                }
+                let ns = t0.elapsed().as_nanos() as f64 / *iters as f64;
+                if isa == Isa::Scalar {
+                    scalar_batched_ns = ns;
+                }
+                let ratio = if scalar_batched_ns > 0.0 {
+                    scalar_batched_ns / ns
+                } else {
+                    1.0
+                };
+                println!("  {isa:<8?}: {ns:8.1} ns/vol  ({ratio:.2}x vs batched-scalar)");
             }
         }
     }
