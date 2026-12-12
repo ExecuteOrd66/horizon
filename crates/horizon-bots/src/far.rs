@@ -11,7 +11,7 @@
 //! `--far-dump DIR` keeps every tile it got, to compare servers byte for byte.
 use horizon_protocol::buf::{Reader, Writer};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::Write as _,
     path::PathBuf,
     sync::Mutex,
@@ -27,6 +27,12 @@ const FALLBACK_PER_SECOND: f64 = 64.0;
 const MAX_IN_FLIGHT: usize = 64;
 /// A request with no reply after this is given up.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// `--far-follow`: the tiles within this many chunks of the bot are the ones whose wait counts.
+const RING_CHUNKS: i64 = 16;
+/// `--far-follow`: a move of more than this many blocks in one step is a jump (a /tp), not a walk.
+const JUMP_BLOCKS: i32 = 64;
+/// `--far-follow`: how long a refused tile that is still wanted waits to be asked again (the client's `RETRY`).
+const RETRY: Duration = Duration::from_secs(2);
 
 /// A far tile: `x`, `z` its first block, `stride` blocks a column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -150,6 +156,9 @@ struct State {
     at: Option<Instant>,
     started: Option<Instant>,
     finished: Option<Duration>,
+    /// When the first pass finished: `--far-follow` plans again after it, and its `seconds`
+    /// stay that first pass's, not the latest plan's.
+    first_finished: Option<Duration>,
     served: u64,
     refused: u64,
     lost: u64,
@@ -170,6 +179,169 @@ struct State {
     dump: Option<std::io::BufWriter<std::fs::File>>,
     /// A dump couldn't be created or written: it misses tiles the counts include.
     dump_failed: bool,
+    /// The plan's view and distance, for `--far-follow` to plan again.
+    detail: i32,
+    distance: u32,
+    /// `--far-follow`: set by the first [`Far::follow`].
+    follow: Option<Follow>,
+}
+
+/// A /tp (or the first plan): when it was, and the tiles within [`RING_CHUNKS`] of where it put the
+/// bot that were not served yet.
+struct Jump {
+    at: Instant,
+    remaining: HashSet<Tile>,
+    /// Until the first of them was served, and until the last.
+    first: Option<Duration>,
+    took: Option<Duration>,
+}
+
+/// What `--far-follow` keeps: a client's view of its far terrain as the player moves.
+#[derive(Default)]
+struct Follow {
+    camera: Option<[i32; 2]>,
+    /// Tiles served and still in the plan.
+    have: HashSet<Tile>,
+    /// The plan's tiles around the camera.
+    plan: HashSet<Tile>,
+    /// Tiles within [`RING_CHUNKS`] of the camera, not served, and since when they were wanted there.
+    near: HashMap<Tile, Instant>,
+    jumps: Vec<Jump>,
+    /// How long each near tile waited from being wanted there to its reply, in microseconds.
+    near_wait_us: Vec<u64>,
+    /// Tiles served that the plan did not have any more when they came.
+    wasted: u64,
+    /// When each refused tile is asked for again, if it is still wanted then.
+    retry_at: HashMap<Tile, Instant>,
+}
+
+/// The distance in blocks from `camera` to the nearest point of `tile`.
+fn gap(tile: Tile, camera: [i32; 2]) -> f64 {
+    let size = i64::from(tile.stride) * 16;
+    let d = |c: i32, lo: i32| {
+        let (c, lo) = (i64::from(c), i64::from(lo));
+        (lo - c).max(c - lo - size).max(0) as f64
+    };
+    d(camera[0], tile.x).hypot(d(camera[1], tile.z))
+}
+
+impl State {
+    /// `--far-follow`: the bot is at `camera` (blocks). Planned again when it moved a chunk, or a refused tile
+    /// is due to be asked again; the tiles it has and is waiting for are not asked for twice.
+    fn follow_to(&mut self, camera: [i32; 2], now: Instant) {
+        let f = self.follow.get_or_insert_with(Follow::default);
+        let chunk = |c: [i32; 2]| c.map(|v| v.div_euclid(16));
+        let retry = f.retry_at.values().any(|at| now >= *at);
+        if f.camera.map(chunk) == Some(chunk(camera)) && !retry {
+            return;
+        }
+        let jump = f
+            .camera
+            .is_none_or(|c| (c[0] - camera[0]).abs().max((c[1] - camera[1]).abs()) > JUMP_BLOCKS);
+        f.camera = Some(camera);
+        // Deadlines come due tile by tile; one still cooling down is not asked for again
+        // just because the bot moved (or another tile's deadline came due).
+        f.retry_at.retain(|_, at| *at > now);
+        let leaves = plan(camera, self.detail, self.distance);
+        f.plan = leaves.iter().copied().collect();
+        f.have.retain(|tile| f.plan.contains(tile));
+        let asked: HashSet<Tile> = self.waiting.values().map(|(tile, _)| *tile).collect();
+        let ring = (RING_CHUNKS * 16) as f64;
+        let mut near = HashMap::new();
+        self.todo.clear();
+        for tile in leaves {
+            if f.have.contains(&tile) {
+                continue;
+            }
+            if gap(tile, camera) <= ring {
+                near.insert(tile, f.near.get(&tile).copied().unwrap_or(now));
+            }
+            if !asked.contains(&tile) && !f.retry_at.contains_key(&tile) {
+                self.todo.push_back(tile);
+            }
+        }
+        f.near = near;
+        // Work for this plan is outstanding again: the pass is not finished until it drains
+        // (the first pass's time is kept in `first_finished` for the report).
+        if !self.todo.is_empty() || !self.waiting.is_empty() {
+            self.finished = None;
+        }
+        if jump && !f.near.is_empty() {
+            // This jump supersedes unfinished earlier ones: returning to where one of them
+            // went must not complete its ring after the fact.
+            for earlier in &mut f.jumps {
+                if earlier.took.is_none() {
+                    earlier.remaining.clear();
+                }
+            }
+            f.jumps.push(Jump {
+                at: now,
+                remaining: f.near.keys().copied().collect(),
+                first: None,
+                took: None,
+            });
+        }
+    }
+
+    /// `--far-follow`: `tile` came, served.
+    fn follow_served(&mut self, tile: Tile, now: Instant) {
+        let Some(f) = &mut self.follow else {
+            return;
+        };
+        if !f.plan.contains(&tile) {
+            f.wasted += 1;
+            return;
+        }
+        f.have.insert(tile);
+        if let Some(since) = f.near.remove(&tile) {
+            f.near_wait_us
+                .push(now.duration_since(since).as_micros() as u64);
+        }
+        for jump in &mut f.jumps {
+            if jump.remaining.remove(&tile) {
+                let since = now.duration_since(jump.at);
+                jump.first.get_or_insert(since);
+                if jump.remaining.is_empty() {
+                    jump.took = Some(since);
+                }
+            }
+        }
+    }
+
+    /// `--far-follow`: what the tiles near the bot waited, and what was wasted.
+    fn follow_report(&self) -> Option<serde_json::Value> {
+        let f = self.follow.as_ref()?;
+        let ms = |us: &[u64], q: usize| {
+            us.get((us.len() * q / 100).min(us.len().saturating_sub(1)))
+                .map(|us| *us as f64 / 1000.0)
+        };
+        let mut waits = f.near_wait_us.clone();
+        waits.sort_unstable();
+        // Each jump's time until its ring was served, in milliseconds; None when the next jump came first.
+        let rings: Vec<Option<f64>> = (f.jumps.iter())
+            .map(|j| j.took.map(|d| d.as_secs_f64() * 1000.0))
+            .collect();
+        // And until the first of its ring's tiles was.
+        let firsts: Vec<Option<f64>> = (f.jumps.iter())
+            .map(|j| j.first.map(|d| d.as_secs_f64() * 1000.0))
+            .collect();
+        let mut done: Vec<u64> = (rings.iter().flatten())
+            .map(|ms| (ms * 1000.0) as u64)
+            .collect();
+        done.sort_unstable();
+        Some(serde_json::json!({
+            "near_waits": waits.len(),
+            "near_wait_ms_p50": ms(&waits, 50),
+            "near_wait_ms_p95": ms(&waits, 95),
+            "near_wait_ms_max": waits.last().map(|us| *us as f64 / 1000.0),
+            "jumps": rings.len(),
+            "ring_ms": rings,
+            "first_ms": firsts,
+            "ring_ms_p50": ms(&done, 50),
+            "ring_ms_p95": ms(&done, 95),
+            "wasted": f.wasted,
+        }))
+    }
 }
 
 /// One bot's far terrain.
@@ -202,6 +374,8 @@ impl Far {
             in_flight: FALLBACK_IN_FLIGHT,
             per_second: FALLBACK_PER_SECOND,
         });
+        s.detail = detail;
+        s.distance = distance;
         s.in_flight = in_flight.clamp(1, offer.in_flight);
         s.per_second = offer.per_second;
         s.todo = plan(
@@ -218,6 +392,14 @@ impl Far {
                 Ok(file) => s.dump = Some(std::io::BufWriter::new(file)),
                 Err(_) => s.dump_failed = true,
             }
+        }
+    }
+
+    /// `--far-follow`: the bot is at `at` (blocks) now; the plan follows it (see [`State::follow_to`]).
+    pub fn follow(&self, at: [f64; 3]) {
+        let mut s = self.0.lock().unwrap();
+        if s.started.is_some() {
+            s.follow_to([at[0].floor() as i32, at[2].floor() as i32], Instant::now());
         }
     }
 
@@ -267,6 +449,9 @@ impl Far {
         }
         if s.todo.is_empty() && s.waiting.is_empty() && s.finished.is_none() {
             s.finished = s.started.map(|t| t.elapsed());
+            if s.first_finished.is_none() {
+                s.first_finished = s.finished;
+            }
         }
         out
     }
@@ -285,9 +470,13 @@ impl Far {
         s.bytes += data.len() as u64;
         if status != 0 {
             s.refused += 1;
+            if let Some(follow) = &mut s.follow {
+                follow.retry_at.insert(tile, Instant::now() + RETRY);
+            }
             return;
         }
         s.served += 1;
+        s.follow_served(tile, Instant::now());
         let body = &data[data.len() - r.remaining()..];
         let failed = s.dump.as_mut().is_some_and(|dump| {
             let mut head = Vec::with_capacity(16);
@@ -325,12 +514,13 @@ impl Far {
             "refused": s.refused,
             "lost": s.lost,
             "bytes": s.bytes,
-            "seconds": s.finished.map(|d| d.as_secs_f64()),
+            "seconds": s.first_finished.map(|d| d.as_secs_f64()),
             "latency_ms_p50": p(50),
             "latency_ms_p95": p(95),
             "game_delay_ms_p95": delay_p(95),
             "game_delay_ms_max": delay.last(),
             "dump_failed": s.dump_failed,
+            "follow": s.follow_report(),
         })
     }
 }
@@ -423,6 +613,154 @@ mod tests {
         let none = Far::default();
         none.start([8.0, 64.0, 8.0], 4, 256, usize::MAX, None);
         assert_eq!(none.requests().len(), 8);
+    }
+
+    /// The (id, tile) of each request payload.
+    fn asked(data: Vec<Vec<u8>>) -> Vec<(u32, Tile)> {
+        data.iter()
+            .map(|d| {
+                let mut r = Reader::new(d);
+                let id = r.varint().unwrap() as u32;
+                let tile = Tile {
+                    x: r.i32().unwrap(),
+                    z: r.i32().unwrap(),
+                    stride: r.varint().unwrap(),
+                };
+                (id, tile)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_following_bot_asks_for_the_plan_where_it_is_now_and_counts_what_it_wasted() {
+        let far = Far::default();
+        // An offer of 4 waiting and 20,000 a second: the replies here come at once.
+        far.offered(&[1, 64, 4, 0xA0, 0x9C, 0x01]);
+        far.start([8.0, 64.0, 8.0], 4, 64, 4, None);
+        far.follow([8.0, 64.0, 8.0]);
+        let mut waiting = std::collections::VecDeque::from(asked(far.requests()));
+        assert_eq!(waiting.len(), 4);
+        // Teleported 100,000 blocks away with four requests of the old plan still out.
+        far.follow([100_008.0, 64.0, 8.0]);
+        let mut first_after = None;
+        for _ in 0..5000 {
+            let Some((id, _)) = waiting.pop_front() else {
+                break;
+            };
+            let mut reply = Writer::new();
+            reply.varint(id as i32);
+            reply.u8(0);
+            far.reply(&reply.data);
+            let batch = asked(far.requests());
+            first_after = first_after.or(batch.first().map(|(_, tile)| *tile));
+            waiting.extend(batch);
+            if far.report()["follow"]["ring_ms"][1].is_number() {
+                break;
+            }
+        }
+        // The first tile asked for after the move is the one under the bot, not the old plan's next.
+        assert_eq!(
+            first_after,
+            Some(Tile {
+                x: 100_000,
+                z: 0,
+                stride: 1
+            })
+        );
+        let follow = far.report()["follow"].clone();
+        // The four old requests were answered after the move: served, and wasted.
+        assert_eq!(follow["wasted"], 4);
+        // Two rings: the first one never finished, the one after the jump did.
+        assert_eq!(follow["jumps"], 2);
+        assert!(
+            follow["ring_ms"][0].is_null() && follow["ring_ms"][1].is_number(),
+            "{follow}"
+        );
+        assert!(follow["near_waits"].as_u64().unwrap() > 0);
+    }
+
+    /// Reply served to everything waiting, asking for more as slots free, until none is left;
+    /// the tiles asked for along the way (the ones already waiting first).
+    fn serve_out(far: &Far, waiting: &mut VecDeque<(u32, Tile)>) -> Vec<Tile> {
+        let mut asked_tiles = Vec::new();
+        for _ in 0..10_000 {
+            let Some((id, tile)) = waiting.pop_front() else {
+                return asked_tiles;
+            };
+            asked_tiles.push(tile);
+            let mut reply = Writer::new();
+            reply.varint(id as i32);
+            reply.u8(0);
+            far.reply(&reply.data);
+            waiting.extend(asked(far.requests()));
+        }
+        panic!("still asking after 10,000 tiles");
+    }
+
+    #[test]
+    fn a_refused_tile_is_not_asked_again_when_the_bot_moves_within_its_retry() {
+        let far = Far::default();
+        far.offered(&[1, 64, 4, 0xA0, 0x9C, 0x01]);
+        far.start([8.0, 64.0, 8.0], 4, 64, 4, None);
+        far.follow([8.0, 64.0, 8.0]);
+        let mut waiting = VecDeque::from(asked(far.requests()));
+        let (id, refused_tile) = waiting.pop_front().unwrap();
+        let mut reply = Writer::new();
+        reply.varint(id as i32);
+        reply.u8(1);
+        far.reply(&reply.data);
+        // A chunk over, well within the refused tile's wait: the new plan is asked for at
+        // once, but the refused tile is not among them.
+        far.follow([24.0, 64.0, 8.0]);
+        let asked_tiles = serve_out(&far, &mut waiting);
+        assert!(
+            !asked_tiles.is_empty(),
+            "the new plan's tiles are asked for"
+        );
+        assert!(!asked_tiles.contains(&refused_tile), "{refused_tile:?}");
+    }
+
+    #[test]
+    fn returning_to_a_superseded_jump_does_not_complete_its_ring() {
+        let far = Far::default();
+        far.offered(&[1, 64, 4, 0xA0, 0x9C, 0x01]);
+        far.start([8.0, 64.0, 8.0], 4, 64, 4, None);
+        far.follow([8.0, 64.0, 8.0]);
+        let mut waiting = VecDeque::from(asked(far.requests()));
+        // Away before the first jump's ring completed, and that plan served out there.
+        far.follow([100_008.0, 64.0, 8.0]);
+        serve_out(&far, &mut waiting);
+        // Back where the first jump went, and its tiles served again.
+        far.follow([8.0, 64.0, 8.0]);
+        waiting.extend(asked(far.requests()));
+        serve_out(&far, &mut waiting);
+        let follow = far.report()["follow"].clone();
+        assert_eq!(follow["jumps"], 3);
+        // The first jump's ring is still unfinished (the next jump came first); the
+        // returning jump's completed.
+        assert!(
+            follow["ring_ms"][0].is_null() && follow["ring_ms"][2].is_number(),
+            "{follow}"
+        );
+    }
+
+    #[test]
+    fn a_following_bot_is_unfinished_again_once_a_new_plan_is_queued() {
+        let far = Far::default();
+        far.offered(&[1, 64, 4, 0xA0, 0x9C, 0x01]);
+        far.start([8.0, 64.0, 8.0], 4, 64, 4, None);
+        far.follow([8.0, 64.0, 8.0]);
+        let mut waiting = VecDeque::from(asked(far.requests()));
+        serve_out(&far, &mut waiting);
+        assert!(far.is_finished());
+        let seconds = far.report()["seconds"].clone();
+        far.follow([100_008.0, 64.0, 8.0]);
+        assert!(!far.is_finished());
+        waiting.extend(asked(far.requests()));
+        serve_out(&far, &mut waiting);
+        assert!(far.is_finished());
+        // The report's seconds stay the first pass's.
+        assert_eq!(far.report()["seconds"], seconds);
     }
 
     #[test]

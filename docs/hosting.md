@@ -402,6 +402,8 @@ works every 5 seconds, back to all of them. Between 45 and 50 ms it stays as it 
 once the ticks run a little longer, and the threads settle at the number the ticks can bear. A request is checked as it arrives and a tile
 leaves the moment it is sampled, neither waiting for a tick; a tile past the
 distance or over a player's limits is refused, and a client that keeps breaking the limits is disconnected.
+A player's waiting tiles are sampled nearest to where the player is now first, and one the player has left behind
+(a /tp, a new level) before a thread comes to it is refused without a sample.
 A tile is the same for every player in its level, so the server keeps the tiles it sampled in memory (up to
 32 MiB, about 4,000 tiles; the least recently asked for go first) and answers the next player who asks for one
 with it: players looking at the same land cost one sample, even when they ask while it is being sampled. Vanilla clients never hear of it. Start the server with

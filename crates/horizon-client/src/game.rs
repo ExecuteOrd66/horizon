@@ -4930,11 +4930,19 @@ impl Game<'_> {
             if self.remote.is_some() {
                 return self.with_residency_tick(Self::tick_remote);
             }
+            // No connection: a client with no level of its own to simulate.
+            // The frame loop does not tick at all here (the title screen);
+            // the authoritative ticks below are a logical server's alone
+            // (`tick_server`'s first level), never the window's.
+            return Ok(());
         }
         self.tick_first_level()
     }
-    /// What the tick runs after the local player's own update: effects, the
-    /// world's entities and blocks, and the network hub.
+    /// One level's authoritative tick: effects, the world's entities and
+    /// blocks, and the network hub. A logical server's alone (the first
+    /// level through `tick_first_level`, the rest from `tick_server`); a
+    /// connected client's copies of the window's own ticks live on the
+    /// remote path (`tick_remote_level_body`, `tick_remote_player_body`).
     fn tick_world(&mut self, running: bool) -> Result<()> {
         // Entities added since the last tick join the level before it ticks.
         span("mods_joins_flush", || self.native_joins_flush(false, 0));
@@ -4947,20 +4955,11 @@ impl Game<'_> {
         self.update_chunk_tickets();
         self.score_destroyed_entities();
         horizon_client::spans::time("tick_effects", || self.tick_effects(running));
-        // The window's own ticks: a game that is not a logical server runs them, as it always did.
-        let window = !self.is_logical_server();
-        if window {
-            self.tick_sign_editor();
-        }
         // Player.tick's ItemCooldowns.tick for the window's player (a
         // server's players count theirs down in `tick_guests`).
         self.shield_cooldown = self.shield_cooldown.saturating_sub(1);
         self.cooldowns.tick();
         horizon_client::spans::time("tick_using", || self.tick_using());
-        if window {
-            self.tick_bundle_hover();
-            horizon_client::spans::time("tick_hud", || self.tick_hud());
-        }
         // The player's digging comes in with its packets, before the level
         // ticks; ServerLevel.tick then runs the scheduled and random block
         // ticks before any entity, so what they drop or spawn (dispensed
@@ -5086,9 +5085,6 @@ impl Game<'_> {
             log.extend(held);
         }
         span("tick_friends", || self.tick_friends());
-        if window {
-            horizon_client::spans::time("tick_hand", || self.tick_hand());
-        }
         horizon_client::spans::time("tick_sleep", || self.tick_sleep());
         span("sleep_status", || self.announce_sleep_status());
         span("sleep_status", || self.free_left_beds());
@@ -5116,83 +5112,25 @@ impl Game<'_> {
             horizon_client::spans::time("tick_sculk_blocks", || self.tick_sculk_blocks())?;
         }
         if running {
-            if window {
-                // ClientLevel.tickBlockEntities (not while paused or frozen):
-                // chest lids, books, shulker boxes, bells, conduits, heads.
-                horizon_client::spans::time("tick_block_entity_anims", || {
-                    self.tick_block_entity_anims()
-                });
-            } else {
-                // The bells' and conduits' server tickers (not while paused or frozen).
-                horizon_client::spans::time("tick_block_entity_servers", || {
-                    self.tick_block_entity_servers()
-                });
-            }
+            // The bells' and conduits' server tickers (not while paused or frozen).
+            // The client copies' anims tick on the remote path instead.
+            horizon_client::spans::time("tick_block_entity_servers", || {
+                self.tick_block_entity_servers()
+            });
             // A conduit's hurt teleports an enderman now (`Enderman.hurtServer`).
             span("settle_hurt_teleports", || self.settle_hurt_teleports())?;
             horizon_client::spans::time("tick_particles", || self.tick_particles());
-            if window {
-                span("tick_client_ambient", || self.tick_client_ambient());
-            }
         }
         // ServerLevel.tick's `entityManager.tick()`, frozen or not, after every
         // block entity ticker (the bells, conduits and gateways above too): the
         // chunks loaded before this pass have their entities loaded from the next.
         self.world.entities_pending.clear();
-        if window {
-            span("tick_frame_visuals", || self.tick_frame_visuals(running));
-        }
         if running {
             // MinecraftServer.tickServer: GameTestTicker.SINGLETON.tick().
             span("tick_game_tests", || self.tick_game_tests());
         }
         // ServerBossEvent broadcasts, after this level's entities have ticked.
         span("publish_boss_bars", || self.publish_boss_bars());
-        // Minecraft.handleKeybinds: held use repeats only while no item is in
-        // use (a raised shield or a drawn bow places and uses nothing).
-        // A native mod may inspect or replace the held buttons and the use
-        // delay before the repeat is decided (`client_click_input`).
-        let mut use_down = self.right;
-        if window
-            && self.screen == Screen::Playing
-            && self.title.is_none()
-            && self.sleeping.is_none()
-        {
-            let vanilla = mod_api::ClickInput {
-                miss_time: self.clicks.miss_time,
-                right_click_delay: self.clicks.right_click_delay,
-                use_delay: self.use_delay,
-                attack_clicks: 0,
-                use_clicks: 0,
-                attack_down: self.left,
-                use_down,
-            };
-            let mut input = None;
-            self.native_client_click_input(mod_api::__private::ClientClickInputCall {
-                held_repeat: true,
-                vanilla,
-                input: &mut input,
-            });
-            if let Some(input) = input {
-                use_down = input.use_down;
-                let (miss_time, use_delay, right_click_delay) =
-                    resolve_click_delays(vanilla, input);
-                self.clicks.miss_time = miss_time;
-                self.use_delay = use_delay;
-                self.clicks.right_click_delay = right_click_delay;
-            }
-        }
-        if window
-            && use_down
-            && self.use_delay == 0
-            && self.using.is_none()
-            && self.screen == Screen::Playing
-            && !self.dialog_open()
-            && self.sleeping.is_none()
-        {
-            self.use_with_hand()?;
-            self.use_delay = 4;
-        }
         if running {
             horizon_client::spans::time("lan_note_joined", || self.lan_note_joined());
         }
@@ -12508,6 +12446,7 @@ pub(crate) fn run_with(
     // shared resources.
     let cache_dir = std::env::current_dir()?.join(".horizon-cache");
     horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
+    horizon_client::hud::decode_cache::set_cache_dir(&cache_dir);
     Behaviours::set_cache_dir(cache_dir);
     if !synchronous_startup(&options) {
         return run_loading(options, early_settings, vanilla_root, None, started);
