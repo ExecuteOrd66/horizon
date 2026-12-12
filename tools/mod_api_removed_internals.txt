@@ -198,3 +198,4 @@ horizon_world::item_defaults::Prototypes  #21894
 horizon_client::game::vehicle_teleport::Game<'_>::cart_dismount_point  #22050
 horizon_client::game::vehicle_teleport::Game<'_>::horse_dismount_mobs  #22050
 horizon_client::game::vehicle_teleport::Game<'_>::horse_dismount_point  #22050
+horizon_client::game::names::Game<'_>::styled_name_tag_quads  kind=method  #22037
