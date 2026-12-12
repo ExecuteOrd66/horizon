@@ -117,7 +117,19 @@ impl SaveDir {
             let mut buffer: std::collections::VecDeque<WriteBatch> =
                 std::collections::VecDeque::new();
             const MAX_BATCH_CHUNKS: usize = 64;
-            while let Some((kind, mut batch)) = buffer.pop_front().or_else(|| receive.recv().ok()) {
+            loop {
+                // A writer can sleep for the rest of a server's empty spell. Collect
+                // its heap when asked, after dropping the last batch and its locks.
+                horizon_threads::release_if_asked();
+                let (kind, mut batch) = if let Some(next) = buffer.pop_front() {
+                    next
+                } else {
+                    match receive.recv_timeout(horizon_threads::RELEASE_POLL) {
+                        Ok(next) => next,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                };
                 let mut batch_count = 1;
                 while batch.len() < MAX_BATCH_CHUNKS
                     && let Ok(next) = receive.try_recv()
