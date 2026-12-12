@@ -52,6 +52,13 @@ impl Stream {
             Self::Tcp(s) => s.set_read_timeout(timeout),
         }
     }
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_nonblocking(nonblocking),
+            Self::Tcp(s) => s.set_nonblocking(nonblocking),
+        }
+    }
 }
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -137,10 +144,22 @@ fn same_token(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// One command line from a client, with the channel for its JSON reply.
+/// One command line from a client, with the channel for its JSON reply and a cancellation flag
+/// set when the client disconnects before the reply is sent.
 pub struct Request {
     pub line: String,
     pub reply: mpsc::Sender<String>,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl Request {
+    pub fn new(line: String, reply: mpsc::Sender<String>) -> Self {
+        Self {
+            line,
+            reply,
+            cancelled: Arc::default(),
+        }
+    }
 }
 
 pub struct Server {
@@ -678,11 +697,62 @@ impl Drop for Server {
 /// `player-import` carries a whole player, a few hundred kilobytes at most).
 const MAX_LINE: u64 = 16 << 20;
 
+/// How often `serve` checks whether a client waiting on a slow command (`bench`, `fly`) closed
+/// its connection.
+const DISCONNECT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A connection's input: what `peer_closed` took off the socket to look past it, then the
+/// socket.
+struct Input {
+    taken: Vec<u8>,
+    stream: Stream,
+}
+
+impl Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.taken.is_empty() {
+            return self.stream.read(buf);
+        }
+        let n = buf.len().min(self.taken.len());
+        buf[..n].copy_from_slice(&self.taken[..n]);
+        self.taken.drain(..n);
+        Ok(n)
+    }
+}
+
+/// Whether the client has closed the connection. What it sent after the command (a blank
+/// line, the next commands) is read off the socket to see whether the close comes after it,
+/// and kept for the commands that follow.
+fn peer_closed(reader: &mut BufReader<Input>) -> bool {
+    let input = reader.get_mut();
+    if input.stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut chunk = [0; 4096];
+    let closed = loop {
+        if input.taken.len() as u64 > MAX_LINE {
+            break false;
+        }
+        match input.stream.read(&mut chunk) {
+            Ok(0) => break true,
+            Ok(n) => input.taken.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break false,
+            Err(_) => break true,
+        }
+    };
+    let _ = input.stream.set_nonblocking(false);
+    closed
+}
+
 fn serve(stream: Stream, sender: &mpsc::Sender<Request>) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(Input {
+        taken: Vec::new(),
+        stream,
+    });
     loop {
         let mut bytes = Vec::new();
         match (&mut reader)
@@ -704,13 +774,34 @@ fn serve(stream: Stream, sender: &mpsc::Sender<Request>) {
             continue;
         }
         let (reply, response) = mpsc::channel();
-        if sender.send(Request { line, reply }).is_err() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if sender
+            .send(Request {
+                line,
+                reply,
+                cancelled: cancelled.clone(),
+            })
+            .is_err()
+        {
             return;
         }
-        // The game dropping the reply sender means it exited mid-command.
-        let text = response
-            .recv()
-            .unwrap_or_else(|_| r#"{"error":"game exited"}"#.to_owned());
+        // The game dropping the reply sender means it exited mid-command; the client closing
+        // its connection cancels any long-running request (`bench`, `fly`) so it never blocks
+        // later callers.
+        let text = loop {
+            match response.recv_timeout(DISCONNECT_POLL) {
+                Ok(text) => break text,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break r#"{"error":"game exited"}"#.to_owned();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if peer_closed(&mut reader) {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+        };
         if writeln!(writer, "{text}").is_err() {
             return;
         }
@@ -1121,6 +1212,91 @@ mod tests {
         assert_ne!(random_token(), random_token());
         assert_eq!(random_token().len(), 32);
         assert!(same_token("abc", "abc") && !same_token("abc", "abd") && !same_token("a", "ab"));
+    }
+
+    #[test]
+    fn client_disconnect_marks_pending_request_cancelled() {
+        use std::time::Duration;
+        let path =
+            std::env::temp_dir().join(format!("horizon-ctl-cancel-{}.json", std::process::id()));
+        let server = Server::start(&path).unwrap();
+
+        // A connected client stays uncancelled across multiple disconnect polls and gets its reply.
+        let mut live = connect(&path).unwrap();
+        writeln!(live, "bench 30").unwrap();
+        let req_live = loop {
+            if let Some(req) = server.try_recv() {
+                break req;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        thread::sleep(DISCONNECT_POLL * 2);
+        assert!(!req_live.cancelled.load(Ordering::Relaxed));
+        req_live.reply.send(r#"{"ok":true}"#.to_owned()).unwrap();
+        let mut reply = String::new();
+        BufReader::new(live).read_line(&mut reply).unwrap();
+        assert_eq!(reply.trim(), r#"{"ok":true}"#);
+
+        // A client that disconnects mid-request flips `cancelled` automatically.
+        let mut dropped = connect(&path).unwrap();
+        writeln!(dropped, "bench 30").unwrap();
+        let req_dropped = loop {
+            if let Some(req) = server.try_recv() {
+                break req;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!req_dropped.cancelled.load(Ordering::Relaxed));
+        drop(dropped);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !req_dropped.cancelled.load(Ordering::Relaxed) {
+            assert!(
+                Instant::now() < deadline,
+                "disconnected client request was not marked cancelled"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // So does one that sent more after the command (a blank line) before it closed.
+        let mut trailing = connect(&path).unwrap();
+        write!(trailing, "bench 30\n\n").unwrap();
+        let req_trailing = loop {
+            if let Some(req) = server.try_recv() {
+                break req;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        drop(trailing);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !req_trailing.cancelled.load(Ordering::Relaxed) {
+            assert!(
+                Instant::now() < deadline,
+                "a client that closed after trailing input was not marked cancelled"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // A live client's next command, sent while the first runs, still arrives after it.
+        let mut piped = connect(&path).unwrap();
+        write!(piped, "bench 30\nstatus\n").unwrap();
+        let first = loop {
+            if let Some(req) = server.try_recv() {
+                break req;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        thread::sleep(DISCONNECT_POLL * 2);
+        assert!(!first.cancelled.load(Ordering::Relaxed));
+        first.reply.send(r#"{"ok":true}"#.to_owned()).unwrap();
+        let second = loop {
+            if let Some(req) = server.try_recv() {
+                break req;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(second.line, "status");
+        drop(piped);
+        drop(server);
     }
 
     #[test]
