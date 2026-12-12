@@ -6,6 +6,7 @@ use super::{Game, Hit, InteractTarget};
 use horizon_assets::{
     bake::bake_model, item_model::OwnerState, model::CuboidModel, resolve::ModelLibrary,
 };
+use horizon_client::gfx::native_entity::EntityKind;
 use horizon_client::{entities::ItemFrame, items::ItemStack, mesher::Vertex};
 use horizon_core::{
     geometry::{Aabb, Vec3},
@@ -417,6 +418,15 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64)> = None;
         for (i, f) in self.item_frames.iter().enumerate() {
+            let mut canceled = false;
+            self.native_client_targeting(
+                if f.glow { "glow_item_frame" } else { "item_frame" },
+                f.id as i32,
+                &mut canceled,
+            );
+            if canceled {
+                continue;
+            }
             let (lo, hi) = f.bounds();
             let (mut t0, mut t1) = (0.0f64, reach);
             let mut hit = true;
@@ -1080,6 +1090,8 @@ impl Game<'_> {
                 let entity_start = out.len();
                 self.mark_entity(entity_start, item.kind);
                 self.mark_motion(entity_start, Self::MOTION_FRAME_ITEM | u64::from(item.id));
+                self.mark_material(entity_start, &stack.item, EntityKind::Item);
+                let posed = self.posed_vertices();
                 let light = horizon_client::block_entity_render::vertex_light(item.light);
                 let mut dynamic_state: Option<horizon_client::item_render::ItemRenderState> = None;
                 let (state, hdr) = if item.owner.is_none()
@@ -1114,6 +1126,7 @@ impl Game<'_> {
                 if item.cull {
                     self.cull_skinned(out, entity_start, skinned);
                 }
+                self.lit_item(entity_start..out.len(), posed);
                 if let Some(owned) = dynamic_state {
                     scratch_layers = owned.layers;
                 }

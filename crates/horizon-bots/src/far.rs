@@ -1,9 +1,14 @@
 //! `--far D`: a bot asks the server for its far terrain (`horizon:lod`,
 //! crates/horizon-client/src/lod_net.rs) as a Horizon client with LOD Distance
 //! D does: the tiles of a far-terrain plan around where it stands, nearest
-//! first, within the server's limits (8 waiting, 64 a second). It makes one
-//! pass of the plan and says how long it took; `--far-dump DIR` keeps every
-//! tile it got, to compare servers byte for byte.
+//! first, within the limits the server's offer gives (read in configuration:
+//! requests waiting at once and tiles a second; a server that makes no offer
+//! gets what it offered before the offer was raised, 8 and 64; `--far-inflight`
+//! asks for fewer waiting). It sends a request on the tick and again as soon as
+//! a reply makes room, as the client's samplers do. It makes one pass of the
+//! plan and says how long it took and the round trips' median and 95th
+//! percentile (one waiting at a time: the time of one tile on an idle server);
+//! `--far-dump DIR` keeps every tile it got, to compare servers byte for byte.
 use horizon_protocol::buf::{Reader, Writer};
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,9 +19,12 @@ use std::{
 };
 
 pub const CHANNEL: &str = "horizon:lod";
-/// `lod_net::IN_FLIGHT` and `PER_SECOND`.
-const IN_FLIGHT: usize = 8;
-const PER_SECOND: f64 = 64.0;
+/// The limits of a server whose offer the bot didn't read: what servers offered
+/// before the offer was raised (`lod_net::IN_FLIGHT` and `PER_SECOND` were these).
+const FALLBACK_IN_FLIGHT: usize = 8;
+const FALLBACK_PER_SECOND: f64 = 64.0;
+/// The most waiting an offer may say (`lod_net::Offer::decode` caps it).
+const MAX_IN_FLIGHT: usize = 64;
 /// A request with no reply after this is given up.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -74,6 +82,28 @@ pub fn plan(camera: [i32; 2], detail: i32, distance: u32) -> Vec<Tile> {
     leaves.into_iter().map(|(_, tile)| tile).collect()
 }
 
+/// A server's offer (`lod_net::Offer`): its limits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Offer {
+    pub in_flight: usize,
+    pub per_second: f64,
+}
+impl Offer {
+    /// The offer in the `horizon:lod` payload a server sends while configuring:
+    /// version 1, the distance, the requests waiting, the tiles a second (each a
+    /// varint). None for another version or a payload that isn't one.
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(data);
+        let mut next = || r.varint().ok().and_then(|v| u32::try_from(v).ok());
+        let (version, distance, in_flight, per_second) = (next()?, next()?, next()?, next()?);
+        (version == 1 && r.remaining() == 0 && distance > 0 && in_flight > 0 && per_second > 0)
+            .then_some(Self {
+                in_flight: (in_flight as usize).min(MAX_IN_FLIGHT),
+                per_second: f64::from(per_second),
+            })
+    }
+}
+
 /// A request's payload (`lod_net::Request::encode`).
 fn request(id: u32, tile: Tile) -> Vec<u8> {
     let mut w = Writer::new();
@@ -83,6 +113,31 @@ fn request(id: u32, tile: Tile) -> Vec<u8> {
     w.varint(tile.stride);
     w.bool(false);
     w.data
+}
+
+impl State {
+    /// How much later than the least late of them each time packet came, in
+    /// milliseconds, sorted: arrivals against an even spacing (the whole
+    /// span's mean). This is only the relative variation between arrivals,
+    /// not time spent behind far terrain: with fewer than three arrivals an
+    /// uneven spacing fits exactly, as an even one would, so none is fit.
+    fn game_delay_ms(&self) -> Vec<f64> {
+        if self.time_at.len() < 3 {
+            return Vec::new();
+        }
+        let [first, .., last] = self.time_at[..] else {
+            return Vec::new();
+        };
+        let n = self.time_at.len() - 1;
+        let period = last.duration_since(first).as_secs_f64() / n as f64;
+        let late: Vec<f64> = (self.time_at.iter().enumerate())
+            .map(|(i, at)| at.duration_since(first).as_secs_f64() - i as f64 * period)
+            .collect();
+        let least = late.iter().copied().fold(f64::INFINITY, f64::min);
+        let mut late: Vec<f64> = late.iter().map(|l| (l - least) * 1000.0).collect();
+        late.sort_by(f64::total_cmp);
+        late
+    }
 }
 
 #[derive(Default)]
@@ -100,7 +155,18 @@ struct State {
     lost: u64,
     bytes: u64,
     planned: usize,
-    latency_ms: Vec<u64>,
+    /// Round trips in microseconds.
+    latency_us: Vec<u64>,
+    /// When the server's periodic time packets (one a second, whatever the
+    /// traffic) came in while far terrain was asked: their relative arrival
+    /// variation (`State::game_delay_ms`).
+    time_at: Vec<Instant>,
+    /// Requests waiting at once at most: the offer's, or fewer.
+    in_flight: usize,
+    /// The server's offer, once heard.
+    offer: Option<Offer>,
+    /// Tiles a second at most, and the bucket's size: the offer's.
+    per_second: f64,
     dump: Option<std::io::BufWriter<std::fs::File>>,
     /// A dump couldn't be created or written: it misses tiles the counts include.
     dump_failed: bool,
@@ -111,12 +177,33 @@ struct State {
 pub struct Far(Mutex<State>);
 
 impl Far {
-    /// Plan the tiles around `at` (blocks), once.
-    pub fn start(&self, at: [f64; 3], detail: i32, distance: u32, dump: Option<PathBuf>) {
+    /// The server's offer, as its payload came in configuration.
+    pub fn offered(&self, data: &[u8]) {
+        if let Some(offer) = Offer::decode(data) {
+            self.0.lock().unwrap().offer = Some(offer);
+        }
+    }
+
+    /// Plan the tiles around `at` (blocks), once. `in_flight` asks for no more
+    /// waiting than that, within the offer.
+    pub fn start(
+        &self,
+        at: [f64; 3],
+        detail: i32,
+        distance: u32,
+        in_flight: usize,
+        dump: Option<PathBuf>,
+    ) {
         let mut s = self.0.lock().unwrap();
         if s.started.is_some() {
             return;
         }
+        let offer = s.offer.unwrap_or(Offer {
+            in_flight: FALLBACK_IN_FLIGHT,
+            per_second: FALLBACK_PER_SECOND,
+        });
+        s.in_flight = in_flight.clamp(1, offer.in_flight);
+        s.per_second = offer.per_second;
         s.todo = plan(
             [at[0].floor() as i32, at[2].floor() as i32],
             detail,
@@ -125,12 +212,22 @@ impl Far {
         .into();
         s.planned = s.todo.len();
         s.started = Some(Instant::now());
-        s.tokens = PER_SECOND;
+        s.tokens = s.per_second;
         if let Some(path) = dump {
             match std::fs::File::create(path) {
                 Ok(file) => s.dump = Some(std::io::BufWriter::new(file)),
                 Err(_) => s.dump_failed = true,
             }
+        }
+    }
+
+    /// A periodic time packet of the game (the server sends one every second)
+    /// came in: its arrival during the pass, for the relative variation of
+    /// `State::game_delay_ms`.
+    pub fn time_packet(&self) {
+        let mut s = self.0.lock().unwrap();
+        if s.started.is_some() && s.finished.is_none() {
+            s.time_at.push(Instant::now());
         }
     }
 
@@ -147,7 +244,7 @@ impl Far {
             return Vec::new();
         }
         let elapsed = s.at.map_or(0.0, |at| now.duration_since(at).as_secs_f64());
-        s.tokens = (s.tokens + elapsed * PER_SECOND).min(PER_SECOND);
+        s.tokens = (s.tokens + elapsed * s.per_second).min(s.per_second);
         s.at = Some(now);
         let late: Vec<u32> = (s.waiting.iter())
             .filter(|(_, (_, sent))| now.duration_since(*sent) > TIMEOUT)
@@ -158,7 +255,7 @@ impl Far {
             s.lost += 1;
         }
         let mut out = Vec::new();
-        while s.waiting.len() < IN_FLIGHT && s.tokens >= 1.0 {
+        while s.waiting.len() < s.in_flight && s.tokens >= 1.0 {
             let Some(tile) = s.todo.pop_front() else {
                 break;
             };
@@ -184,7 +281,7 @@ impl Far {
         let Some((tile, sent)) = s.waiting.remove(&(id as u32)) else {
             return;
         };
-        s.latency_ms.push(sent.elapsed().as_millis() as u64);
+        s.latency_us.push(sent.elapsed().as_micros() as u64);
         s.bytes += data.len() as u64;
         if status != 0 {
             s.refused += 1;
@@ -212,12 +309,16 @@ impl Far {
         {
             s.dump_failed = true;
         }
-        s.latency_ms.sort_unstable();
+        s.latency_us.sort_unstable();
+        // Milliseconds, to a microsecond.
         let p = |q: usize| {
-            s.latency_ms
-                .get((s.latency_ms.len() * q / 100).min(s.latency_ms.len().saturating_sub(1)))
-                .copied()
+            s.latency_us
+                .get((s.latency_us.len() * q / 100).min(s.latency_us.len().saturating_sub(1)))
+                .map(|us| *us as f64 / 1000.0)
         };
+        let delay = s.game_delay_ms();
+        let delay_p =
+            |q: usize| delay.get((delay.len() * q / 100).min(delay.len().saturating_sub(1)));
         serde_json::json!({
             "planned": s.planned,
             "served": s.served,
@@ -227,6 +328,8 @@ impl Far {
             "seconds": s.finished.map(|d| d.as_secs_f64()),
             "latency_ms_p50": p(50),
             "latency_ms_p95": p(95),
+            "game_delay_ms_p95": delay_p(95),
+            "game_delay_ms_max": delay.last(),
             "dump_failed": s.dump_failed,
         })
     }
@@ -290,10 +393,61 @@ mod tests {
     }
 
     #[test]
+    fn the_bot_keeps_to_the_limits_the_server_offered() {
+        // The offer's payload as `lod_net::Offer::encode` writes it: version 1,
+        // a distance of 256, 32 waiting, 256 a second (one byte per varint,
+        // except the 2-byte varints of 256 each).
+        let offer = [1, 0x80, 0x02, 32, 0x80, 0x02];
+        assert_eq!(
+            Offer::decode(&offer),
+            Some(Offer {
+                in_flight: 32,
+                per_second: 256.0
+            })
+        );
+        // Another version, trailing bytes or a zero limit is no offer.
+        assert_eq!(Offer::decode(&[2, 64, 8, 64]), None);
+        assert_eq!(Offer::decode(&[1, 64, 8, 64, 0]), None);
+        assert_eq!(Offer::decode(&[1, 64, 0, 64]), None);
+        let far = Far::default();
+        far.offered(&offer);
+        far.start([8.0, 64.0, 8.0], 4, 256, usize::MAX, None);
+        // Every slot the offer gives is asked at once, no more (the first second's
+        // tokens are plenty); a bot asking for fewer keeps to that.
+        assert_eq!(far.requests().len(), 32);
+        let fewer = Far::default();
+        fewer.offered(&offer);
+        fewer.start([8.0, 64.0, 8.0], 4, 256, 3, None);
+        assert_eq!(fewer.requests().len(), 3);
+        // A server that offered nothing gets what servers offered before.
+        let none = Far::default();
+        none.start([8.0, 64.0, 8.0], 4, 256, usize::MAX, None);
+        assert_eq!(none.requests().len(), 8);
+    }
+
+    #[test]
+    fn fewer_than_three_time_packets_report_no_relative_variation() {
+        // Two arrivals fit an even spacing exactly whatever the gap, so they
+        // say nothing: the report's delay fields are null, not 0.0.
+        let mut state = State::default();
+        let at = Instant::now();
+        state.time_at = vec![at, at + Duration::from_millis(1400)];
+        assert!(state.game_delay_ms().is_empty());
+        state.time_at.push(at + Duration::from_millis(2800));
+        assert_eq!(state.game_delay_ms().len(), 3);
+    }
+
+    #[test]
     fn a_dump_that_cannot_be_written_is_reported_and_the_counts_stay() {
         let far = Far::default();
         // A directory can't be created as a file, on every system.
-        far.start([8.0, 64.0, 8.0], 4, 8, Some(std::env::temp_dir()));
+        far.start(
+            [8.0, 64.0, 8.0],
+            4,
+            8,
+            FALLBACK_IN_FLIGHT,
+            Some(std::env::temp_dir()),
+        );
         assert!(!far.requests().is_empty());
         // Request 0 served (status 0), with a three-byte body.
         far.reply(&[0, 0, 1, 2, 3]);

@@ -915,9 +915,6 @@ impl Game<'_> {
             S::CustomPayload(p) if p.channel == horizon_client::perf_net::CHANNEL => {
                 self.guest_perf(conn, &p.data)
             }
-            S::CustomPayload(p) if p.channel == horizon_client::lod_net::CHANNEL => {
-                self.guest_far_terrain(conn, &p.data)
-            }
             S::ChatCommandSigned(p) => self.guest_signed_command(conn, p),
             // ServerCommonPacketListenerImpl.handleCustomClickAction: the server only logs
             // the click, so a mod's cancel leaves nothing else to skip.
@@ -1365,11 +1362,11 @@ impl Game<'_> {
             .guests
             .iter()
             .find(|g| g.placed && g.conn != own && g.uuid == uuid)
-            .map(|g| (g.position, g.yaw, g.pitch, Dim::from_id(&g.dimension)));
+            .map(|g| (g.position, g.yaw, g.pitch, Dim::from_name(g.dimension)));
         let Some((at, yaw, pitch, dim)) = target else {
             return;
         };
-        if Dim::from_id(&host.hub.guests[gi].dimension) != dim {
+        if Dim::from_name(host.hub.guests[gi].dimension) != dim {
             if !self.server_player_travel_allowed(
                 own,
                 dim,
@@ -1389,7 +1386,7 @@ impl Game<'_> {
         }
         let (uuid, name, from, dimension) = {
             let g = &host.hub.guests[gi];
-            (g.uuid, g.name.clone(), g.position, g.dimension.clone())
+            (g.uuid, g.name.clone(), g.position, g.dimension)
         };
         host.hub.guests.update(gi, |g| {
             (g.yaw, g.pitch) = (yaw, pitch);

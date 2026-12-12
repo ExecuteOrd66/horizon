@@ -439,6 +439,7 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
     use Species as S;
     let s = m.species();
     let mut e = LootEntity::new(&m.kind.id);
+    e.position = Some([m.position.x, m.position.y, m.position.z]);
     e.on_fire = m.fire_ticks > 0 && !m.kind.flags.fire_immune;
     e.baby = m.is_baby();
     e.vehicle = vehicle.map(Box::new);

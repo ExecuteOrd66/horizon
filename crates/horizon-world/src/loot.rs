@@ -225,14 +225,22 @@ pub struct LootPlace {
     pub light: Option<i32>,
     /// `Level.canSeeSky` at [`Self::origin`]: sky light 15 there.
     pub can_see_sky: Option<bool>,
-    /// `Level.getFluidState` at [`Self::origin`]: `minecraft:water` or
-    /// `minecraft:lava`; `None` is the empty fluid.
+    /// `Level.getFluidState` at [`Self::origin`]: `minecraft:water`,
+    /// `minecraft:lava`, or `minecraft:empty` when the level was read and
+    /// holds no fluid there. None when no level was read, so a `fluid`
+    /// predicate fails there (`FluidPredicate` fails unloaded), as the
+    /// other captured facts do.
     pub fluid: Option<String>,
     /// `StructureManager.getStructureAt` / `getStructureWithPieceAt` at
     /// [`Self::origin`]: the structures whose start box reaches the position,
     /// each with whether a piece of it covers the position too. None when the
     /// place had no level to ask, so a `structures` predicate fails there.
     pub structures: Option<Vec<LootStructure>>,
+    /// `CampfireBlock.isSmokeyPos` at [`Self::origin`]'s block: a lit
+    /// campfire up to five blocks below, unless a block whose collision
+    /// crosses the smoke's post comes first. None when the place had no
+    /// loaded level to ask, so a `smokey` predicate fails there.
+    pub smokey: Option<bool>,
 }
 
 /// One structure whose start box reaches a loot roll's origin, as
@@ -453,6 +461,10 @@ pub struct LootEntity {
     /// Worn and held items by `EquipmentSlot` name (mainhand, offhand,
     /// feet, legs, chest, head, body, saddle).
     pub equipment: Vec<(String, LootStack)>,
+    /// The entity's position (`Entity.getX/getY/getZ`): what a `location`
+    /// or `distance` sub-predicate reads. None when the capture site held
+    /// no position, so those sub-predicates fail closed there.
+    pub position: Option<[f64; 3]>,
 }
 impl LootEntity {
     pub fn new(kind: &str) -> Self {
@@ -1567,7 +1579,13 @@ pub fn evaluate_location_check(
         if !fluid["state"].is_null() {
             return false;
         }
-        let have = place.fluid.as_deref().unwrap_or("minecraft:empty");
+        // `FluidPredicate.matches` fails where the level is not loaded:
+        // an uncaptured fluid is not the empty fluid, and only a captured
+        // empty (`minecraft:empty` read at this block) matches an empty
+        // fluids set.
+        let Some(have) = place.fluid.as_deref() else {
+            return false;
+        };
         let fluids = &fluid["fluids"];
         if !fluids.is_null() && !holder_set("fluid", fluids).iter().any(|f| f == have) {
             return false;
@@ -1584,10 +1602,19 @@ pub fn evaluate_location_check(
             return false;
         }
     }
-    // `CampfireBlock.isSmokeyPos` needs the block's collision shape and
-    // a campfire tag read from the level; the place captures neither.
-    if predicate.get("smokey").is_some_and(|s| !s.is_null()) {
-        return false;
+    // `CampfireBlock.isSmokeyPos`: the place captured the answer at the
+    // origin's block (a lit campfire up to five blocks below, unless a
+    // block whose collision crosses the smoke's post comes first).
+    if let Some(want) = predicate.get("smokey").filter(|s| !s.is_null()) {
+        let Some(place) = origin_only else {
+            return false;
+        };
+        let Some(want) = want.as_bool() else {
+            return false;
+        };
+        if place.smokey != Some(want) {
+            return false;
+        }
     }
     if let Some(structures) = predicate.get("structures").filter(|s| !s.is_null()) {
         // `LocationPredicate.structures`: `getStructureWithPieceAt` finds
@@ -1761,9 +1788,12 @@ impl<R: RandomSource> Context<'_, R> {
             }
         }
     }
-    /// EntityPredicate.matches (false without an entity).
+    /// EntityPredicate.matches (false without an entity): vanilla's
+    /// `LootItemEntityPropertyCondition.test` passes the roll's level and
+    /// ORIGIN, which the captured place carries.
     fn entity_matches(&self, p: &Value, e: Option<&LootEntity>) -> bool {
-        self.data.entity_matches(p, e)
+        let place = current_native_loot_place();
+        self.data.entity_matches_at(p, e, place.as_deref())
     }
 
     /// `LocationCheck.test` / `LocationPredicate.matches`: the predicate at
@@ -4317,8 +4347,10 @@ mod location_check_fields_tests {
         assert!(drops(&exact, p));
     }
 
-    /// `FluidPredicate.fluids` is a HolderSet of the captured fluid; the
-    /// empty fluid is any fluids-free predicate.
+    /// `FluidPredicate.fluids` is a HolderSet of the captured fluid. A
+    /// captured empty fluid is loaded and matches an empty fluids set (or
+    /// a fluids-free predicate); an uncaptured fluid fails either, as
+    /// `FluidPredicate.matches` fails where the level is not loaded.
     #[test]
     fn fluid_reads_the_captured_fluid() {
         let data = table(
@@ -4332,8 +4364,21 @@ mod location_check_fields_tests {
         assert!(!drops(&data, p.clone()));
 
         let any = table("fluid_any", r#""predicate":{"fluid":{}}"#);
-        p.fluid = None;
+        p.fluid = Some("minecraft:empty".to_owned());
         assert!(drops(&any, p.clone()));
+        p.fluid = None;
+        assert!(!drops(&any, p.clone()));
+
+        let empty = table(
+            "fluid_empty",
+            r#""predicate":{"fluid":{"fluids":"minecraft:empty"}}"#,
+        );
+        p.fluid = Some("minecraft:empty".to_owned());
+        assert!(drops(&empty, p.clone()));
+        p.fluid = Some("minecraft:water".to_owned());
+        assert!(!drops(&empty, p.clone()));
+        p.fluid = None;
+        assert!(!drops(&empty, p.clone()));
 
         let state = table(
             "fluid_state",
@@ -4355,6 +4400,23 @@ mod location_check_fields_tests {
         let dark = table("sky_dark", r#""predicate":{"can_see_sky":false}"#);
         p.can_see_sky = Some(false);
         assert!(drops(&dark, p));
+    }
+
+    /// `LocationPredicate.smokey` reads `CampfireBlock.isSmokeyPos`: the
+    /// captured answer at the origin compares against the wanted flag both
+    /// ways, and an uncaptured place fails either way.
+    #[test]
+    fn smokey_reads_the_captured_flag() {
+        let smokey = table("smokey_true", r#""predicate":{"smokey":true}"#);
+        let mut p = place();
+        p.smokey = Some(true);
+        assert!(drops(&smokey, p.clone()));
+        p.smokey = Some(false);
+        assert!(!drops(&smokey, p.clone()));
+        let clear = table("smokey_false", r#""predicate":{"smokey":false}"#);
+        assert!(drops(&clear, p.clone()));
+        p.smokey = None;
+        assert!(!drops(&clear, p));
     }
 
     /// `LocationPredicate.structures` reads `getStructureWithPieceAt`: the
@@ -4553,6 +4615,22 @@ mod enchanted_level_tests {
 impl LootData {
     /// `EntityPredicate.matches`: the existing pure matcher shared by loot contexts.
     pub fn entity_matches(&self, p: &Value, e: Option<&LootEntity>) -> bool {
+        let place = current_native_loot_place();
+        self.entity_matches_at(p, e, place.as_deref())
+    }
+
+    /// `EntityPredicate.matches(level, position, entity)` as
+    /// `LootItemEntityPropertyCondition.test` calls it: `place` is the
+    /// roll's captured place (its level and ORIGIN). A sub-predicate whose
+    /// facts the place or the entity capture does not hold fails, as
+    /// vanilla's fail without a level or an origin; it is never taken as
+    /// unconstrained.
+    pub fn entity_matches_at(
+        &self,
+        p: &Value,
+        e: Option<&LootEntity>,
+        place: Option<&LootPlace>,
+    ) -> bool {
         let Some(e) = e else { return false };
         let Some(parts) = p.as_object() else {
             return true;
@@ -4620,7 +4698,61 @@ impl LootData {
                 e.has_raid == v["has_raid"].as_bool().unwrap_or(false)
                     && captain == v["is_captain"].as_bool().unwrap_or(false)
             }),
-            "minecraft:vehicle" => self.entity_matches(v, e.vehicle.as_deref()),
+            // DistanceToPlayerPredicate.matches: ORIGIN against the entity,
+            // false without an origin (`position == null` in vanilla).
+            "minecraft:distance" => match (place.and_then(|p| p.origin), e.position) {
+                (Some(from), Some(at)) => {
+                    let d = [from[0] - at[0], from[1] - at[1], from[2] - at[2]];
+                    bounds_f(&v["x"], d[0].abs())
+                        && bounds_f(&v["y"], d[1].abs())
+                        && bounds_f(&v["z"], d[2].abs())
+                        && bounds_f(&v["horizontal"], (d[0] * d[0] + d[2] * d[2]).sqrt())
+                        && bounds_f(
+                            &v["absolute"],
+                            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt(),
+                        )
+                }
+                _ => false,
+            },
+            // EntityLocationPredicate.matches: the location predicate at
+            // the entity, on the roll's level. The place captured its
+            // block facts at ORIGIN, so they stand for the entity's block
+            // only in the entity's own block; elsewhere they are dropped
+            // and a predicate naming them fails instead of reading the
+            // origin's. Position and dimension read the entity and the
+            // level either way.
+            "minecraft:location" => match e.position {
+                Some(at) => {
+                    let mut here = place.cloned().unwrap_or_default();
+                    let same_block = here
+                        .origin
+                        .is_some_and(|o| o.map(|c| c.floor()) == at.map(|c| c.floor()));
+                    here.origin = Some(at);
+                    if !same_block {
+                        here.biome = None;
+                        here.block = None;
+                        here.light = None;
+                        here.can_see_sky = None;
+                        here.fluid = None;
+                        here.smokey = None;
+                        here.structures = None;
+                    }
+                    let condition = serde_json::json!({"predicate": v});
+                    evaluate_location_check(&condition, Some(&here), None, &|registry, value| {
+                        data.holder_set(registry, value)
+                    })
+                }
+                None => false,
+            },
+            // PlayerPredicate.matches: a ServerPlayer first. The loot
+            // capture holds none of its level, food, gamemode, stats,
+            // recipes, advancements, looking-at or input facts, so a
+            // predicate naming any of those fails closed, as the whole
+            // arm did before; an empty one is the is-a-player test.
+            "minecraft:type_specific/player" => {
+                e.kind == "minecraft:player" && v.as_object().is_some_and(|o| o.is_empty())
+            }
+            "minecraft:vehicle" => self.entity_matches_at(v, e.vehicle.as_deref(), place),
             _ => false,
         })
     }
@@ -4847,5 +4979,136 @@ mod slots_predicate_tests {
             r#"{"minecraft:slots":{"armor.head":{"items":"minecraft:diamond_helmet"}}}"#,
         );
         assert!(!drops(&helmet, this));
+    }
+}
+
+#[cfg(test)]
+mod entity_place_tests {
+    use super::*;
+
+    fn data(tag: &str) -> LootData {
+        let root =
+            std::env::temp_dir().join(format!("loot-entity-place-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
+        fs::write(root.join("items.json"), "{}").unwrap();
+        let defaults = crate::item_defaults::read(&root).unwrap();
+        let data = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        data
+    }
+
+    fn placed_entity(kind: &str) -> LootEntity {
+        let mut e = LootEntity::new(kind);
+        e.position = Some([0.5, 64.0, 0.5]);
+        e
+    }
+
+    fn place(origin: [f64; 3], dimension: &str) -> LootPlace {
+        LootPlace {
+            origin: Some(origin),
+            level: Some(LootLevel {
+                dimension: dimension.to_owned(),
+                ..LootLevel::default()
+            }),
+            ..LootPlace::default()
+        }
+    }
+
+    /// `EntityPredicate.matches(level, ORIGIN, entity)` as a loot roll
+    /// calls it: `distance` reads ORIGIN against the entity, `location`
+    /// reads the entity on the roll's level, and an empty `player`
+    /// sub-predicate is the is-a-player test. Without the place facts
+    /// they fail, as vanilla's do without a level or an origin.
+    #[test]
+    fn distance_location_and_player_read_the_place() {
+        let data = data("place");
+        let player = placed_entity("minecraft:player");
+        let near = place([0.5, 64.0, 0.5], "minecraft:overworld");
+        let far = place([10.5, 64.0, 0.5], "minecraft:overworld");
+        let matches = |p: &Value, e: &LootEntity, place: Option<&LootPlace>| {
+            data.entity_matches_at(p, Some(e), place)
+        };
+        let dist = serde_json::json!({"minecraft:distance": {"absolute": {"max": 1.0}}});
+        assert!(matches(&dist, &player, Some(&near)));
+        assert!(!matches(&dist, &player, Some(&far)));
+        assert!(!matches(&dist, &player, None));
+        // The bound itself is inclusive, on either side of it.
+        let edge = place([1.5, 64.0, 0.5], "minecraft:overworld");
+        let exact = serde_json::json!({"minecraft:distance": {
+            "absolute": {"min": 1.0, "max": 1.0}}});
+        assert!(matches(&exact, &player, Some(&edge)));
+        let inside = serde_json::json!({"minecraft:distance": {
+            "absolute": {"max": 0.5}}});
+        assert!(!matches(&inside, &player, Some(&edge)));
+
+        let loc = serde_json::json!({"minecraft:location": {
+            "dimension": "minecraft:overworld", "position": {"y": 64.0}}});
+        assert!(matches(&loc, &player, Some(&near)));
+        let nether = place([0.5, 64.0, 0.5], "minecraft:the_nether");
+        assert!(!matches(&loc, &player, Some(&nether)));
+        let pos_only = serde_json::json!({"minecraft:location": {
+            "position": {"y": {"min": 63.0, "max": 65.0}}}});
+        assert!(matches(&pos_only, &player, None));
+        let mut no_pos = placed_entity("minecraft:player");
+        no_pos.position = None;
+        assert!(!matches(&pos_only, &no_pos, None));
+
+        let is_player = serde_json::json!({"minecraft:type_specific/player": {}});
+        assert!(matches(&is_player, &player, Some(&near)));
+        assert!(!matches(
+            &is_player,
+            &placed_entity("minecraft:zombie"),
+            Some(&near)
+        ));
+
+        // Block facts captured at ORIGIN stand for the entity's block only
+        // in that same block: a block predicate passes there and fails
+        // across blocks, instead of reading the origin's block.
+        let mut stone = place([0.5, 64.0, 0.5], "minecraft:overworld");
+        stone.block = Some(LootBlockState {
+            name: "minecraft:stone".to_owned(),
+            properties: crate::chunk::BlockProperties::new(),
+        });
+        let at_stone = serde_json::json!({"minecraft:location": {
+            "block": {"blocks": "minecraft:stone"}}});
+        assert!(matches(&at_stone, &player, Some(&stone)));
+        let mut far_stone = place([10.5, 64.0, 0.5], "minecraft:overworld");
+        far_stone.block = stone.block.clone();
+        assert!(!matches(&at_stone, &player, Some(&far_stone)));
+
+        // `flags` reads the captured fire state both ways.
+        let mut burning = placed_entity("minecraft:player");
+        burning.on_fire = true;
+        let on_fire = serde_json::json!({"minecraft:flags": {"is_on_fire": true}});
+        let not_on_fire = serde_json::json!({"minecraft:flags": {"is_on_fire": false}});
+        assert!(matches(&on_fire, &burning, Some(&near)));
+        assert!(!matches(&not_on_fire, &burning, Some(&near)));
+        assert!(matches(&not_on_fire, &player, Some(&near)));
+        assert!(!matches(&on_fire, &player, Some(&near)));
+    }
+
+    /// `EntityLocationPredicate`'s fluid is `FluidPredicate` at the
+    /// entity. The place captured its fluid at ORIGIN, so it stands only
+    /// in the entity's own block: there a captured empty fluid passes an
+    /// empty fluids set and captured water does not. In another block,
+    /// or with no place, the fluid is uncaptured and fails closed even
+    /// against `minecraft:empty` — uncaptured is not the empty fluid.
+    #[test]
+    fn location_fluid_fails_closed_without_a_capture_at_the_entity() {
+        let data = data("fluid");
+        let player = placed_entity("minecraft:player");
+        let wants_empty = serde_json::json!({"minecraft:location": {
+            "fluid": {"fluids": "minecraft:empty"}}});
+        let mut same = place([0.5, 64.0, 0.5], "minecraft:overworld");
+        same.fluid = Some("minecraft:empty".to_owned());
+        assert!(data.entity_matches_at(&wants_empty, Some(&player), Some(&same)));
+        same.fluid = Some("minecraft:water".to_owned());
+        assert!(!data.entity_matches_at(&wants_empty, Some(&player), Some(&same)));
+
+        let mut far = place([10.5, 64.0, 0.5], "minecraft:overworld");
+        far.fluid = Some("minecraft:empty".to_owned());
+        assert!(!data.entity_matches_at(&wants_empty, Some(&player), Some(&far)));
+        assert!(!data.entity_matches_at(&wants_empty, Some(&player), None));
     }
 }
