@@ -1557,6 +1557,8 @@ pub(in crate::gfx) fn new_store(
     if !on(device)
         || !super::mesh_autotune::config_fits_limits(config, &limits)
         || limits.max_storage_buffers_per_shader_stage < CULL_MIN_STORAGE_BUFFERS
+        || limits.max_compute_workgroup_size_x < 256
+        || limits.max_compute_invocations_per_workgroup < 256
     {
         return None;
     }
@@ -4159,7 +4161,7 @@ mod tests {
 
         let g0_layout = group0_layout(&device);
         let g1_layout = group1_layout(&device);
-        let mut terrain = MeshTerrain::new(
+        let mut terrain = MeshTerrain::new_with_config(
             &device,
             &g0_layout,
             &g1_layout,
@@ -4167,6 +4169,7 @@ mod tests {
             (color_format, false),
             &[("SPRITE_ARRAYS", 1.0), ("SPRITE_SPLIT", 2048.0)],
             false,
+            MeshShaderConfig::new(MESH_SLICE_QUADS),
         )
         .expect("MeshTerrain initialized");
         assert!(terrain.uses_hiz());
@@ -4605,6 +4608,8 @@ mod tests {
 
         {
             let mut enc = device.create_command_encoder(&Default::default());
+            // Clear Phase 1 slice descriptors so Phase 2 scatter must repopulate `active_slices`.
+            enc.clear_buffer(&pg.active_slices, 0, None);
             // Clear depth to 0.0 (reversed-Z far plane) so Hi-Z reports all candidates visible.
             {
                 let _rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
