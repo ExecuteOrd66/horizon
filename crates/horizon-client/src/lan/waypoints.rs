@@ -1264,7 +1264,8 @@ impl Waypoints {
         );
         let (changed_moves, changed_slots) =
             (&self.changed_moves_scratch, &self.changed_slots_scratch);
-        crate::parallel::par_chunks_mut(&mut self.jobs_scratch, 8, |jobs| {
+        let lanes = crate::parallel::worker_lanes();
+        crate::parallel::par_chunks_mut_on(&mut self.jobs_scratch, 8, lanes, |jobs| {
             let mut own_moves: Vec<u32> = Vec::new();
             let mut own_slots: Vec<u32> = Vec::new();
             for job in jobs {
