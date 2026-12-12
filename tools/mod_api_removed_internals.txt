@@ -192,3 +192,7 @@ horizon_client::game::lan_far::Game<'_>::guest_far_terrain  #21227
 horizon_client::game::lan_far::send  #21227
 horizon_client_lib::lan::far::Brake  #21227
 horizon_client_lib::lod_net::server::Pool  #21227
+horizon_client_render::gfx::Renderer::mesh_visible_scratch  kind=field  #11045
+horizon_client_render::gfx::surface_setup::mesh_shader::PreparedChunk  kind=struct  #11045
+horizon_client_render::gfx::surface_setup::mesh_shader::PreparedChunks  kind=enum  #11045
+horizon_client_render::gfx::surface_setup::mesh_shader::PreparedPass  kind=struct  #11045
