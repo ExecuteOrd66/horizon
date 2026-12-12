@@ -129,6 +129,9 @@ horizon-bots: load-test bots for a Minecraft Java Edition 26.3 server (offline m
                          tile's round trip alone)
   --far-after S          start asking S seconds after joining (after a /tp to spread the bots); default 3
   --far-exit             stop (and write the report) once every bot has finished its far pass, instead of at --seconds
+  --far-follow           keep asking for the plan around where the bot is now, as a client does while its player moves
+                         (a flight, a /tp): after its first pass it plans again each chunk it moves, and the report
+                         says how long the tiles near it waited and how many it was sent that it no longer wanted
   --far-dump DIR         keep every tile each bot got in DIR/<name>.tiles, to compare servers byte for byte
   --height H             blocks above spawn the bots fly at (walk, explore, idle); default 24
   --ground               claim the ground in every move (with --height 0 on a flat world: walking
@@ -241,6 +244,7 @@ struct Options {
     far_after: f64,
     far_inflight: usize,
     far_exit: bool,
+    far_follow: bool,
     far_dump: Option<String>,
 }
 
@@ -282,6 +286,7 @@ fn options() -> Result<Options, String> {
         far_after: 3.0,
         far_inflight: usize::MAX,
         far_exit: false,
+        far_follow: false,
         far_dump: None,
     };
     let mut args = std::env::args().skip(1);
@@ -312,6 +317,10 @@ fn options() -> Result<Options, String> {
         }
         if arg == "--far-exit" {
             o.far_exit = true;
+            continue;
+        }
+        if arg == "--far-follow" {
+            o.far_follow = true;
             continue;
         }
         let value = args.next().ok_or(format!("{arg} needs a value"))?;
@@ -1682,6 +1691,9 @@ fn run_bot(
                 (o.far_dump.as_ref()).map(|dir| PathBuf::from(dir).join(format!("{name}.tiles")));
             bot.far
                 .start(pos, i32::from(o.view_distance), o.far, o.far_inflight, dump);
+            if o.far_follow {
+                bot.far.follow(pos);
+            }
             for data in bot.far.requests() {
                 send(
                     play::Serverbound::CustomPayload(configuration::CustomPayload {

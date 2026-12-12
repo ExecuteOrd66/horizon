@@ -754,13 +754,14 @@ fn dismount_or_skip_mounting(m: &mut Mob, w: &MobWorld) {
     dismount(m, w);
     m.extra.piglin.ride = None;
 }
-/// `LivingEntity.stopRiding`: get off the vehicle, onto the spot
-/// `Animal.getDismountLocationForPassenger` finds beside it.
+/// `LivingEntity.stopRiding`: get off the vehicle, onto the spot its own
+/// `getDismountLocationForPassenger` finds (a strider's lava-avoiding
+/// search, a horse's sides, an animal's ring of blocks).
 fn dismount(m: &mut Mob, w: &MobWorld) {
     let Some(vehicle) = m.extra.mount else { return };
-    let at = w
-        .seen(vehicle)
-        .map(|s| super::riders::dismount_location(w, s, m.width(), m.height()));
+    let at = w.seen(vehicle).map(|s| {
+        super::riders::dismount_location(w, s, m.width(), m.height(), m.yaw, m.main_arm_left())
+    });
     super::riders::stop_riding(m, at);
 }
 /// `HoglinAi.piglinsOutnumberHoglins`: an adult hoglin counts itself and
