@@ -616,9 +616,24 @@ pub(in crate::gfx) fn resolve_mesh_tune(
     } else {
         let cfg = analytical_default(&limits, info)?;
         log::warn!(
-            "Horizon mesh autotune: calibration produced no valid timings; falling back to {}",
+            "Horizon mesh autotune: calibration produced no valid timings; caching analytical \
+             fallback {}",
             cfg.tag()
         );
+        let profile = TuneProfile {
+            version: PROFILE_VERSION,
+            device_key: key,
+            adapter_name: info.name.clone(),
+            winner: cfg,
+            calibration_ms,
+            candidates: Vec::new(),
+        };
+        if let Err(err) = save_cached_profile(cache_path, &profile) {
+            log::warn!(
+                "Horizon mesh autotune: failed to save fallback profile cache to {}: {err}",
+                cache_path.display()
+            );
+        }
         Some(TuneOutcome {
             config: cfg,
             source: "calibration-fallback",
@@ -940,6 +955,12 @@ pub(in crate::gfx) fn benchmark_candidates(
     let max_dim = limits.max_mesh_workgroups_per_dimension.clamp(1, 65_535);
     let max_total = limits.max_mesh_workgroup_total_count.max(1);
     let ts_period = f64::from(queue.get_timestamp_period());
+    if !ts_period.is_finite() || ts_period <= 0.0 {
+        log::warn!(
+            "Horizon mesh autotune: invalid timestamp period ({ts_period}); skipping calibration"
+        );
+        return Vec::new();
+    }
 
     let mut timings = Vec::with_capacity(candidates.len());
     let mut clock_warmed = false;
@@ -948,10 +969,12 @@ pub(in crate::gfx) fn benchmark_candidates(
     for &cfg in candidates {
         if Instant::now() >= deadline {
             log::warn!(
-                "Horizon mesh autotune: calibration deadline ({}s) exceeded; falling back",
-                CALIBRATION_TIMEOUT.as_secs()
+                "Horizon mesh autotune: calibration deadline ({}s) exceeded; using {} collected \
+                 timings",
+                CALIBRATION_TIMEOUT.as_secs(),
+                timings.len()
             );
-            return Vec::new();
+            return timings;
         }
         let sq = cfg.slice_quads as usize;
         let total_slices = TOTAL_QUADS.div_ceil(sq);
@@ -1075,11 +1098,13 @@ pub(in crate::gfx) fn benchmark_candidates(
         let warmup_sub = queue.submit(Some(warmup_enc.finish()));
         if !poll_before_deadline(device, warmup_sub, deadline) {
             log::warn!(
-                "Horizon mesh autotune: warmup timed out for {} after {}s; falling back",
+                "Horizon mesh autotune: warmup timed out for {} after {}s; using {} collected \
+                 timings",
                 cfg.tag(),
-                CALIBRATION_TIMEOUT.as_secs()
+                CALIBRATION_TIMEOUT.as_secs(),
+                timings.len()
             );
-            return Vec::new();
+            return timings;
         }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1131,11 +1156,13 @@ pub(in crate::gfx) fn benchmark_candidates(
         });
         if !poll_before_deadline(device, timed_sub, deadline) {
             log::warn!(
-                "Horizon mesh autotune: timed pass poll timed out for {} after {}s; falling back",
+                "Horizon mesh autotune: timed pass poll timed out for {} after {}s; using {} \
+                 collected timings",
                 cfg.tag(),
-                CALIBRATION_TIMEOUT.as_secs()
+                CALIBRATION_TIMEOUT.as_secs(),
+                timings.len()
             );
-            return Vec::new();
+            return timings;
         }
         let remaining = deadline
             .checked_duration_since(Instant::now())
@@ -1178,11 +1205,12 @@ pub(in crate::gfx) fn benchmark_candidates(
             Err(_) => {
                 log::warn!(
                     "Horizon mesh autotune: timestamp readback timed out for {} after {}s; \
-                     falling back",
+                     using {} collected timings",
                     cfg.tag(),
-                    CALIBRATION_TIMEOUT.as_secs()
+                    CALIBRATION_TIMEOUT.as_secs(),
+                    timings.len()
                 );
-                return Vec::new();
+                return timings;
             }
         }
     }

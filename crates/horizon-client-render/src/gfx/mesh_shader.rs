@@ -509,14 +509,27 @@ const fn split_by_3(v: u32) -> u64 {
     x
 }
 
+/// Biases and saturates a signed section coordinate into the 21-bit Morton range `[-2^20, 2^20 - 1]`.
+const fn bias_morton_coord(v: i32) -> u32 {
+    const BIAS: i32 = 1 << 20;
+    const MAX: i32 = BIAS - 1;
+    let clamped = if v < -BIAS {
+        -BIAS
+    } else if v > MAX {
+        MAX
+    } else {
+        v
+    };
+    (clamped + BIAS) as u32
+}
+
 /// Computes a 63-bit 3D Morton (Z-order) key for signed section coordinates `(x, y, z)`,
 /// grouping spatially adjacent sections together for L1/L2 cache and Hi-Z tile locality.
+/// Coordinates outside `[-2^20, 2^20 - 1]` sections (±16.77M blocks) saturate rather than wrap.
 pub const fn morton3d(pos: [i32; 3]) -> u64 {
-    const BIAS: i32 = 1 << 20;
-    let x = pos[0].wrapping_add(BIAS) as u32;
-    let y = pos[1].wrapping_add(BIAS) as u32;
-    let z = pos[2].wrapping_add(BIAS) as u32;
-    split_by_3(x) | (split_by_3(y) << 1) | (split_by_3(z) << 2)
+    split_by_3(bias_morton_coord(pos[0]))
+        | (split_by_3(bias_morton_coord(pos[1])) << 1)
+        | (split_by_3(bias_morton_coord(pos[2])) << 2)
 }
 
 struct SectionEntry {
