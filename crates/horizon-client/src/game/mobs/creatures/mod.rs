@@ -4944,7 +4944,14 @@ impl Game<'_> {
                         && !wind
                         && breezes.contains(&id)
                     {
-                        super::wind::reverse(p);
+                        // `Projectile.hitTargetOrDeflectSelf`: the same
+                        // deflector again neither deflects (no draw, no
+                        // sound) nor runs `onHit`; it only turns back once.
+                        let first = p.last_deflected_by != Some(id);
+                        if first {
+                            super::wind::reverse(p);
+                            p.last_deflected_by = Some(id);
+                        }
                         if p.arrow.is_some() {
                             horizon_client::arrows::finish_entity_hit(
                                 p,
@@ -4959,7 +4966,9 @@ impl Game<'_> {
                                 (p.position, e)
                             }));
                         }
-                        deflections.push((id, [at.x, at.y, at.z]));
+                        if first {
+                            deflections.push((id, [at.x, at.y, at.z]));
+                        }
                         return;
                     }
                     // AbstractWindCharge.tick: out of the world's top it bursts.
@@ -10154,6 +10163,41 @@ mod breeze_random_tests {
             game.tick_projectiles().unwrap();
             assert!(game.creatures.projectiles[0].velocity.x < 0.0);
             assert_eq!(game.world.random.state(), before);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_second_hit_on_the_same_breeze_neither_deflects_nor_hits() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let breeze = game
+                .res
+                .mob_types()
+                .get("minecraft:breeze")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(1, breeze, Vec3::new(0.0, 64.0, 0.0), 0.0));
+            let mut projectile =
+                Projectile::new(ProjectileKind::Snowball, Vec3::new(-2.0, 64.5, 0.0), None);
+            projectile.velocity = Vec3::new(3.0, 0.0, 0.0);
+            game.creatures.projectiles.push(projectile);
+            game.tick_projectiles().unwrap();
+            assert!(game.creatures.projectiles[0].velocity.x < 0.0);
+            let health = game.mobs[0].health;
+            // `Projectile.lastDeflectedBy` is that breeze: thrown at it
+            // again, the snowball keeps its motion and does not break on it.
+            game.creatures.projectiles.update(0, |p| {
+                p.position = Vec3::new(-2.0, 64.5, 0.0);
+                p.velocity = Vec3::new(3.0, 0.0, 0.0);
+            });
+            game.tick_projectiles().unwrap();
+            assert_eq!(game.creatures.projectiles.len(), 1, "no onHit discard");
+            assert!(
+                game.creatures.projectiles[0].velocity.x > 0.0,
+                "not deflected a second time"
+            );
+            assert_eq!(game.mobs[0].health, health);
         });
     }
 }
