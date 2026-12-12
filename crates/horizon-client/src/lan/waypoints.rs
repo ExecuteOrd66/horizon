@@ -338,6 +338,17 @@ pub struct Waypoints {
     /// Which generation of the waypoints the rows' `watch` lists belong to: the transmitters, their
     /// numbers and the receivers change it.
     epoch: u64,
+    /// Tick-scoped scratch buffers reused across ticks by [`Self::moves_by_receiver`].
+    moves_scratch: Vec<Move>,
+    jobs_scratch: Vec<Job>,
+    job_outs_scratch: Vec<Vec<(u32, Sent)>>,
+    slot_scratch: Vec<u32>,
+    move_of_scratch: Vec<u32>,
+    changed_moves_scratch: Vec<u32>,
+    changed_slots_scratch: Vec<u32>,
+    own_scratch: HashMap<u128, u32>,
+    /// Grow-only `0..n` index buffer shared by non-sparse ticks for `all_moves` and `all_slots`.
+    iota_scratch: Vec<u32>,
 }
 
 /// What every row reads this tick: the players, read only.
@@ -696,6 +707,15 @@ struct Move {
     new_view: View,
     /// It left the block it was in.
     block_changed: bool,
+}
+
+/// One receiver's row and output buffer in [`Waypoints::moves_by_receiver`].
+struct Job {
+    receiver: u128,
+    listed: bool,
+    view: View,
+    row: Row,
+    out: Vec<(u32, Sent)>,
 }
 
 /// A transmitter as the pair check reads it: its number, last-block record, position, range
@@ -1102,7 +1122,7 @@ impl Waypoints {
     /// threads, and its packets come out as the loop sends them.
     fn moves_by_receiver(&mut self, t: &mut Tick, players: &[Player]) {
         let sparse = Self::calm(&t.s, players);
-        let mut moves = Vec::new();
+        self.moves_scratch.clear();
         for player in players {
             let memo = self
                 .memo
@@ -1117,7 +1137,7 @@ impl Waypoints {
             if moved_view {
                 memo.view_center = player.chunk();
             }
-            moves.push(Move {
+            self.moves_scratch.push(Move {
                 uuid: player.uuid,
                 ticked: !player.first_tick,
                 transmits: memo.transmitting && self.waypoints.contains(&player.uuid),
@@ -1127,37 +1147,43 @@ impl Waypoints {
                 block_changed,
             });
         }
-        if moves.is_empty() {
+        if self.moves_scratch.is_empty() {
             return;
         }
         // Every row a move reaches: the receivers', and those of movers who receive but aren't
         // listed as receivers (`updatePlayer` runs on their own row all the same).
-        struct Job {
-            receiver: u128,
-            listed: bool,
-            view: View,
-            row: Row,
-            out: Vec<(u32, Sent)>,
-        }
-        let mut jobs: Vec<Job> = self
-            .players
-            .iter()
-            .map(|&receiver| (receiver, true))
-            .chain(
-                moves
-                    .iter()
-                    .filter(|m| m.receives && !self.players.contains(&m.uuid))
-                    .map(|m| (m.uuid, false)),
-            )
-            .map(|(receiver, listed)| Job {
+        self.jobs_scratch.clear();
+        for &receiver in &self.players {
+            let mut out = self
+                .job_outs_scratch
+                .pop()
+                // A receiver is sent a few dozen in a crowd: no growing by doubling.
+                .unwrap_or_else(|| Vec::with_capacity(64));
+            out.clear();
+            self.jobs_scratch.push(Job {
                 receiver,
-                listed,
+                listed: true,
                 view: t.view.get(&receiver).copied(),
                 row: self.connections.remove(&receiver).unwrap_or_default(),
-                // A receiver is sent a few dozen in a crowd: no growing by doubling.
-                out: Vec::with_capacity(64),
-            })
-            .collect();
+                out,
+            });
+        }
+        for m in &self.moves_scratch {
+            if m.receives && !self.players.contains(&m.uuid) {
+                let mut out = self
+                    .job_outs_scratch
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(64));
+                out.clear();
+                self.jobs_scratch.push(Job {
+                    receiver: m.uuid,
+                    listed: false,
+                    view: t.view.get(&m.uuid).copied(),
+                    row: self.connections.remove(&m.uuid).unwrap_or_default(),
+                    out,
+                });
+            }
+        }
         // The transmitters as the rows meet them: player, number, block, and the update packet.
         let sources: Vec<Option<Src>> = self
             .waypoints
@@ -1170,10 +1196,12 @@ impl Waypoints {
                 })
             })
             .collect();
-        let mut slot = vec![NONE; self.next_id as usize];
+        let id_len = self.next_id as usize;
+        self.slot_scratch.clear();
+        self.slot_scratch.resize(id_len, NONE);
         for (i, src) in sources.iter().enumerate() {
             if let Some(src) = src {
-                slot[src.source.id as usize] = i as u32;
+                self.slot_scratch[src.source.id as usize] = i as u32;
             }
         }
         // What a calm tick looks at (see `calm`): the movers that changed block, in the order of the
@@ -1186,45 +1214,59 @@ impl Waypoints {
         if sparse {
             tests::SPARSE_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let mut changed_moves: Vec<u32> = Vec::new();
-        let mut changed_slots: Vec<u32> = Vec::new();
-        let mut move_of = vec![NONE; self.next_id as usize];
-        let mut own: HashMap<u128, u32> = HashMap::default();
+        self.changed_moves_scratch.clear();
+        self.changed_slots_scratch.clear();
+        self.move_of_scratch.clear();
+        self.own_scratch.clear();
         if sparse {
-            for (i, m) in moves.iter().enumerate() {
-                own.insert(m.uuid, i as u32);
+            self.move_of_scratch.resize(id_len, NONE);
+            for (i, m) in self.moves_scratch.iter().enumerate() {
+                self.own_scratch.insert(m.uuid, i as u32);
                 if m.source.id != NONE {
-                    move_of[m.source.id as usize] = i as u32;
+                    self.move_of_scratch[m.source.id as usize] = i as u32;
                 }
                 if m.block_changed {
                     if m.ticked && m.transmits {
-                        changed_moves.push(i as u32);
+                        self.changed_moves_scratch.push(i as u32);
                     }
-                    if let Some(&at) = slot.get(m.source.id as usize)
+                    if let Some(&at) = self.slot_scratch.get(m.source.id as usize)
                         && at != NONE
                     {
-                        changed_slots.push(at);
+                        self.changed_slots_scratch.push(at);
                     }
                 }
             }
-            changed_slots.sort_unstable();
+            self.changed_slots_scratch.sort_unstable();
+        } else {
+            let need = self.moves_scratch.len().max(sources.len());
+            if need > self.iota_scratch.len() {
+                let start = self.iota_scratch.len() as u32;
+                self.iota_scratch.extend(start..need as u32);
+            }
         }
-        let all_moves: Vec<u32> = if sparse {
-            Vec::new()
+        let all_moves: &[u32] = if sparse {
+            &[]
         } else {
-            (0..moves.len() as u32).collect()
+            &self.iota_scratch[..self.moves_scratch.len()]
         };
-        let all_slots: Vec<u32> = if sparse {
-            Vec::new()
+        let all_slots: &[u32] = if sparse {
+            &[]
         } else {
-            (0..sources.len() as u32).collect()
+            &self.iota_scratch[..sources.len()]
         };
         let epoch = self.epoch + 1;
-        let (s, waypoints, moves) = (&t.s, &self.waypoints, &moves);
-        let (sources, slot, move_of, own) = (&sources, &slot, &move_of, &own);
-        let (changed_moves, changed_slots) = (&changed_moves, &changed_slots);
-        let (all_moves, all_slots) = (&all_moves, &all_slots);
-        horizon_threads::par_chunks_mut(&mut jobs, 8, |jobs| {
+        let (s, waypoints, moves) = (&t.s, &self.waypoints, &self.moves_scratch);
+        let (sources, slot, move_of, own) = (
+            &sources,
+            &self.slot_scratch,
+            &self.move_of_scratch,
+            &self.own_scratch,
+        );
+        let (changed_moves, changed_slots) =
+            (&self.changed_moves_scratch, &self.changed_slots_scratch);
+        crate::parallel::par_chunks_mut(&mut self.jobs_scratch, 8, |jobs| {
+            let mut own_moves: Vec<u32> = Vec::new();
+            let mut own_slots: Vec<u32> = Vec::new();
             for job in jobs {
                 let me = s.players.get(&job.receiver).map(|&p| Receiver {
                     conn: p.conn,
@@ -1234,8 +1276,8 @@ impl Waypoints {
                 });
                 // The moves this row meets, in order, and the waypoints it sweeps: everything, or in a
                 // calm tick what changed, the pairs this row has no block connection for, and its own.
-                let mut own_moves: Vec<u32> = Vec::new();
-                let mut own_slots: Vec<u32> = Vec::new();
+                own_moves.clear();
+                own_slots.clear();
                 if sparse {
                     let own_id = s.id(job.receiver);
                     let watch = job.row.watch_for(epoch, own_id, sources);
@@ -1331,9 +1373,11 @@ impl Waypoints {
                 }
             }
         });
-        t.out.reserve(jobs.iter().map(|j| j.out.len()).sum());
-        for job in jobs {
-            t.out.extend(job.out);
+        t.out
+            .reserve(self.jobs_scratch.iter().map(|j| j.out.len()).sum());
+        for mut job in self.jobs_scratch.drain(..) {
+            t.out.append(&mut job.out);
+            self.job_outs_scratch.push(job.out);
             self.connections.insert(job.receiver, job.row);
         }
     }
@@ -1964,5 +2008,167 @@ mod tests {
         assert_eq!(team_rgb("red"), Some(0xFF5555));
         assert_eq!(team_rgb("black"), Some(0xFF30_3030_u32 as i32));
         assert_eq!(team_rgb("reset"), None);
+    }
+
+    /// Pooled `moves_by_receiver` matches the serial reference loop across consecutive sparse and
+    /// dense ticks while reusing tick-scoped scratch buffers.
+    #[test]
+    fn pooled_moves_match_serial_across_sparse_and_dense_ticks() {
+        let mut seed = 0x517c_c1b7_2722_0a95_u64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let n = 64u32;
+        let mut players: Vec<Player> = (0..n)
+            .map(|i| {
+                let mut p = player(
+                    u128::from(i) * 11 + 1,
+                    200 + i,
+                    [
+                        (next(1000) as f64 / 1000.0 - 0.5) * 200.0,
+                        64.0,
+                        (next(1000) as f64 / 1000.0 - 0.5) * 200.0,
+                    ],
+                );
+                p.view_distance = 2 + next(6) as i32;
+                p
+            })
+            .collect();
+        let mut serial = Waypoints::default();
+        let mut pooled = Waypoints::default();
+        let a = serial.tick_with(&players, &[], &[], true, usize::MAX);
+        let b = pooled.tick_with(&players, &[], &[], true, 0);
+        assert_eq!(by_conn(&a), by_conn(&b));
+
+        let sparse_before = SPARSE_TICKS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut total_sent = 0usize;
+        for tick in 0..24 {
+            // Alternate sparse calm ticks (0..8, 16..24) with dense ticks (8..16, where player 0 is
+            // a spectator so `Self::calm` returns false and `iota_scratch` is exercised).
+            players[0].spectator = (8..16).contains(&tick);
+            for (i, p) in players.iter_mut().enumerate() {
+                if (i + tick) % 2 == 0 {
+                    let step = if (i + tick) % 7 == 0 { 24.0 } else { 0.85 };
+                    p.position[0] += (next(1000) as f64 / 1000.0 - 0.5) * step;
+                    p.position[2] += (next(1000) as f64 / 1000.0 - 0.5) * step;
+                }
+            }
+            let a = serial.tick_with(&players, &[], &[], true, usize::MAX);
+            let b = pooled.tick_with(&players, &[], &[], true, 0);
+            total_sent += a.len();
+            assert_eq!(
+                by_conn(&a),
+                by_conn(&b),
+                "pooled moves_by_receiver diverged from serial on tick {tick}"
+            );
+        }
+        let sparse_ticks = SPARSE_TICKS.load(std::sync::atomic::Ordering::Relaxed) - sparse_before;
+        assert!(
+            sparse_ticks >= 16,
+            "calm ticks should take the sparse path ({sparse_ticks})"
+        );
+        assert!(total_sent > 0, "crowd should emit waypoint updates");
+        assert!(
+            pooled.jobs_scratch.capacity() >= n as usize,
+            "jobs_scratch should retain capacity across ticks"
+        );
+        assert!(
+            pooled.job_outs_scratch.len() >= n as usize,
+            "job_outs_scratch should retain per-receiver output buffers across ticks"
+        );
+        assert!(
+            pooled.iota_scratch.len() >= n as usize,
+            "iota_scratch should grow to cover dense ticks"
+        );
+    }
+
+    /// Fast timing measurement comparing spawn-per-call `horizon_threads::par_chunks_mut` vs
+    /// persistent-pool `crate::parallel::par_chunks_mut`, plus 64 players x 20 ticks of pooled
+    /// `Waypoints` with scratch reuse.
+    #[test]
+    fn pooled_waypoints_64_players_20_ticks_timing() {
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let n = 64u32;
+        let ticks = 20u32;
+        let side = (f64::from(n) * 2.0).sqrt().max(8.0);
+        let mut players: Vec<Player> = (0..n)
+            .map(|i| {
+                player(
+                    u128::from(i) * 7 + 1,
+                    100 + i,
+                    [
+                        next(1000) as f64 / 1000.0 * side,
+                        -36.0,
+                        next(1000) as f64 / 1000.0 * side,
+                    ],
+                )
+            })
+            .collect();
+        let mut heading: Vec<f64> = (0..n).map(|_| next(6283) as f64 / 1000.0).collect();
+        let mut w = Waypoints::default();
+        w.tick_with(&players, &[], &[], true, 0);
+        // Warm up pool and scratch buffers.
+        for _ in 0..5 {
+            for (p, h) in players.iter_mut().zip(&mut heading) {
+                p.position[0] = (p.position[0] + 0.28 * h.cos()).clamp(0.0, side);
+                p.position[2] = (p.position[2] + 0.28 * h.sin()).clamp(0.0, side);
+            }
+            let _ = w.tick_with(&players, &[], &[], true, 0);
+        }
+        let start = std::time::Instant::now();
+        let mut sent = 0usize;
+        for _ in 0..ticks {
+            for (p, h) in players.iter_mut().zip(&mut heading) {
+                if next(40) == 0 {
+                    *h = next(6283) as f64 / 1000.0;
+                }
+                p.position[0] = (p.position[0] + 0.28 * h.cos()).clamp(0.0, side);
+                p.position[2] = (p.position[2] + 0.28 * h.sin()).clamp(0.0, side);
+            }
+            sent += w.tick_with(&players, &[], &[], true, 0).len();
+        }
+        let pooled_waypoints = start.elapsed();
+
+        let mut work = vec![0u64; n as usize];
+        let spawn_start = std::time::Instant::now();
+        for t in 0..u64::from(ticks) {
+            horizon_threads::par_chunks_mut(&mut work, 8, |chunk| {
+                for slot in chunk {
+                    *slot = slot.wrapping_add(t + 1);
+                }
+            });
+        }
+        let spawn_dispatch = spawn_start.elapsed();
+
+        let pool_start = std::time::Instant::now();
+        for t in 0..u64::from(ticks) {
+            crate::parallel::par_chunks_mut(&mut work, 8, |chunk| {
+                for slot in chunk {
+                    *slot = slot.wrapping_add(t + 1);
+                }
+            });
+        }
+        let pool_dispatch = pool_start.elapsed();
+
+        assert!(sent > 0);
+        assert!(
+            work.iter()
+                .all(|&v| v == u64::from(ticks) * (u64::from(ticks) + 1))
+        );
+        println!(
+            "waypoints pooled ({n} players x {ticks} ticks, {sent} packets): {:.2} ms | dispatch-only {ticks}x{n} (chunk 8): spawn-per-call {:.2} ms vs tick-pool {:.2} ms",
+            pooled_waypoints.as_secs_f64() * 1000.0,
+            spawn_dispatch.as_secs_f64() * 1000.0,
+            pool_dispatch.as_secs_f64() * 1000.0,
+        );
     }
 }
