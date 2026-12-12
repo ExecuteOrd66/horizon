@@ -602,10 +602,12 @@ impl Game<'_> {
                 .append(message),
         );
     }
-    /// `Minecraft.showDebugChat`: a client system message the narrator says.
+    /// `Minecraft.showDebugChat`: a client system message
+    /// (`ChatComponent.addClientSystemMessage`, `SYSTEM_CLIENT`, which the
+    /// Chat option never hides) the narrator says.
     fn show_debug_chat(&mut self, message: Text) {
         self.say_system_queued(&message);
-        self.system_message(message);
+        self.chat_line(message);
     }
     fn debug_feedback(&mut self, message: Text) {
         self.debug_decorated(YELLOW, message);
@@ -1490,5 +1492,39 @@ mod tests {
             at(&mut cache, "n", [1, 70, 0], true).as_deref(),
             Some("Density 5")
         );
+    }
+
+    /// `Minecraft.showDebugChat`: a client system message
+    /// (`ChatComponent.addClientSystemMessage`, `GuiMessageSource.SYSTEM_CLIENT`)
+    /// the Chat option never hides, while a server system message is taken
+    /// at Commands Only (`ChatVisibility::System` keeps system messages)
+    /// and Hidden.
+    #[test]
+    #[ignore = "daily"]
+    fn debug_chat_shows_at_every_chat_visibility() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::chat::{ChatAbilities, ChatVisibility};
+        with_game(|game| {
+            for (visibility, server_shows) in [(0u8, 1u64), (1, 1), (2, 0)] {
+                game.ui.chat.set_abilities(
+                    &game.gui.atlas.font,
+                    ChatAbilities::new(ChatVisibility::from_option(visibility)),
+                );
+                let before = game.ui.chat.received;
+                game.show_debug_chat(Text::literal("debug probe"));
+                assert_eq!(
+                    game.ui.chat.received,
+                    before + 1,
+                    "a debug line shows at chat visibility {visibility}"
+                );
+                let before = game.ui.chat.received;
+                game.system_message(Text::literal("server probe"));
+                assert_eq!(
+                    game.ui.chat.received,
+                    before + server_shows,
+                    "a server line at chat visibility {visibility}"
+                );
+            }
+        });
     }
 }

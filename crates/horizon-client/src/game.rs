@@ -10025,6 +10025,22 @@ impl Game<'_> {
             }
             return;
         }
+        // MouseHandler.onButton: a mouse-bound global key (fullscreen,
+        // screenshot) is taken before the screen, the grab or any mapping
+        // sees the press, as the keyboard's are above. Vanilla sets its
+        // active button before that dispatch, so a taken press still drags.
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button,
+            ..
+        } = &event
+            && !self.pad_synthetic_input()
+        {
+            self.track_drag_button(*button, true);
+            if self.global_mouse_press(*button) {
+                return;
+            }
+        }
         // ScreenEvent.KeyPressed.Pre: the open screen hears of the key before
         // it acts on it, and a cancelled press goes no further — no focus
         // move, no Escape-close, no inventory or hotbar key, no typing by the
