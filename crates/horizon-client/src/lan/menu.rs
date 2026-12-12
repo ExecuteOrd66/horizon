@@ -92,11 +92,14 @@ pub struct Menu {
 
 /// What a mod menu type's crafting grid makes (`ResultContainer`), and the
 /// grid it was made from, so the game makes it again only when the grid
-/// changed.
+/// changed. `recipe` is that result's `recipeUsed`: a rebuilt menu over the
+/// unchanged grid recomputes with no hint, so it is restored with the result
+/// it shows (a recipe-book placement's, where another recipe matches too).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModCraft {
     pub grid: Vec<Option<ItemStack>>,
     pub result: Option<ItemStack>,
+    pub recipe: Option<String>,
 }
 
 /// Dispatch a mod menu type's `stillValid` answer for a player's block
@@ -2141,6 +2144,7 @@ pub(crate) mod tests {
             m.craft = Some(ModCraft {
                 grid: Vec::new(),
                 result: planks.clone(),
+                recipe: None,
             });
         }
         assert_eq!(slots.get(&world, &g, 0), planks);
