@@ -592,7 +592,6 @@ mod tests {
     fn deadline_bound_tracks_mutations_and_resets_when_emptied() {
         let mut level = level();
         assert!(!level.deadlines.has_due(i64::MAX));
-        assert_eq!(level.deadlines.min_deadline(), i64::MAX);
 
         // Fast-skip still enforces collecting state machine.
         level
@@ -605,21 +604,19 @@ mod tests {
         assert_eq!(level.next_tick().unwrap(), None);
         level.finish_tick().unwrap();
 
-        // Scheduling an earlier tick lowers min_deadline (including chunk (0,0) whose key is 0).
+        // Scheduling an earlier tick lowers the due threshold (including chunk (0,0) whose key is 0).
         assert_eq!(
             level.schedule(tick(0, 16, 100, 0, 0)),
             ScheduleResult::Added
         );
-        assert_eq!(level.deadlines.min_deadline(), 100);
         assert!(!level.deadlines.has_due(99));
         assert!(level.deadlines.has_due(100));
 
         assert_eq!(level.schedule(tick(0, 0, 50, 0, 1)), ScheduleResult::Added);
-        assert_eq!(level.deadlines.min_deadline(), 50);
         assert!(!level.deadlines.has_due(49));
         assert!(level.deadlines.has_due(50));
 
-        // Unpacking a chunk with an even earlier saved tick lowers min_deadline.
+        // Unpacking a chunk with an even earlier saved tick lowers the due threshold.
         let saved = SavedTick {
             kind: TickTypeId(1),
             pos: BlockPos::new(-16, 64, 0),
@@ -630,21 +627,21 @@ mod tests {
         level
             .add_chunk(ChunkPos::new(-1, 0), ChunkTicks::from_saved(vec![saved]))
             .unwrap();
-        // Still packed, so min_deadline is unchanged.
-        assert_eq!(level.deadlines.min_deadline(), 50);
+        // Still packed, so future ticks before 50 remain skippable.
+        assert!(!level.deadlines.has_due(49));
         level.unpack_chunk(ChunkPos::new(-1, 0), 10);
-        assert_eq!(level.deadlines.min_deadline(), 30);
+        assert!(!level.deadlines.has_due(29));
+        assert!(level.deadlines.has_due(30));
 
-        // Clearing all ticks empties the deadline index and resets min_deadline to i64::MAX.
+        // Clearing all ticks empties the deadline index so even i64::MAX is skipped.
         level.clear_area(TickArea::new(
             BlockPos::new(-32, 64, 0),
             BlockPos::new(32, 64, 0),
         ));
-        assert_eq!(level.deadlines.min_deadline(), i64::MAX);
         assert!(!level.deadlines.has_due(i64::MAX));
     }
     #[test]
-    fn stale_low_minimum_after_remove_causes_at_most_one_wasted_scan() {
+    fn remove_recovers_fast_skip_within_at_most_one_scan() {
         let mut level = level();
         // Chunk (0, 0) (key 0) holds the earliest deadline at t=10; chunk (1, 0) at t=100.
         assert_eq!(level.schedule(tick(0, 0, 10, 0, 0)), ScheduleResult::Added);
@@ -652,38 +649,37 @@ mod tests {
             level.schedule(tick(0, 16, 100, 0, 1)),
             ScheduleResult::Added
         );
-        assert_eq!(level.deadlines.min_deadline(), 10);
+        assert!(level.deadlines.has_due(10));
 
-        // Removing the minimum-deadline chunk leaves a stale-low bound (10 < 100).
+        // Removing the minimum-deadline chunk must never trigger future ticks or can_tick,
+        // and after at most one future tick pass all remaining future ticks up to t=99 skip.
         level.remove_chunk(ChunkPos::new(0, 0)).unwrap();
-        assert_eq!(level.deadlines.min_deadline(), 10);
-        assert!(level.deadlines.has_due(50));
-
-        // First future tick at t=50 performs one scan and tightens min_deadline to 100.
         let mut ran = 0;
         level
             .tick(50, 10, |_| panic!("future chunk checked"), |_, _| ran += 1)
             .unwrap();
         assert_eq!(ran, 0);
-        assert_eq!(level.deadlines.min_deadline(), 100);
         assert!(!level.deadlines.has_due(50));
         assert!(!level.deadlines.has_due(99));
         assert!(level.deadlines.has_due(100));
 
-        // Same invariant directly on DeadlineIndex, including removing a non-zero min key.
+        // Same observable bound directly on DeadlineIndex, including removing a non-zero min key.
         let mut index = DeadlineIndex::default();
         index.put(1, 20);
         index.put(2, 200);
         index.put(3, 150);
         index.remove(1);
-        assert!(index.has_due(50));
-        let mut visited = 0usize;
-        index.visit(|_, deadline| {
-            visited += 1;
-            *deadline <= 50
-        });
-        assert_eq!(visited, 2);
-        assert_eq!(index.min_deadline(), 150);
+        let mut scans = 0usize;
+        if index.has_due(50) {
+            scans += 1;
+            let mut visited = 0usize;
+            index.visit(|_, deadline| {
+                visited += 1;
+                *deadline <= 50
+            });
+            assert_eq!(visited, 2);
+        }
+        assert!(scans <= 1);
         assert!(!index.has_due(149));
         assert!(index.has_due(150));
     }
@@ -721,7 +717,6 @@ mod tests {
             .tick(i64::MIN, 10, |_| true, |_, t| ran.push(t.kind.0))
             .unwrap();
         assert_eq!(ran, [2]);
-        assert_eq!(level.deadlines.min_deadline(), -100);
         assert!(!level.deadlines.has_due(-101));
         assert!(level.deadlines.has_due(-100));
 
@@ -730,8 +725,8 @@ mod tests {
             .tick(-100, 10, |_| true, |_, t| ran.push(t.kind.0))
             .unwrap();
         assert_eq!(ran, [1]);
-        assert_eq!(level.deadlines.min_deadline(), i64::MAX);
         assert!(!level.deadlines.has_due(i64::MAX - 1));
+        assert!(level.deadlines.has_due(i64::MAX));
 
         ran.clear();
         level

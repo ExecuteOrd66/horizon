@@ -132,10 +132,6 @@ impl DeadlineIndex {
     pub(super) fn has_due(&self, game_time: i64) -> bool {
         self.size > 0 && self.min_deadline <= game_time
     }
-    #[cfg(test)]
-    pub(super) fn min_deadline(&self) -> i64 {
-        self.min_deadline
-    }
     /// Visit in vanilla iterator order. The callback updates the deadline and
     /// returns true to remove the entry. Regular iterator removal does not shrink.
     pub(super) fn visit(&mut self, mut action: impl FnMut(i64, &mut i64) -> bool) {
