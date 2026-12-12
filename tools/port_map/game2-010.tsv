@@ -78,7 +78,7 @@ BaseSpawner.onEventTriggered	port	crates/horizon-client/src/mobs/spawner.rs::Spa
 BaseSpawner.getOrCreateNextSpawnData	port	crates/horizon-client/src/mobs/spawner.rs::Spawner::next_or_create	next spawn data picked once and kept
 Level.isInWorldBounds	port	crates/horizon-world/src/level/update.rs::Sim::is_in_valid_bounds	height and horizontal range
 Level.isInValidBounds	port	crates/horizon-world/src/level/update.rs::Sim::is_in_valid_bounds	chunk-level bounds folded into the same range
-Level.isInWorldBoundsHorizontal	inline	crates/horizon-world/src/level/update.rs::Sim::is_in_valid_bounds	the -30000000..30000000 test
+Level.isInWorldBoundsHorizontal	port	crates/horizon-client/src/game/modding/native_level_refs.rs::horizontal_in_bounds	spelled (-30_000_000..30_000_000).contains on x and z at native_level_refs.rs:1250, vanilla >= -30000000 && < 30000000; dedicated horizontal test (Sim::is_in_valid_bounds also tests Y)
 Level.isInValidBoundsHorizontal	inline	crates/horizon-world/src/level/update.rs::Sim::is_in_valid_bounds	chunk validity folded into the block range
 Level.getChunk	missing		unsure: no getter for a full chunk object found; block reads go through World::block
 Level.getFluidState	port	crates/horizon-client/src/game.rs::Column::state	gap: minor: the isInValidBounds check is not repeated here
