@@ -8736,6 +8736,22 @@ impl Game<'_> {
         })
     }
 
+    /// The bend every world shader is built with (`gfx::world_warp::WarpShape`): none, in
+    /// vanilla. A mod whose world is drawn bent replaces this with a `[[native.mixin]]`; it is
+    /// asked once at start, before the first renderer (`mods::register_world_warp`).
+    pub(crate) fn world_warp_shape()
+    -> Option<&'static dyn horizon_client::gfx::world_warp::WarpShape> {
+        None
+    }
+
+    /// The parameters this frame bends the world with, seen from the camera at `camera`: the
+    /// installed shape's four (`gfx::WorldWarp::params`), or `None` for a flat frame. Never, in
+    /// vanilla. A mod that installs a shape replaces this with a `[[native.mixin]]`; culling and
+    /// every world shader follow its answer.
+    fn frame_world_warp(&self, camera: glam::DVec3) -> Option<[f32; 4]> {
+        let _ = camera;
+        None
+    }
     /// Build the complete frame before handing its borrowed geometry and lighting to
     /// the consumer. Tests use the same boundary as GPU submission.
     fn render_with(
@@ -9363,6 +9379,16 @@ impl Game<'_> {
             }
             _ => None,
         };
+        // This frame's warp, before the culls that keep what it bends into view.
+        let world_warp = if title {
+            None
+        } else {
+            self.frame_world_warp(camera)
+                .and_then(horizon_client::gfx::WorldWarp::installed)
+        };
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_world_warp(world_warp);
+        }
         // A panorama looks from the camera entity's eye, also in a third-person view.
         if let Some(renderer) = self.renderer.as_mut().filter(|_| !title) {
             renderer.set_cube_capture_eye(eye.map_or(camera, |e| e.0));
@@ -9550,6 +9576,7 @@ impl Game<'_> {
             shadow_cache: self.settings.horizon.shadow_cache,
             distance,
             detail_distance: (self.streaming.radius * 16) as f32,
+            world_warp,
             depth_far,
             underwater,
             water_plane: if title

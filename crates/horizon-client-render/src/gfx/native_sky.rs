@@ -218,7 +218,7 @@ fn vanilla_sky() -> String {
         section(TERRAIN, "struct SkyOut {", "// rendertype_lines"),
     ]
     .concat();
-    prefixed(&text, PREFIX)
+    super::world_warp::with_warp(&prefixed(&text, PREFIX))
 }
 
 /// The sky shader for the pack's sky stage `source`, onto a frame that holds linear light when

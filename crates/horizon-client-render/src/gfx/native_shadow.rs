@@ -527,11 +527,11 @@ fn shader_source(
     };
     format!(
         "{head}// Horizon's terrain (terrain.wgsl)\n{}{solid}{}{displace}{}{ENTRIES}",
-        prefixed(
+        super::world_warp::with_warp(&prefixed(
             &(super::wgsl_prefix::HDR_LIGHT.to_owned()
                 + section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)")),
             PREFIX
-        ),
+        )),
         super::native_post::line_helpers(false),
         super::native_material::section_corner(),
     )
