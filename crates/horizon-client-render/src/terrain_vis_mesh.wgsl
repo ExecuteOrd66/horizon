@@ -65,25 +65,35 @@ fn ms_vis_opaque(
             let a = arena_page[slot * 3u];
             let c = arena_page[slot * 3u + 2u];
             if (c.y & 0x80000000u) == 0u {
-                // Fast path: packed opaque visbuffer only needs corner positions (skip UV/light/color/layer).
+                // Fast path: packed opaque visbuffer only needs corner positions (cube or RECT).
+                let rect = (c.y & 0x40000000u) != 0u;
                 let orient = (c.y >> 12u) & 0x3ffffu;
                 let block = vec3<u32>(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
-                let axis = (orient >> 12u) & 3u;
+                let axis = select((orient >> 12u) & 3u, (c.y >> 20u) & 3u, rect);
                 let side = (orient >> 14u) & 1u;
-                let start = (orient >> 15u) & 3u;
-                let dir = (orient >> 17u) & 1u;
+                let start = select((orient >> 15u) & 3u, (c.y >> 22u) & 3u, rect);
+                let dir = select((orient >> 17u) & 1u, (c.y >> 24u) & 1u, rect);
                 let a0 = axis == 0u;
                 let a1 = axis == 1u;
+                let base = select(block, vec3<u32>(0u), rect);
+                let plane = select(side, a.y & 511u, rect);
+                let u_base = (a.y >> 9u) & 511u;
+                let u_ext = ((a.y >> 27u) & 15u) + 1u;
+                let w_base = (a.y >> 18u) & 511u;
+                let w_ext = ((c.y >> 16u) & 15u) + 1u;
+                let scale = select(1.0, 0.0625, rect);
                 for (var corner = 0u; corner < 4u; corner++) {
                     let step = (start + select(corner, 4u - corner, dir == 1u)) & 3u;
                     let dw = step >> 1u;
                     let du = (step ^ dw) & 1u;
+                    let along_u = select(du, u_base + du * u_ext, rect);
+                    let along_w = select(dw, w_base + dw * w_ext, rect);
                     let offset = vec3<u32>(
-                        select(select(du, dw, a1), side, a0),
-                        select(select(dw, side, a1), du, a0),
-                        select(select(side, du, a1), dw, a0),
+                        select(select(along_u, along_w, a1), plane, a0),
+                        select(select(along_w, plane, a1), along_u, a0),
+                        select(select(plane, along_u, a1), along_w, a0),
                     );
-                    let pos = vec3<f32>(block + offset) + origin.xyz;
+                    let pos = vec3<f32>(base + offset) * scale + origin.xyz;
                     let clip = fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
                     vis_opaque_out.vertices[v_out + corner].clip = clip;
                     clips[corner] = clip;
@@ -182,14 +192,22 @@ fn ms_vis_cutout(
             let b = arena_page[slot * 3u + 1u];
             let c = arena_page[slot * 3u + 2u];
             if (c.y & 0x80000000u) == 0u {
+                let rect = (c.y & 0x40000000u) != 0u;
                 let orient = (c.y >> 12u) & 0x3ffffu;
                 let block = vec3<u32>(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
-                let axis = (orient >> 12u) & 3u;
+                let axis = select((orient >> 12u) & 3u, (c.y >> 20u) & 3u, rect);
                 let side = (orient >> 14u) & 1u;
-                let start = (orient >> 15u) & 3u;
-                let dir = (orient >> 17u) & 1u;
+                let start = select((orient >> 15u) & 3u, (c.y >> 22u) & 3u, rect);
+                let dir = select((orient >> 17u) & 1u, (c.y >> 24u) & 1u, rect);
                 let a0 = axis == 0u;
                 let a1 = axis == 1u;
+                let base = select(block, vec3<u32>(0u), rect);
+                let plane = select(side, a.y & 511u, rect);
+                let u_base = (a.y >> 9u) & 511u;
+                let u_ext = ((a.y >> 27u) & 15u) + 1u;
+                let w_base = (a.y >> 18u) & 511u;
+                let w_ext = ((c.y >> 16u) & 15u) + 1u;
+                let scale = select(1.0, 0.0625, rect);
                 let sel = b.x >> 24u;
                 let u0 = b.x & 63u;
                 let u1 = (b.x >> 6u) & 63u;
@@ -200,12 +218,14 @@ fn ms_vis_cutout(
                     let step = (start + select(corner, 4u - corner, dir == 1u)) & 3u;
                     let dw = step >> 1u;
                     let du = (step ^ dw) & 1u;
+                    let along_u = select(du, u_base + du * u_ext, rect);
+                    let along_w = select(dw, w_base + dw * w_ext, rect);
                     let offset = vec3<u32>(
-                        select(select(du, dw, a1), side, a0),
-                        select(select(dw, side, a1), du, a0),
-                        select(select(side, du, a1), dw, a0),
+                        select(select(along_u, along_w, a1), plane, a0),
+                        select(select(along_w, plane, a1), along_u, a0),
+                        select(select(plane, along_u, a1), along_w, a0),
                     );
-                    let position = vec3<f32>(block + offset);
+                    let position = vec3<f32>(base + offset) * scale;
                     let pos = position + origin.xyz;
                     let us = (sel >> (2u * corner)) & 1u;
                     let vs = (sel >> (2u * corner + 1u)) & 1u;
@@ -216,11 +236,12 @@ fn ms_vis_cutout(
                     } else if corner == 1u {
                         light = c.x;
                     } else if corner == 2u {
-                        light = c.x >> 12u;
+                        light = c.x >> select(12u, 16u, rect);
                     }
-                    light &= 0xfffu;
-                    let sky = f32((light & 63u) << 2u);
-                    let block_l = max(f32(((light >> 6u) & 63u) << 2u), dynamic_block_light(pos));
+                    let cube_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
+                    let packed_light = select(cube_light, light & 65535u, rect);
+                    let sky = f32(packed_light & 255u);
+                    let block_l = max(f32((packed_light >> 8u) & 255u), dynamic_block_light(pos));
                     let clip = fade_depth(globals.view_proj * vec4<f32>(pos, 1.0), origin.w);
                     vis_cutout_out.vertices[v_out + corner] = VisMeshCutoutOut(
                         clip,

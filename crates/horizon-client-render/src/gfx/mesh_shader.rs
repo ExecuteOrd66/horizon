@@ -3132,16 +3132,38 @@ mod tests {
         let tile_a_meshlets = build_section_meshlets(&tile_a_sides, &tile_a_solid, &tile_a_packed);
 
         // B: Cutout packed (layer 1 checkerboard) at slot 64 (block 1: non-zero GRAIN=64),
-        //    world x in [-4..0], z in [-8..-4].
+        //    world x in [-4..0], z in [-8..-4], including a partial-block `RECT` cutout quad
+        //    (replacing the last cube quad so tile B stays 16 quads = 1 slice at slice_quads=16).
         let mut tile_b_solid = make_tile_quads(1, 0xFF00_FF00, false);
+        tile_b_solid.truncate(15 * 4);
+        let rect_cutout = |x, z, u, vv, light| TerrainVertex {
+            pos: [x, 2.5, z],
+            uv: [u, vv],
+            layer: 1,
+            light,
+            color: 0xFF88_EE44,
+        };
+        tile_b_solid.extend_from_slice(&[
+            rect_cutout(0.25, 0.125, 0, 0, 0xF4D8),
+            rect_cutout(0.25, 0.875, 0, uv_max, 0xE4C8),
+            rect_cutout(0.75, 0.875, uv_max, uv_max, 0xD4B8),
+            rect_cutout(0.75, 0.125, uv_max, 0, 0xC4A8),
+        ]);
         let mut tile_b_tints = vec![0x00_FF00; 16];
         let tile_b_sides = crate::mesher::sort_tinted(&mut tile_b_solid, &mut tile_b_tints);
         let tile_b_packed = layout(&tile_b_solid, &tile_b_tints);
+        assert!(
+            tile_b_packed
+                .iter()
+                .any(|w| (w[5] & 0x4000_0000) != 0 && (w[5] & 0x8000_0000) == 0),
+            "tile B must contain a RECT packed cutout quad"
+        );
         let tile_b_meshlets = build_section_meshlets(&tile_b_sides, &tile_b_solid, &tile_b_packed);
 
-        // C: Packed section containing BOTH compact quads AND a `FULL` spilled quad (fractional y = 2.25)
+        // C: Packed section containing compact cube quads, a partial-block `RECT` quad
+        //    (1/16-grid slab face with shared colour and 16-bit light), AND a `FULL` spilled quad
         //    at slot 128 (block 2: non-zero GRAIN=64), world x in [0..4], z in [-8..-4].
-        let mut tile_c_solid = Vec::with_capacity(9 * 4);
+        let mut tile_c_solid = Vec::with_capacity(10 * 4);
         for gx in 0..2 {
             for gz in 0..4 {
                 let x = gx as f32;
@@ -3161,7 +3183,21 @@ mod tests {
                 ]);
             }
         }
-        // Fractional y = 2.25 forces `pack_quad` to return `None` -> `FULL` spilled record.
+        // Partial-block 1/16-grid slab top packs as a `RECT` record (`hi.z & 0x40000000 != 0`).
+        let rect_opaque = |x, z, u, vv, light| TerrainVertex {
+            pos: [x, 2.5, z],
+            uv: [u, vv],
+            layer: OPAQUE_LAYER,
+            light,
+            color: 0xFF33_99CC,
+        };
+        tile_c_solid.extend_from_slice(&[
+            rect_opaque(0.25, 0.125, 0, 0, 0xF4D8),
+            rect_opaque(0.25, 0.875, 0, uv_max, 0xE4C8),
+            rect_opaque(0.75, 0.875, uv_max, uv_max, 0xD4B8),
+            rect_opaque(0.75, 0.125, uv_max, 0, 0xC4A8),
+        ]);
+        // 2x4-block extent exceeds 1 block, forcing `pack_quad` to return `None` -> `FULL` spilled record.
         let spill_v = |x, z| TerrainVertex {
             pos: [x, 2.25, z],
             uv: [0, 0],
@@ -3175,9 +3211,15 @@ mod tests {
             spill_v(4.0, 4.0),
             spill_v(4.0, 0.0),
         ]);
-        let mut tile_c_tints = vec![0x00_00FF; 9];
+        let mut tile_c_tints = vec![0x00_00FF; 10];
         let tile_c_sides = crate::mesher::sort_tinted(&mut tile_c_solid, &mut tile_c_tints);
         let tile_c_packed = layout(&tile_c_solid, &tile_c_tints);
+        assert!(
+            tile_c_packed
+                .iter()
+                .any(|w| (w[5] & 0x4000_0000) != 0 && (w[5] & 0x8000_0000) == 0),
+            "tile C must contain a RECT packed opaque quad"
+        );
         let spill_local_idx = tile_c_packed
             .iter()
             .position(|w| w[5] == FULL)
@@ -3384,7 +3426,7 @@ mod tests {
         let visible_ref_draws: [(u32, u32, u32); 7] = [
             (0, PACKED_BASE, 16),           // Tile A: Page 0 opaque packed
             (0, PACKED_BASE + 64 * 4, 16),  // Tile B: Page 0 cutout packed
-            (0, PACKED_BASE + 128 * 4, 9),  // Tile C: Page 0 FULL spilled packed
+            (0, PACKED_BASE + 128 * 4, 10), // Tile C: Page 0 cube + RECT + FULL spilled packed
             (0, 256, 16),                   // Tile D: Page 0 unpacked opaque
             (0, PACKED_BASE + 384 * 4, 16), // Tile E: Page 0 fading -> cutout
             (1, PACKED_BASE + 128 * 4, 16), // Tile F: Page 1 opaque packed
