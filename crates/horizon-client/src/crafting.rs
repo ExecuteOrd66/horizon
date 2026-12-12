@@ -222,9 +222,19 @@ pub enum Recipe {
     Mod(mod_kinds::ModRecipe),
 }
 impl Recipe {
-    /// `Recipe.isSpecial`: special recipes (e.g. firework rocket, dye) are not in the recipe book.
+    /// `Recipe.isSpecial`: special recipes (e.g. firework rocket) are not
+    /// in the recipe book. The transmuting, dye and imbue recipes are
+    /// normal crafting recipes with book displays of their own
+    /// (`Special::book_displays`), so they are not special either.
     pub fn is_special(&self) -> bool {
-        matches!(self, Recipe::Special(_) | Recipe::Mod(_))
+        match self {
+            Recipe::Mod(_) => true,
+            Recipe::Special(
+                Special::Transmute { .. } | Special::Dye { .. } | Special::Imbue { .. },
+            ) => false,
+            Recipe::Special(_) => true,
+            Recipe::Shaped { .. } | Recipe::Shapeless { .. } => false,
+        }
     }
 }
 /// The custom and transmuting crafting recipes.

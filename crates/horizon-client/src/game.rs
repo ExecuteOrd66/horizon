@@ -2889,6 +2889,9 @@ impl Game<'_> {
             }),
             can_see_sky: packed.map(|packed| packed >> 4 >= 15),
             fluid,
+            // Read from the block at the origin (or the state a broken
+            // block left): captured exactly where `state` was read.
+            fluid_captured: state.is_some(),
             // `StructureManager.getStructureAt` / `getStructureWithPieceAt`
             // at the origin: which structures' start boxes reach it, and
             // whether one of their pieces covers it too.

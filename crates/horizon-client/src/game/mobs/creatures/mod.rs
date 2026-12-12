@@ -2124,6 +2124,7 @@ impl Game<'_> {
         let stacks = match (loot, this) {
             (Some(loot), Some(this)) if loot.has_table(table) => {
                 let params = EntityLootParams {
+                    origin: this.position,
                     this,
                     ..EntityLootParams::default()
                 };
@@ -6038,8 +6039,21 @@ impl Game<'_> {
                     } else {
                         "minecraft:arrow"
                     };
+                    // `Enchantment.damageContext`: ORIGIN is the victim's position.
+                    let origin = match who {
+                        Who::Player => self
+                            .player
+                            .as_ref()
+                            .map(|p| [p.position.x, p.position.y, p.position.z]),
+                        Who::Mob(id) => self
+                            .mobs
+                            .iter()
+                            .find(|m| m.id == id)
+                            .map(|m| [m.position.x, m.position.y, m.position.z]),
+                    };
                     let ctx = horizon_client::enchant::EffectContext {
                         this: victim,
+                        origin,
                         attacker: owner,
                         direct_attacker: Some(arrow_type),
                         damage_type: Some("minecraft:arrow"),
