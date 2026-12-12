@@ -870,9 +870,29 @@ pub(in crate::gfx) fn resolve_mesh_tune(
             MeshTuneConfig::default()
         };
         log::warn!(
-            "Horizon terrain autotune: calibration produced no valid timings; falling back to {}",
+            "Horizon terrain autotune: calibration produced no valid timings; caching analytical \
+             fallback {}",
             cfg.tag()
         );
+        let profile = TuneProfile {
+            version: PROFILE_VERSION,
+            device_key: key,
+            adapter_name: info.name.clone(),
+            winner: cfg,
+            recommended_backend: TerrainBackend::Mdi,
+            mdi_baseline_ns: None,
+            flat_baseline_ns: None,
+            hiz_on_ns: None,
+            hiz_off_ns: None,
+            calibration_ms,
+            candidates: Vec::new(),
+        };
+        if let Err(err) = save_cached_profile(cache_path, &profile) {
+            log::warn!(
+                "Horizon terrain autotune: failed to save fallback profile cache to {}: {err}",
+                cache_path.display()
+            );
+        }
         Some(TuneOutcome {
             config: cfg,
             recommended_backend: TerrainBackend::Mdi,
@@ -1278,6 +1298,12 @@ pub(in crate::gfx) fn benchmark_candidates(
     let max_dim = limits.max_mesh_workgroups_per_dimension.clamp(1, 65_535);
     let max_total = limits.max_mesh_workgroup_total_count.max(1);
     let ts_period = f64::from(queue.get_timestamp_period());
+    if !ts_period.is_finite() || ts_period <= 0.0 {
+        log::warn!(
+            "Horizon terrain autotune: invalid timestamp period ({ts_period}); skipping calibration"
+        );
+        return BenchmarkReport::default();
+    }
 
     let mut report = BenchmarkReport {
         candidates: Vec::with_capacity(candidates.len()),
@@ -1299,10 +1325,12 @@ pub(in crate::gfx) fn benchmark_candidates(
         for &cfg in candidates {
             if Instant::now() >= deadline {
                 log::warn!(
-                    "Horizon mesh autotune: calibration deadline ({}s) exceeded; falling back",
-                    CALIBRATION_TIMEOUT.as_secs()
+                    "Horizon mesh autotune: calibration deadline ({}s) exceeded; using {} \
+                     collected timings",
+                    CALIBRATION_TIMEOUT.as_secs(),
+                    report.candidates.len()
                 );
-                return BenchmarkReport::default();
+                return report;
             }
             let sq = cfg.slice_quads as usize;
             let total_slices = TOTAL_QUADS.div_ceil(sq);
@@ -1502,7 +1530,7 @@ pub(in crate::gfx) fn benchmark_candidates(
                     best_pipeline = Some((cfg, median, pipeline));
                 }
             } else if Instant::now() >= deadline {
-                return BenchmarkReport::default();
+                return report;
             }
         }
     }

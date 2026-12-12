@@ -5,7 +5,7 @@ struct MeshCullParams {
     view_proj: mat4x4<f32>,
     eye: vec4<f32>,
     // x: resident_count, y: max_slices_cap,
-    // z: flags (bit 0 = skip_facing, bit 1 = occlusion_enabled, bits 8..13 = page, bits 16..18 = retest_phase),
+    // z: flags (bit 0 = skip_facing, bit 1 = occlusion_enabled, bits 8..13 = page, bits 16..17 = retest_phase 0..3),
     // w: max_mesh_wg_dim
     counts: vec4<u32>,
     // x: max_mesh_wg_total, y: max_compute_wg_dim, z: reserved, w: reserved

@@ -702,12 +702,7 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                 rows.retain(|r| {
                     !matches!(
                         r.item,
-                        Item::Horizon(
-                            H::GraphicsApi
-                                | H::TerrainPipeline
-                                | H::TranslucentBatching
-                                | H::GpuCulling,
-                        )
+                        Item::Horizon(H::GraphicsApi | H::TranslucentBatching | H::GpuCulling,)
                     )
                 });
             }
