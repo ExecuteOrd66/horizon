@@ -1224,6 +1224,14 @@
     "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-shaders.txt: needs HORIZON_TEST_SHADER_PACKS. Not selected by daily shards."
   },
   {
+    "package": "horizon-simd",
+    "target": "lib",
+    "test": "unpack::tests::benchmark_unpack_all_isas",
+    "path": "crates/horizon-simd/src/unpack.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-simd.txt: microbenchmark; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
     "package": "horizon-threads",
     "target": "lib",
     "test": "sampler::tests::handler_cost_per_sample",
