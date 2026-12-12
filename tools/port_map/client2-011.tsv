@@ -23,7 +23,7 @@ MultilineTextField.overflowsLineLimit	port	crates/horizon-client/src/game/interf
 ObjectSelectionList.nextFocusPath	inline	crates/horizon-client/src/title.rs::Title::arrow_key	arrow keys move the world list's selection; multiplayer.rs::Screen::arrow does the server list; pack lists take no keyboard
 ObjectSelectionList.updateWidgetNarration	skip:other		screen-reader narration; Horizon has no narration output
 OptionsList.addBig	port	crates/horizon-client-render/src/options_ui/layout.rs::OptionsUi::layout	Row::Big: 310 wide at width/2 - 155
-OptionsList.addHeader	port	crates/horizon-client-render/src/options_ui/layout.rs::OptionsUi::layout	gap: minor: the header is centred text, not a focusable widget
+OptionsList.addHeader	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::heading_row	the header is a focusable widget (WKind::Header, vanilla's FocusableTextWidget): Tab lands on it and focused it fills black with a white border
 OptionsList.findOption	skip:ui		widget lookup only; rows are rebuilt from Settings in OptionsUi::layout each frame
 OptionsList.applyUnsavedChanges	inline	crates/horizon-client-render/src/options_ui.rs::set_slider	gap: minor: delayed sliders (render, simulation, biome blend distance, wheel sensitivity) apply on every step, not 600 ms after the last move or on close
 OptionsList.resetOption	inline	crates/horizon-client-render/src/options_ui.rs::OptionsUi::slider_shown	gap: minor: only sliders show the stored value at once; other options redraw from Settings each frame

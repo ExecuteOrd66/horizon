@@ -9,7 +9,7 @@ ClientBundleTooltip.extractSelectedItemTooltip	port	crates/horizon-client/src/ga
 ClientBundleTooltip.extractProgressbar	port	crates/horizon-client/src/game/blocks/stations.rs::Game::draw_bundle_tooltip	fill, border and label sprites at the layout's bar position
 ClientBundleTooltip.getEmptyBundleDescriptionTextHeight	inline	crates/horizon-items/src/bundle.rs::tooltip_layout	font.split(description, 96).size() * 9, the line count the tooltip's probe and draw pass in
 ClientBundleTooltip.getProgressBarFillText	port	crates/horizon-items/src/bundle.rs::tooltip_layout	empty and full labels (the label field), drawn by draw_bundle_tooltip
-ClientTooltipComponent.create	inline	crates/horizon-client/src/game/blocks/stations/tooltip.rs::Game::draw_stack_tooltip	gap: minor: bundles, text lines and native mod image components (native_tooltip_component); no ActivePlayersTooltip
+ClientTooltipComponent.create	inline	crates/horizon-client/src/game/blocks/stations/tooltip.rs::Game::draw_stack_tooltip	bundles, text lines and native mod image components (native_tooltip_component); vanilla 26.3 has no producer of ActivePlayersTooltip (stock items yield only BundleTooltip), so no component is dropped
 DefaultTooltipPositioner.positionTooltip	port	crates/horizon-client-render/src/ui.rs::tooltip	gap: minor: also clamps y to at least 4, which vanilla does not do; the text height is Horizon's own estimate
 MenuTooltipPositioner.positionTooltip	port	crates/horizon-client-render/src/ui.rs::menu_tooltip_position	a focused widget's tooltip stays against the widget (ui::tooltip_menu), 12 px from the pointer and kept on screen
 MenuTooltipPositioner.getOffset	inline	crates/horizon-client-render/src/ui.rs::widget_offset	the 5-to-3 px gap from the widget's near edge, narrowing as the pointer nears it
@@ -109,7 +109,7 @@ KeyBindsScreen.addContents	port	crates/horizon-client-render/src/options_ui/layo
 KeyBindsScreen.addFooter	port	crates/horizon-client-render/src/options_ui/layout.rs::OptionsUi::layout	Reset All and Done buttons
 KeyBindsScreen.repositionElements	skip:ui		layout only
 KeyBindsScreen.mouseClicked	port	crates/horizon-client-render/src/options_ui.rs::OptionsUi::bind_mouse	a mouse button is bound to the key being changed
-KeyBindsScreen.extractRenderState	port	crates/horizon-client-render/src/options_ui/layout.rs::OptionsUi::layout	the Reset All button is built with the footer; gap: minor: it is always active here, where vanilla (and KeyBinds::changed_from_defaults) activates it only while a binding differs from its default
+KeyBindsScreen.extractRenderState	port	crates/horizon-client-render/src/options_ui/layout.rs::OptionsUi::layout	Reset All is active only while a binding differs from its default (KeyBinds::changed_from_defaults, or a native mod mapping differs from its registered default)
 PackSelectionModel.getUnselected	port	crates/horizon-client-render/src/packs.rs::SelectionModel::list	unselected list (list(false)), returned as a slice rather than a stream
 PackSelectionModel.getSelected	port	crates/horizon-client-render/src/packs.rs::SelectionModel::list	selected list (list(true)), returned as a slice rather than a stream
 PackSelectionModel.updateRepoSelectedList	port	crates/horizon-client-render/src/packs.rs::SelectionModel::commit	selection written bottom first, as options.txt stores it; downloaded server/… packs are omitted from the saved list

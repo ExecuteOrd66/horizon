@@ -142,7 +142,7 @@ TitleScreen.tick	skip:service		Realms notifications and the friend request count
 TitleScreen.init	port	crates/horizon-client/src/title/preset_buttons.rs::Title::buttons	main menu buttons (Mode::Main arm); the splash text is chosen at load (choose_splash)
 TitleScreen.getHorizontalPosition	skip:ui		layout of the icon row only
 TitleScreen.createNormalMenuOptions	port	crates/horizon-client/src/title/preset_buttons.rs::Title::buttons	Singleplayer, Multiplayer, Minecraft Realms and Quit Game buttons (Mode::Main arm)
-TitleScreen.getMultiplayerDisabledReason	port	crates/horizon-client/src/title/preset_buttons.rs::Title::buttons	the decision is the button's enabled flag from Title.allows_multiplayer (AccountStatus::allows_multiplayer: servers-allowed, a multiplayer ban, a forced name change); gap: minor: the reason component vanilla shows for it is not built
+TitleScreen.getMultiplayerDisabledReason	port	crates/horizon-client-render/src/ban_notice.rs::AccountStatus::multiplayer_disabled_reason	the button's enabled flag is Title.allows_multiplayer (AccountStatus::allows_multiplayer: servers-allowed, a multiplayer ban, a forced name change) and its tooltip is AccountStatus::multiplayer_disabled_reason (name ban, then temporary/permanent multiplayer ban, else the generic key), shown by Title::button_tooltip on the Multiplayer and Realms buttons
 TitleScreen.createDemoMenuOptions	skip:other		demo build only (isDemo); Horizon has no demo mode
 TitleScreen.checkDemoWorldPresence	skip:other		demo world only
 TitleScreen.extractRenderState	port	crates/horizon-client/src/title/draw.rs::Title::draw_with_items	version line and buttons
