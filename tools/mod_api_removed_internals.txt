@@ -195,3 +195,6 @@ horizon_client_lib::lan::far::Brake  #21227
 horizon_client_lib::lod_net::server::Pool  #21227
 horizon_client_lib::crafting::Facts  #21894
 horizon_world::item_defaults::Prototypes  #21894
+horizon_client::game::vehicle_teleport::Game<'_>::cart_dismount_point  #22050
+horizon_client::game::vehicle_teleport::Game<'_>::horse_dismount_mobs  #22050
+horizon_client::game::vehicle_teleport::Game<'_>::horse_dismount_point  #22050
