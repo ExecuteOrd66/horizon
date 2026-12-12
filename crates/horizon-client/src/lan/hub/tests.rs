@@ -4466,3 +4466,56 @@ fn a_level_change_and_a_respawn_end_the_use_the_hub_heard() {
         spun(first_move(&mut hub), &what);
     }
 }
+
+#[test]
+fn track_entities_reuses_guest_scratch_buffers_across_ticks() {
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:entity_type".into(),
+        horizon_protocol::registry::Ids::from_names(vec!["minecraft:player".into()]),
+    );
+    let (mut hub, _rx1) = hub_with_sync(sync);
+    let _rx2 = add_broadcast_test_guest(&mut hub, 2);
+    let _rx3 = add_broadcast_test_guest(&mut hub, 3);
+    hub.guests.update_all(|g| {
+        g.sent_chunks.insert((0, 0));
+    });
+
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+    let mut next_entity = 100;
+    let entities = [];
+    let mut ctx = TickCtx {
+        sea_level: 63,
+        world: &mut world,
+        entities: &entities,
+        next_entity: &mut next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &border,
+        streaming: None,
+    };
+
+    hub.track_entities(&mut ctx);
+    assert!(hub.entity_placed_scratch.capacity() >= 3);
+    assert!(hub.guest_entity_states_scratch.capacity() >= 3);
+    let placed_ptr = hub.entity_placed_scratch.as_ptr();
+    let states_ptr = hub.guest_entity_states_scratch.as_ptr();
+    assert!(hub.guests[0].tracker.is_tracking(hub.guests[1].entity_id));
+    assert!(hub.guests[0].tracker.is_tracking(hub.guests[2].entity_id));
+
+    hub.track_entities(&mut ctx);
+    hub.track_entities(&mut ctx);
+    assert_eq!(hub.entity_placed_scratch.as_ptr(), placed_ptr);
+    assert_eq!(hub.guest_entity_states_scratch.as_ptr(), states_ptr);
+    assert!(hub.guests[0].tracker.is_tracking(hub.guests[1].entity_id));
+    assert!(hub.guests[0].tracker.is_tracking(hub.guests[2].entity_id));
+}
