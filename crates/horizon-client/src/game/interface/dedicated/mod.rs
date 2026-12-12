@@ -3113,21 +3113,12 @@ impl Game<'_> {
         log("INFO", "Stopping server");
         self.native_players_leaving();
         log("INFO", "Saving players");
-        // PlayerList.removeAll: each player leaves (the leave stat) and is saved, their file
-        // with the vehicle they alone ride, then their records. A crash's too: the world is
-        // saved next, and no player after it, so what a player takes along is in exactly one
-        // of the two. A player the crash interrupted is unplaced and keeps their last file.
-        self.award_leave_game_to_all();
-        self.save_leaving_guests();
-        if let Some(h) = self.lan.as_mut() {
-            let conns: Vec<u32> = h.hub.guests.iter().map(|g| g.conn).collect();
-            for conn in conns {
-                h.hub.kick(
-                    conn,
-                    translatable("multiplayer.disconnect.server_shutdown", &[]),
-                );
-            }
-        }
+        // PlayerList.removeAll and the shutdown kick, shared with the integrated stop: each
+        // player leaves (the leave stat) and is saved, their file with the vehicle they alone
+        // ride, then their records. A crash's too: the world is saved next, and no player
+        // after it, so what a player takes along is in exactly one of the two. A player the
+        // crash interrupted is unplaced and keeps their last file.
+        self.remove_all_players(false);
         self.lan_recorder_stop();
         std::thread::sleep(Duration::from_millis(100));
         log("INFO", "Saving worlds");
@@ -3288,18 +3279,15 @@ impl Game<'_> {
             // `IntegratedServer.stopServer`'s steps; `save_guest` skips the guest unplaced above.
             return self.stop_integrated(true);
         }
-        self.native_lifecycle.begin_close();
-        // The players leave and are saved before the world, as in `stop_dedicated`.
-        self.native_players_leaving();
-        self.award_leave_game_to_all();
-        self.save_leaving_guests();
-        log("INFO", "Saving worlds");
-        self.save_game()?;
-        self.log_saved_levels();
-        self.native_lifecycle_world_closed();
-        self.friends_lan_closed();
-        self.lan_disconnect(false);
-        Err(format!("the server thread panicked: {message}").into())
+        // A dedicated crash's stop is `stop_dedicated`'s: the players leave and are
+        // saved before the world, the recorder stops, `finish_server_save` saves,
+        // flushes, closes the sharing and releases the session lock, and the ledger
+        // stays unmarked (crashed). Its save error, if any, stands; otherwise the
+        // crash is the error, as before.
+        match self.stop_dedicated(true) {
+            Ok(()) => Err(format!("the server thread panicked: {message}").into()),
+            Err(error) => Err(error),
+        }
     }
 }
 
