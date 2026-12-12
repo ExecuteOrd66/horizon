@@ -1434,9 +1434,8 @@ struct Game<'a> {
     /// The save a native mod asked the title to open (`request_world`), taken by the title's next frame, which
     /// asks the player first.
     native_world_request: Option<native_world_request::Request>,
-    /// What a native mod's own title page asked for (`request_title`), run by the title's next frame as the main
-    /// page's button would run it.
-    native_title_request: Option<mod_api::TitleRequest>,
+    /// The built-in screen a mod asked the title to open on its next frame.
+    native_title_request: Option<native_title_request::PendingTitleRequest>,
     /// Armor slots: head, chest, legs, feet.
     armor: [Option<ItemStack>; 4],
     /// The off hand (Inventory slot 40, saved as slot 150; menu slot 504 here).
