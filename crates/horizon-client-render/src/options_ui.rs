@@ -485,6 +485,12 @@ impl Opt {
                 "options.textureFiltering.rgss",
                 "options.textureFiltering.anisotropic",
             ][s.file.int("textureFiltering").clamp(0, 2) as usize],
+            // `MusicToastDisplayState`: a tooltip per value.
+            Opt::MusicToast => [
+                "options.musicToast.never",
+                "options.musicToast.pauseMenu",
+                "options.musicToast.pauseMenuAndToast",
+            ][s.file.int("musicToast").clamp(0, 2) as usize],
             // InputQuirks.REPLACE_CTRL_KEY_WITH_CMD_KEY: Cmd+B on macOS.
             Opt::NarratorHotkey if cfg!(target_os = "macos") => {
                 "options.accessibility.narrator_hotkey.mac"
@@ -6631,6 +6637,18 @@ mod tests {
             Opt::MenuBlur.tooltip_key(&s),
             "options.accessibility.menu_background_blurriness.tooltip"
         );
+        // `MusicToastDisplayState`: a tooltip per value.
+        for (value, name) in ["never", "pauseMenu", "pauseMenuAndToast"]
+            .iter()
+            .enumerate()
+        {
+            s.file
+                .set("musicToast", crate::options_file::V::Int(value as i32));
+            assert_eq!(
+                Opt::MusicToast.tooltip_key(&s),
+                format!("options.musicToast.{name}.tooltip")
+            );
+        }
     }
 
     #[test]
