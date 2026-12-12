@@ -215,7 +215,9 @@ pub fn legacy_item_pose(
             * Mat4::from_scale(Vec3::splat(0.4))
     };
     let m = match pose {
-        _ if block => {
+        // A sword in use with the BLOCK animation (a server's `blocks_attacks` sword) blocks as
+        // 1.8.9's did too.
+        _ if block || matches!(pose, ItemPose::Block) => {
             // doBlockTransformations.
             first_person(attack)
                 * Mat4::from_translation(Vec3::new(-0.5, 0.2, 0.0))
@@ -232,7 +234,7 @@ pub fn legacy_item_pose(
                 -0.2 * sin(attack * pi),
             )) * first_person(attack)
         }
-        ItemPose::Using | ItemPose::Block => first_person(0.0),
+        ItemPose::Using => first_person(0.0),
         ItemPose::Eat {
             remaining,
             duration,
@@ -1389,6 +1391,45 @@ mod tests {
         );
         let trident = ItemPose::Trident { ticks_used: 3.0 };
         assert!(legacy_item_pose(false, 0.0, 0.0, trident, false).is_none());
+    }
+
+    /// A sword really in use with the BLOCK animation (a server made it block) is held up as
+    /// 1.8.9 held a blocking sword, mid-swing too: the same pose as the sword Legacy holds up
+    /// while use is held.
+    #[test]
+    fn legacy_hand_holds_up_a_sword_that_really_blocks() {
+        use glam::Vec3;
+        // 1.8.9 at rest: transformFirstPersonItem(0, 0) = translate(0.56, -0.52, -0.72) .
+        // rotY(45) . scale(0.4), then doBlockTransformations = translate(-0.5, 0.2, 0) .
+        // rotY(30) . rotX(-80) . rotY(60). Its origin lands at
+        // (0.56 + 0.4 * -0.5 * cos45, -0.52 + 0.4 * 0.2, -0.72 - 0.4 * -0.5 * -sin45)...
+        let c45 = std::f32::consts::FRAC_1_SQRT_2;
+        let origin = Vec3::new(0.56 - 0.2 * c45, -0.44, -0.72 + 0.2 * c45);
+        // ...and its up axis: rotY(60) leaves it, rotX(-80) tips it to (0, cos80, -sin80),
+        // rotY(30) turns that to (-sin80 sin30, cos80, -sin80 cos30); then scale(0.4) and
+        // rotY(45), (x, z) -> (c45 (x + z), c45 (z - x)).
+        let (s80, c80) = (80f32.to_radians().sin(), 80f32.to_radians().cos());
+        let (s30, c30) = (0.5f32, 3f32.sqrt() / 2.0);
+        let (x, y, z) = (-s80 * s30 * 0.4, c80 * 0.4, -s80 * c30 * 0.4);
+        let up = Vec3::new(c45 * (x + z), y, c45 * (z - x));
+        // The pose ends with 26.3's display undone (`modern_flat_display`), so the block
+        // transform itself is the pose with 1.8.9's display and 26.3's taken back off.
+        let legacy_display = glam::Mat4::from_translation(Vec3::new(0.0, 4.0, 2.0) / 16.0)
+            * glam::Mat4::from_rotation_y((-135f32).to_radians())
+            * glam::Mat4::from_rotation_z(25f32.to_radians())
+            * glam::Mat4::from_scale(Vec3::splat(0.85));
+        let blocking = legacy_item_pose(false, 0.0, 0.0, ItemPose::Block, false).unwrap()
+            * modern_flat_display(false)
+            * legacy_display.inverse();
+        let got = blocking.transform_point3(Vec3::ZERO);
+        assert!(got.abs_diff_eq(origin, 1e-4), "{got} vs {origin}");
+        let got = blocking.transform_vector3(Vec3::Y);
+        assert!(got.abs_diff_eq(up, 1e-4), "{got} vs {up}");
+        // The plain held pose (1.8.9's use of an item with no block) is elsewhere.
+        let plain = legacy_item_pose(false, 0.0, 0.0, ItemPose::Using, false).unwrap()
+            * modern_flat_display(false)
+            * legacy_display.inverse();
+        assert!(!plain.transform_point3(Vec3::ZERO).abs_diff_eq(origin, 1e-2));
     }
 
     #[test]
