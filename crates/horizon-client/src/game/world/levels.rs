@@ -1521,28 +1521,20 @@ impl Game<'_> {
         result
     }
 
-    /// What `Game::tick` runs for a server's first level, after the window's lead.
+    /// What `Game::tick` runs for a server's first level.
+    ///
+    /// Only a logical server reaches this: its players are guests, swapped in for
+    /// their turns (`as_guest`), and the window's player is a client of it. A
+    /// connected client's copies of these shared parts (the clock's client
+    /// face, the weather levels, its time) move on the remote path instead.
     pub(super) fn tick_first_level(&mut self) -> Result<()> {
-        // Only a server ticks its own world from here: its players are guests, swapped in for
-        // their turns (`as_guest`), and the window's player is a client of it.
         self.ticks += 1;
         self.repro_tick();
-        let window = !self.is_logical_server();
-        if window {
-            self.track_experience_display();
-            self.tick_enchanting_book();
-        }
         // `/tick freeze` stops the world but not the player.
         let running = match self.level_pass.running {
             Some(running) => running,
             None => self.clock.world_runs(),
         };
-        if window {
-            // GameRenderer.tick: a wither's bar darkens the world, then fades;
-            // the activated item counts down.
-            self.boss_overlay.tick_darken(running);
-            self.tick_item_activation();
-        }
         span("mods_inventory_ticks", || self.native_inventory_ticks());
         if running {
             // `MinecraftServer.tickChildren`: `commandFunctions` runs before
@@ -1588,9 +1580,6 @@ impl Game<'_> {
             self.advance_clock();
             // `ServerLevel.tickTime`, once the clock has moved on.
             span("scheduled_functions", || self.run_scheduled_functions());
-        }
-        if window && self.use_delay > 0 {
-            self.use_delay -= 1;
         }
         self.tick_totem();
         self.update_totem_ready();
@@ -2190,6 +2179,27 @@ mod tests {
         game.build_registries();
         game.set_allow_commands(true);
         game
+    }
+
+    /// A client with no connection simulates nothing: its tick runs the
+    /// window lead only, so the world's time and entities stand still. The
+    /// authoritative ticks are a logical server's alone (`tick_server`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_disconnected_clients_tick_runs_no_world() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.world.game_time = 41;
+            game.spawn_primed_tnt(
+                horizon_core::position::BlockPos::new(0, 64, 0),
+                false,
+                None,
+                None,
+            );
+            let fuse = game.tnts[0].fuse;
+            game.tick().unwrap();
+            assert_eq!(game.world.game_time, 41);
+            assert_eq!(game.tnts[0].fuse, fuse);
+        });
     }
 
     /// `WorldBorderCommand.setSize` from `/worldborder add` with a time: the
