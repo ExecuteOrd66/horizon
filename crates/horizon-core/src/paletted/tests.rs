@@ -1172,8 +1172,20 @@ fn pack_words_and_specialized_unpack_match_baseline_across_widths() {
             let mut mapped = vec![0u32; 4096];
             c.unpack_ids_mapped(&mut mapped, list);
             assert_eq!(mapped, values, "unpack_ids_mapped distinct={distinct}");
+
+            let mut mapped_u32 = vec![0u32; 4096];
+            c.unpack_ids_mapped_u32(&mut mapped_u32, list);
+            assert_eq!(
+                mapped_u32, values,
+                "unpack_ids_mapped_u32 distinct={distinct}"
+            );
         }
     }
+    // Single-value palette leaves `out` untouched for `unpack_ids_mapped_u32`.
+    let single = PalettedContainer::new(BLOCKS, 42);
+    let mut untouched = vec![99u32; 4096];
+    single.unpack_ids_mapped_u32(&mut untouched, &[42]);
+    assert!(untouched.iter().all(|&v| v == 99));
     for bits in 1..=16u8 {
         let m = mask(bits) as u32;
         let ids: Vec<u32> = (0..4096).map(|i| (i as u32 * 13) & m).collect();

@@ -41,6 +41,8 @@ mod wasm;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86;
 
+pub mod unpack;
+
 use core::ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign};
 use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
