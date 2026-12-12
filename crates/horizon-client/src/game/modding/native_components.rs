@@ -1196,7 +1196,11 @@ mod combat_query_tests {
                     .models
                     .prototypes,
             );
-            let prototype = prototypes.get_mut("minecraft:diamond_sword").unwrap();
+            let prototype = prototypes
+                .get_mut("minecraft:diamond_sword")
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
             prototype.insert(
                 "minecraft:enchantments".into(),
                 serde_json::json!({"minecraft:sharpness": 3}),
