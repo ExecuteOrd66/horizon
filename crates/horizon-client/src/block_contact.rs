@@ -211,6 +211,94 @@ pub enum Share<'a> {
     },
 }
 
+impl KeptWalk {
+    /// The call found no block to be inside of, with its entity alive: every cell it
+    /// visited was air.
+    pub fn found_nothing(&self) -> bool {
+        self.alive && self.found.hits.is_empty()
+    }
+}
+
+/// Whether sweeping `movements` finds no block to be inside of (what
+/// [`sweep_movements`] would visit, without visiting): the check a debug build runs on every sweep left out.
+pub fn finds_nothing<W: InsideWalk>(
+    walk: &W,
+    movements: &[horizon_world::entity_move::MovementRecord],
+) -> bool {
+    movements.iter().all(|movement| {
+        let mut nothing = true;
+        let _ = sweep_movement_segments::<()>(*movement, |from, to, budget| {
+            let deflated = walk
+                .bounds_at(to)
+                .deflate(horizon_core::geometry::Vec3::new(1.0e-5, 1.0e-5, 1.0e-5));
+            let found = collect_inside_blocks(walk, from, to, deflated, budget);
+            nothing &= found.hits.is_empty();
+            Ok(found.iterations + 1)
+        });
+        nothing
+    })
+}
+
+/// The bits of a box's corners, for [`QuietBox`].
+pub fn bounds_bits(b: horizon_core::geometry::Aabb) -> [u64; 6] {
+    let (lo, hi) = (b.min_position(), b.max_position());
+    [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z].map(f64::to_bits)
+}
+
+/// "Nothing to be inside of around this box": a body that stands where it stood, in
+/// a box whose blocks were not written, sweeps the same cells of air the tick before. Kept for the box `bounds` of
+/// a body that did not move, after a sweep of its standstill found no block at all (every cell it read was air),
+/// with the sections of the cells one block around the box (`BoxMemo`: as the chunk map and their write counts
+/// say). While the box is the same and no block of those cells may have changed, [`sweep_movements`] of its still
+/// move would read the same cells (the cells the deflated box reaches lie in them) and find air again, so it is left
+/// out.
+#[derive(Clone, Debug)]
+pub struct QuietBox {
+    bounds: [u64; 6],
+    memo: crate::lan::box_memo::BoxMemo,
+}
+
+impl QuietBox {
+    /// What a sweep of a body whose box is `bounds`, standing at `key` (its position's bits), found: nothing but
+    /// air in the cells around the box now. None when the box is not finite or reaches too many sections.
+    pub fn learn(
+        world: &crate::world::World,
+        bounds: horizon_core::geometry::Aabb,
+        key: [u64; 3],
+        facts: (usize, usize),
+    ) -> Option<Self> {
+        let (lo, hi) = (bounds.min_position(), bounds.max_position());
+        let near = |v: f64| v.is_finite() && v.abs() < 1.0e9;
+        if ![lo.x, lo.y, lo.z, hi.x, hi.y, hi.z].into_iter().all(near) {
+            return None;
+        }
+        let cell = |v: f64, margin: i32| v.floor() as i32 + margin;
+        let memo = crate::lan::box_memo::BoxMemo::keep(
+            world,
+            key,
+            facts,
+            [cell(lo.x, -1), cell(lo.y, -1), cell(lo.z, -1)],
+            [cell(hi.x, 1), cell(hi.y, 1), cell(hi.z, 1)],
+        )?;
+        Some(Self {
+            bounds: bounds_bits(bounds),
+            memo,
+        })
+    }
+
+    /// Whether the answer holds for a body whose box is `bounds` at `key`: the same box, the same block table, and
+    /// no block of the cells written since.
+    pub fn holds(
+        &mut self,
+        world: &crate::world::World,
+        bounds: horizon_core::geometry::Aabb,
+        key: [u64; 3],
+        facts: (usize, usize),
+    ) -> bool {
+        self.bounds == bounds_bits(bounds) && self.memo.holds(world, key, facts)
+    }
+}
+
 /// The cells of the box `deflated` swept from `from` to `to` (the collecting half of `Entity.checkInsideBlocks`).
 fn collect_inside_blocks<W: InsideWalk>(
     walk: &W,
@@ -1257,5 +1345,74 @@ mod tests {
         let (mut reference, moves) = shared_fixture();
         walk(&mut reference, &moves);
         assert_eq!(grid.visits, reference.visits);
+    }
+
+    /// `finds_nothing` says "nothing" exactly where a sweep visits nothing: an empty
+    /// grid, a dead entity, and not where the fixture's blocks are.
+    #[test]
+    fn finds_nothing_agrees_with_a_sweep_that_visits() {
+        let (mut grid, moves) = shared_fixture();
+        assert!(!super::finds_nothing(&grid, &moves));
+        walk(&mut grid, &moves);
+        assert!(!grid.visits.is_empty());
+        let empty = Grid {
+            alive: true,
+            ..Grid::default()
+        };
+        assert!(super::finds_nothing(&empty, &moves));
+        let (mut dead, moves) = shared_fixture();
+        dead.alive = false;
+        assert!(super::finds_nothing(&dead, &moves));
+        dead.visits.clear();
+        walk(&mut dead, &moves);
+        assert!(dead.visits.is_empty());
+    }
+
+    /// A quiet box holds for its own box and key while no block of the cells around it
+    /// may have changed (a write elsewhere, in another section of its column, leaves it), and not after a write in
+    /// them, for another box, key or block table.
+    #[test]
+    fn a_quiet_box_holds_until_a_block_around_it_is_written() {
+        use crate::world::World;
+        use horizon_core::geometry::{Aabb, Vec3};
+        use std::sync::Arc;
+        let mut w = World::new(BlockStateId(0), 0);
+        for (x, z) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            w.chunks
+                .insert((x, z), Arc::new(crate::chunk::Chunk::empty(x, z)));
+        }
+        let bounds = Aabb::new(Vec3::new(5.7, 64.0, 5.7), Vec3::new(6.3, 65.8, 6.3));
+        let (key, facts) = ([1, 2, 3], (9, 0));
+        let mut quiet = super::QuietBox::learn(&w, bounds, key, facts).unwrap();
+        assert!(quiet.holds(&w, bounds, key, facts));
+        w.set(20, 64, 20, BlockStateId(1)).unwrap();
+        assert!(
+            quiet.holds(&w, bounds, key, facts),
+            "a write in another chunk"
+        );
+        w.set(15, 120, 15, BlockStateId(1)).unwrap();
+        assert!(
+            quiet.holds(&w, bounds, key, facts),
+            "a write in another section of its column"
+        );
+        let other = Aabb::new(Vec3::new(5.7, 64.0, 5.7), Vec3::new(6.3, 65.6, 6.3));
+        assert!(!quiet.holds(&w, other, key, facts), "another box");
+        assert!(
+            !quiet.holds(&w, bounds, [1, 2, 4], facts),
+            "another position"
+        );
+        assert!(
+            !quiet.holds(&w, bounds, key, (10, 0)),
+            "another block table"
+        );
+        // A block one cell beside the box, in the cells kept: the answer is gone.
+        w.set(7, 65, 6, BlockStateId(1)).unwrap();
+        assert!(
+            !quiet.holds(&w, bounds, key, facts),
+            "a write around the box"
+        );
+        // A box that is not a number is never kept.
+        let nan = Aabb::new(Vec3::new(f64::NAN, 64.0, 5.7), Vec3::new(6.3, 65.8, 6.3));
+        assert!(super::QuietBox::learn(&w, nan, key, facts).is_none());
     }
 }
