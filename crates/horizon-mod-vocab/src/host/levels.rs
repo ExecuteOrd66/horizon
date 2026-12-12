@@ -970,6 +970,43 @@ pub trait LevelsBackendMut {
         reason: SpawnReason,
     ) -> Option<EntityRef>;
     /// Side: server.
+    /// Spawns an entity of `kind` at `pos` in the level as `spawn` describes
+    /// ([`EntitySpawn`]); its [`SpawnBody`] names the family, and a kind of
+    /// another family answers None.
+    /// - `General`: a general entity type a mod declared (`mymod:hull`, from
+    ///   `declare_general_entity`), made as a mod's `new Entity(type, level)`,
+    ///   `setPos` and `Level.addFreshEntity` make one: a new random UUID, the
+    ///   spawn's velocity and rotation (yaw and pitch 0 for `None`), no payload
+    ///   bytes at the type's declared payload version. The type creates it
+    ///   (`entity_constructing`), it joins the level (`entity_join_level`, not
+    ///   loaded from disk) and ticks through its `general_entity_tick` from the
+    ///   level's next entity pass; a `Save` type is saved with its chunk. Its
+    ///   own state goes into attachments on the returned handle, in the same
+    ///   call or transaction. Any mod may spawn any declared type.
+    /// - `Living`: a mob, as [`level_spawn_mob`](Self::level_spawn_mob) makes it
+    ///   with the body's reason; a velocity or rotation is then set on it, as a
+    ///   mod's own `setDeltaMovement` and `setYRot` after the spawn would.
+    /// - `Thrown`: not backed by Horizon yet; always None with nothing spawned.
+    ///
+    /// The new entity as a handle. None, with nothing spawned, for a kind not
+    /// of the body's family (a vanilla kind or a mob for `General`), an owner
+    /// (no family spawned here keeps one yet), a velocity or rotation that
+    /// isn't finite, a position that isn't finite or is outside the spawnable
+    /// bounds (`Level.isInSpawnableBounds`), an unloaded chunk, a stale handle,
+    /// a level not in place, a client, the entity ids exhausted, a
+    /// `finalize_spawn` that cancelled a mob, or an entity a mod kept out.
+    /// Inside a transaction (an `EntityPart` tick's included) its join waits for the root commit,
+    /// so a mod keeping it out is not known at the call: the handle is returned and reads stale
+    /// from the commit on.
+    #[access(WorldOnly)]
+    fn level_spawn_entity(
+        &mut self,
+        level: LevelRef,
+        kind: &str,
+        pos: [f64; 3],
+        spawn: &EntitySpawn,
+    ) -> Option<EntityRef>;
+    /// Side: server.
     /// Sets the level's natural spawning limits ([`SpawnLimits`]), from the next
     /// spawn pass on. They hold until the world closes, while the level is
     /// parked and across its closing and opening again, and are not saved: the

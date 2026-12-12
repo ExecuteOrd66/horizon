@@ -1055,6 +1055,57 @@ pub enum SpawnReason {
     DimensionTravel,
 }
 
+/// How [`LevelRef::spawn_entity`](crate::LevelRef) makes a new entity: what it starts with and
+/// which family of entity it is. Start from [`EntitySpawn::new`] and set the fields wanted.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct EntitySpawn {
+    /// `Entity.setDeltaMovement` before it moves: blocks per tick. Zero by default.
+    pub velocity: [f64; 3],
+    /// Yaw and pitch in degrees (`setYRot`, `setXRot`); `None` keeps the rotation the entity
+    /// type gives a new entity of its own (a mob's random yaw, a general entity's 0 and 0).
+    pub rotation: Option<[f32; 2]>,
+    /// The entity it belongs to, for the families that keep one. No family Horizon spawns
+    /// this way keeps one yet, so a spawn that names an owner answers `None`.
+    pub owner: Option<EntityRef>,
+    /// The family of entity, with what only that family needs.
+    pub body: SpawnBody,
+}
+
+impl EntitySpawn {
+    /// A spawn of `body` at rest: no velocity, the type's own rotation, no owner.
+    pub fn new(body: SpawnBody) -> Self {
+        Self {
+            velocity: [0.0; 3],
+            rotation: None,
+            owner: None,
+            body,
+        }
+    }
+}
+
+/// The family of entity an [`EntitySpawn`] makes. A kind of another family answers `None`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum SpawnBody {
+    /// A thrown item projectile (a snowball, an egg) carrying `item`. Horizon does not make
+    /// these through `spawn_entity` yet: such a spawn answers `None` with nothing spawned.
+    Thrown {
+        /// The item it carries and shows.
+        item: ItemStack,
+    },
+    /// A mob, made as `EntityType.spawn` makes one with `reason` (`LevelRef::spawn_mob`).
+    Living {
+        /// Why it spawns: what `finalize_spawn` is told.
+        reason: SpawnReason,
+    },
+    /// A general entity type a mod declared (`Registrar::declare_general_entity`). It starts
+    /// with no payload bytes; its own state goes into attachments on the returned handle.
+    General,
+}
+
 /// The local difficulty at a spawn (`DifficultyInstance`): what `finalize_spawn` reads and
 /// may change before the mob is finalized.
 #[derive(Clone, Copy, Debug, PartialEq)]
