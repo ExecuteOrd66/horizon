@@ -2357,6 +2357,7 @@ fn configure(
                 cfg::Serverbound::CookieResponse(_) => {
                     return refuse_cookie_in_configuration(c, shared, user);
                 }
+                cfg::Serverbound::SelectKnownPacks(_) => return Err(UNEXPECTED_TASK.into()),
                 _ => {}
             }
         }
@@ -2474,6 +2475,7 @@ fn configure(
             cfg::Serverbound::CookieResponse(_) => {
                 return refuse_cookie_in_configuration(c, shared, user);
             }
+            cfg::Serverbound::SelectKnownPacks(_) => return Err(UNEXPECTED_TASK.into()),
             _ => {}
         }
     }
@@ -2822,9 +2824,7 @@ fn accept_code_of_conduct(
         .map_err(e)?;
     wait_alive(c, transport, negotiation, limit, |packet| match packet {
         Ok(cfg::Serverbound::AcceptCodeOfConduct(_)) => Some(Ok(())),
-        Ok(cfg::Serverbound::FinishConfiguration(_)) => {
-            Some(Err("Unexpected configuration task".to_owned()))
-        }
+        Ok(cfg::Serverbound::FinishConfiguration(_)) => Some(Err(UNEXPECTED_TASK.to_owned())),
         Ok(cfg::Serverbound::ClientInformation(i)) => {
             *info = i;
             None
@@ -2838,6 +2838,21 @@ fn accept_code_of_conduct(
 /// keep-alive every `KEEP_ALIVE_EVERY` meanwhile
 /// (ServerConfigurationPacketListenerImpl.tick), for at most `limit` over the
 /// network: the reader's deadline ends a wait the player never answers.
+/// ServerConfigurationPacketListenerImpl.finishCurrentTask of a task that is not the current one
+/// throws, an error that drops the connection.
+const UNEXPECTED_TASK: &str = "Unexpected configuration task";
+
+/// handleSelectKnownPacks after the known packs were answered: its `finishCurrentTask` is of a
+/// finished task. Dropping the connection also stops a client sending lists only to be decoded.
+fn known_packs_answered(
+    packet: Result<cfg::Serverbound, String>,
+) -> Result<cfg::Serverbound, String> {
+    match packet {
+        Ok(cfg::Serverbound::SelectKnownPacks(_)) => Err(UNEXPECTED_TASK.to_owned()),
+        packet => packet,
+    }
+}
+
 fn wait_alive<T>(
     c: &mut ConfigIo<'_>,
     transport: &Transport,
@@ -2891,7 +2906,7 @@ fn wait_alive_unbounded<T>(
                     Ok(None) => continue,
                     Err(e) => Err(e),
                 };
-                if let Some(result) = answer(packet) {
+                if let Some(result) = answer(known_packs_answered(packet)) {
                     break result;
                 }
             };
@@ -2973,7 +2988,7 @@ fn wait_alive_unbounded<T>(
                         Err(error) => break Err(error),
                     }
                 }
-                if let Some(result) = answer(packet) {
+                if let Some(result) = answer(known_packs_answered(packet)) {
                     break result;
                 }
             };
@@ -3149,6 +3164,29 @@ impl PlayConn {
             .singleplayer_profile
             .as_ref()
             .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(&self.name))
+    }
+    /// A decoded event the game's queue refused: held to retry while that is only pressure, but a
+    /// packet larger than the whole queue could never be taken, and holding it would keep its
+    /// memory until the connection timed out. Such a packet is malformed: it disconnects.
+    fn refused(&mut self, err: crate::net::ingress::Refused<NetEvent>) -> io_pool::Verdict {
+        use io_pool::Verdict;
+        match err.reason {
+            crate::net::ingress::Refusal::Pressure if self.shared.events.fits(&err.value) => {
+                self.deferred = Some(err.value);
+                Verdict::Defer
+            }
+            crate::net::ingress::Refusal::Pressure => {
+                if let NetEvent::Packet(_, packet, bytes) = &err.value {
+                    self.undrained.taken(*bytes);
+                    return Verdict::Close(format!(
+                        "Invalid packet {}: larger than the incoming queue",
+                        packet.id()
+                    ));
+                }
+                Verdict::Close("incoming event larger than the incoming queue".to_owned())
+            }
+            crate::net::ingress::Refusal::Closed => Verdict::Close("server closed".to_owned()),
+        }
     }
 }
 impl io_pool::Session for PlayConn {
@@ -3329,11 +3367,7 @@ impl io_pool::Session for PlayConn {
                 let event = NetEvent::Packet(self.conn, Box::new(p), payload.len());
                 match self.shared.events.send(event) {
                     Ok(()) => Verdict::Go,
-                    Err(err) if err.reason == crate::net::ingress::Refusal::Pressure => {
-                        self.deferred = Some(err.value);
-                        Verdict::Defer
-                    }
-                    Err(_) => Verdict::Close("server closed".to_owned()),
+                    Err(err) => self.refused(err),
                 }
             }
             // A malformed packet disconnects like vanilla's decoder exception.
@@ -3347,11 +3381,7 @@ impl io_pool::Session for PlayConn {
         };
         match self.shared.events.send(event) {
             Ok(()) => Verdict::Go,
-            Err(err) if err.reason == crate::net::ingress::Refusal::Pressure => {
-                self.deferred = Some(err.value);
-                Verdict::Defer
-            }
-            Err(_) => Verdict::Close("server closed".to_owned()),
+            Err(err) => self.refused(err),
         }
     }
     /// ServerCommonPacketListenerImpl.keepConnectionAlive: a keep-alive 15 s
@@ -4000,6 +4030,39 @@ mod tests {
         .unwrap();
         let announced = io.channels.announced.as_ref().map(|list| list.list());
         assert_eq!(announced, Some(vec!["voicechat:secret".to_owned()]));
+    }
+
+    /// handleSelectKnownPacks once the packs were answered finishes a task that is not current,
+    /// which drops the connection: a configuration wait does not decode such lists forever.
+    #[test]
+    fn known_packs_sent_again_during_a_configuration_wait_disconnect() {
+        use horizon_protocol::connection::Pipe;
+        let (client, server) = Pipe::pair();
+        let mut client = Connection::local(client);
+        let mut server = Connection::local(server);
+        let again = cfg::Serverbound::SelectKnownPacks(cfg::SelectKnownPacks { packs: vec![] });
+        client.send(&again.encode()).unwrap();
+        let transport = Transport::empty();
+        let (events, _receiver) = super::super::event_channel_with_capacity(1 << 20);
+        let mut io = ConfigIo::new(&mut server, transport.clone(), events).unwrap();
+        let mut negotiation = horizon_protocol::payload_negotiation::Negotiation::new(
+            transport.local.manifest.clone(),
+        );
+        let mut info = ClientInformation::new(10);
+        let result = accept_code_of_conduct(
+            &mut io,
+            "Be kind.",
+            &mut info,
+            &transport,
+            &mut negotiation,
+            PROMPT_LIMIT,
+        );
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains(UNEXPECTED_TASK)),
+            "{result:?}"
+        );
     }
 
     /// A client that keeps the connection alive but never answers a prompt (here the code of
@@ -6234,6 +6297,48 @@ mod handshake_hook_tests {
                 play::Serverbound::AcceptTeleportation(play::AcceptTeleportation { id: 42, .. })
             )
         )));
+    }
+
+    /// A decoded packet charged past the whole ingress budget can never be queued: it closes the
+    /// connection instead of being held (with its memory) until the keep-alive timeout.
+    #[test]
+    fn play_conn_closes_on_an_event_larger_than_the_ingress_budget() {
+        use io_pool::Verdict;
+        let lan = lan();
+        let undrained = Arc::new(Undrained::default());
+        let mut c = PlayConn {
+            payload_sender: PlayerSender::disabled(),
+            payload_transport: Transport::empty(),
+            conn: 9,
+            shared: lan.shared.clone(),
+            uuid: 9,
+            name: "p".to_owned(),
+            required_pack: false,
+            rate: None,
+            watch: Arc::new(KeepAliveWatch {
+                start: Instant::now(),
+                alive: Arc::new(AtomicI64::new(-1)),
+            }),
+            latency: Arc::new(AtomicI32::new(0)),
+            sent_at: None,
+            next_keep_alive: Instant::now(),
+            counted: None,
+            undrained: undrained.clone(),
+            packet_counts: Arc::default(),
+            deferred: None,
+            far: None,
+        };
+        // Reserved, never written: the charge is the capacity, not touched pages.
+        let huge = play::Serverbound::Unknown(999, Vec::with_capacity(96 << 20));
+        assert!(undrained.handed(5));
+        let event = NetEvent::Packet(9, Box::new(huge), 5);
+        assert!(!lan.shared.events.fits(&event));
+        let refused = lan.shared.events.send(event).unwrap_err();
+        assert_eq!(refused.reason, crate::net::ingress::Refusal::Pressure);
+        assert!(matches!(c.refused(refused), Verdict::Close(_)));
+        assert!(c.deferred.is_none());
+        assert_eq!(undrained.packets.load(Ordering::Acquire), 0);
+        assert_eq!(undrained.bytes.load(Ordering::Acquire), 0);
     }
 
     #[test]

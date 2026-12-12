@@ -913,6 +913,17 @@ impl Game<'_> {
                         o.insert(key.into(), Comp::Array(list));
                     }
                 }
+                // `ComponentUtils.resolveStyle`: a `show_text` hover's
+                // contents resolve with the component's own context.
+                if let Some(Comp::Object(hover)) = o.get_mut("hover_event")
+                    && hover.get("action").and_then(Comp::as_str) == Some("show_text")
+                {
+                    for key in ["value", "contents"] {
+                        if let Some(value) = hover.remove(key) {
+                            hover.insert(key.to_owned(), self.resolve_component(value));
+                        }
+                    }
+                }
                 Comp::Object(o)
             }
             Comp::Array(list) => Comp::Array(

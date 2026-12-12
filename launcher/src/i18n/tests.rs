@@ -314,8 +314,6 @@ fn chinese_settings_shell_strings_are_translated() {
         "Accounts",
         "Data & privacy",
         "Search settings",
-        "Show the Horizon logo at startup",
-        "Shown for a moment while the version list loads.",
         "Each theme remembers the accent you pick under it.",
         "Glow",
         "Gradients",

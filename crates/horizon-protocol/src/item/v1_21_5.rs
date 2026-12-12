@@ -76,6 +76,7 @@ fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Option<Vec<u8>>> {
                     }
                     let mut entities = Vec::with_capacity(r.initial_capacity(count));
                     for _ in 0..count {
+                        Reader::grow_charged(&mut entities, count);
                         entities.push(ids::entity_type(r.varint()?));
                     }
                     let entities: Vec<_> = entities.into_iter().filter(|id| *id >= 0).collect();
