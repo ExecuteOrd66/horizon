@@ -368,17 +368,17 @@ const MESH_ENTRIES: &str = "
 @group(2) @binding(1) var<uniform> horizon_mesh_draw: vec4<u32>;
 @group(2) @binding(2) var<storage, read> horizon_mesh_draw_meta: array<u32>;
 
-struct HorizonMaterialMeshPrimitive {
+struct horizon_MaterialMeshPrimitive {
     @builtin(triangle_indices) indices: vec3<u32>,
 }
 
-struct HorizonMaterialMeshOutput {
+struct horizon_MaterialMeshOutput {
     @builtin(vertex_count) vertex_count: u32,
     @builtin(primitive_count) primitive_count: u32,
     @builtin(vertices) vertices: array<HorizonMaterialOut, $MAX_VERTICES>,
-    @builtin(primitives) primitives: array<HorizonMaterialMeshPrimitive, $MAX_PRIMITIVES>,
+    @builtin(primitives) primitives: array<horizon_MaterialMeshPrimitive, $MAX_PRIMITIVES>,
 }
-var<workgroup> horizon_mesh_out: HorizonMaterialMeshOutput;
+var<workgroup> horizon_mesh_out: horizon_MaterialMeshOutput;
 
 fn horizon_mesh_slice_meta(wg: vec3<u32>) -> vec3<u32> {
     let is_cutout = horizon_mesh_draw.x == 2u;

@@ -4505,7 +4505,7 @@ mod tests {
             looks: None,
             mesh: Some(&mesh_shape),
         };
-        let (pack, _) = NativePack::new(
+        let (mut pack, _) = NativePack::new(
             &device,
             &queue,
             &terrain_shape,
@@ -4514,6 +4514,15 @@ mod tests {
             Default::default(),
         )
         .expect("NativePack::new must succeed for minimal [material] pack");
+        let hud = crate::hud::HudBatch::scratch([128, 128]);
+        let frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        pack.write(
+            &queue,
+            &frame,
+            [128, 128],
+            crate::gfx::output::DisplayValues::SDR,
+            None,
+        );
 
         let caps = pack.capabilities();
         assert!(caps.material, "pack must report material capability");
@@ -4915,11 +4924,11 @@ mod tests {
         let ref_color = read_tex_bytes(&color_tex, 4);
         let ref_depth = read_tex_bytes(&depth_tex, 4);
         let ref_surface = read_tex_bytes(&surface_tex, 16);
-        let lit_pixels = ref_color
+        let lit_pixels = ref_depth
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|px| **px != [0, 0, 0, 0])
+            .filter(|bytes| f32::from_le_bytes(**bytes) != 0.0)
             .count();
         assert!(
             lit_pixels > 500,
