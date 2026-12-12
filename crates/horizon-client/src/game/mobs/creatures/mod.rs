@@ -8741,12 +8741,9 @@ impl Game<'_> {
                     self.player_cape_geometry(mob, chest, camera, alpha as f32, packed, out);
                 }
                 if !invisible
-                    && let Some((_, name)) = self
-                        .remote_player_names()
-                        .into_iter()
-                        .find(|(id, _)| *id == mob.id)
+                    && let Some(name) = self.remote_player_name(mob.id)
                 {
-                    self.player_ears_geometry(mob, &name, camera, alpha as f32, packed, out);
+                    self.player_ears_geometry(mob, name, camera, alpha as f32, packed, out);
                 }
                 self.player_elytra_geometry(mob, chest, camera, alpha as f32, packed, out);
                 self.shoulder_parrots_geometry(mob, camera, alpha as f32, packed, out);
@@ -8971,7 +8968,8 @@ impl Game<'_> {
                 let m = glam::Mat4::from_translation(c)
                     * glam::Mat4::from_rotation_y((a.yaw - 90.0).to_radians())
                     * glam::Mat4::from_rotation_z((a.pitch + 90.0).to_radians());
-                let poses = horizon_client::mobs::anim::Poses::new(model);
+                let mut poses = horizon_client::mobs::anim::Poses::pooled();
+                poses.reset(model);
                 horizon_client::mobs::render::draw(
                     model,
                     m,
@@ -9003,7 +9001,8 @@ impl Game<'_> {
                 {
                     use horizon_core::geometry::trig;
                     let tc = a.age as f32 + alpha as f32;
-                    let mut poses = horizon_client::mobs::anim::Poses::new(model);
+                    let mut poses = horizon_client::mobs::anim::Poses::pooled();
+                    poses.reset(model);
                     poses.yrot("main", a.yaw.to_radians());
                     poses.xrot("main", a.pitch.to_radians());
                     let light = (packed & 0xFF) | ((15 * 16) << 8);
@@ -9057,7 +9056,8 @@ impl Game<'_> {
                     "entity/wither/wither"
                 };
                 if let (Some(model), Some(r)) = (model, atlas.sprites.get(tex).copied()) {
-                    let mut poses = horizon_client::mobs::anim::Poses::new(model);
+                    let mut poses = horizon_client::mobs::anim::Poses::pooled();
+                    poses.reset(model);
                     poses.yrot("head", a.yaw.to_radians());
                     poses.xrot("head", a.pitch.to_radians());
                     let base = glam::Mat4::from_translation(c)
