@@ -5362,6 +5362,10 @@ impl Mob {
 #[path = "mobs/lighting_tests.rs"]
 mod lighting_tests;
 
+#[cfg(test)]
+#[path = "mobs/content_box_tests.rs"]
+mod content_box_tests;
+
 /// `LivingEntity.elytraAnimationState`: eased wing angles and render interpolation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ElytraAnimation {

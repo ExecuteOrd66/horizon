@@ -734,6 +734,18 @@ only for attributes the template has; one it lacks stops the content root's buil
 { "template": "minecraft:zombie", "attributes": { "minecraft:max_health": 40.0, "minecraft:movement_speed": 0.3 } }
 ```
 
+A living type can declare its own box, `width` and `height` in blocks, as NeoForge's
+`EntityType.Builder.sized(width, height)` does. They come together, each finite and above 0, or the content root's
+build stops naming the file and the field. Its eyes are then vanilla's default for that box, `0.85 * height`. Left out,
+the type keeps its template's box and eyes. The box is what it collides, is hit and fits through gaps with; its model
+is still its template's, drawn at the template's size. A rider sits at the top of the declared box, vanilla's default
+seat for it, unless `passenger_attachments` places the seats; where the type itself rides, it sits as its template
+does:
+
+```json
+{ "template": "minecraft:zombie", "width": 0.6, "height": 1.8 }
+```
+
 A living type can set `sounds.ambient`, `sounds.hurt`, `sounds.death` and `sounds.step`:
 
 ```json
