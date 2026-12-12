@@ -823,7 +823,21 @@ impl PerlinNoise {
         out: &mut [f32],
         isa: Isa,
     ) {
-        add_points_kernel(isa, self, xs, ys, zs, freq, amplitude, out);
+        add_points_kernel(isa, self, xs, ys, zs, freq, amplitude, out, true);
+    }
+
+    /// Evaluates `out[i] = self.get3(xs[i], ys[i], zs[i])` for `i` in the common prefix of
+    /// `xs`, `ys`, `zs`, and `out` using `isa`, storing directly to preserve signed zero and
+    /// leaving any unpaired trailing elements of `out` unchanged.
+    pub(crate) fn sample_points_with_isa(
+        &self,
+        xs: &[f64],
+        ys: &[f64],
+        zs: &[f64],
+        out: &mut [f32],
+        isa: Isa,
+    ) {
+        add_points_kernel(isa, self, xs, ys, zs, 1.0, 1.0, out, false);
     }
 
     /// Evaluates `out[i] += amplitude * self.get3_y0(xs[i] * freq, zs[i] * freq)` across arbitrary
@@ -1888,7 +1902,10 @@ const PT_CHUNK: usize = 64;
 
 horizon_simd::kernel! {
     /// Evaluates `out[i] += amplitude * noise.get3(xs[i] * freq, ys[i] * freq, zs[i] * freq)`
-    /// using hardware LUT16 SIMD on AVX-512F / AVX2 / NEON and scalar `get3` on emulated-LUT ISAs.
+    /// when `accumulate` is true, or stores `out[i] = noise.get3(xs[i], ys[i], zs[i])` directly
+    /// when `accumulate` is false (preserving `-0.0` and leaving unpaired `out` slots untouched).
+    /// Uses hardware LUT16 SIMD on AVX-512F / AVX2 / NEON and scalar `get3` on emulated-LUT ISAs.
+    #[allow(clippy::too_many_arguments)]
     fn add_points_kernel<'a, S: Simd>(
         s: S,
         noise: &'a PerlinNoise,
@@ -1898,12 +1915,19 @@ horizon_simd::kernel! {
         freq: f64,
         amplitude: f32,
         out: &'a mut [f32],
+        accumulate: bool,
     ) {
         let len = out.len().min(xs.len()).min(ys.len()).min(zs.len());
         let n = S::F32_LANES;
         if !S::HAS_FAST_LUT16 || n < 4 || len < n {
-            for i in 0..len {
-                out[i] += amplitude * noise.get3(xs[i] * freq, ys[i] * freq, zs[i] * freq);
+            if accumulate {
+                for i in 0..len {
+                    out[i] += amplitude * noise.get3(xs[i] * freq, ys[i] * freq, zs[i] * freq);
+                }
+            } else {
+                for i in 0..len {
+                    out[i] = noise.get3(xs[i], ys[i], zs[i]);
+                }
             }
             return;
         }
@@ -1975,14 +1999,24 @@ horizon_simd::kernel! {
                     dot_point_lut(s, &lut_gx, &lut_gy, &lut_gz, &g_buf[7][k..k + n], dx1, dy1, dz1),
                 ];
                 let res = lerp3_v(fx, fy, fz, vals);
-                let cur = F32::load(s, &out[start + k..start + k + n]);
-                (cur + v_amp * res).store(&mut out[start + k..start + k + n]);
+                if accumulate {
+                    let cur = F32::load(s, &out[start + k..start + k + n]);
+                    (cur + v_amp * res).store(&mut out[start + k..start + k + n]);
+                } else {
+                    res.store(&mut out[start + k..start + k + n]);
+                }
                 k += n;
             }
             start += chunk;
         }
-        for i in start..len {
-            out[i] += amplitude * noise.get3(xs[i] * freq, ys[i] * freq, zs[i] * freq);
+        if accumulate {
+            for i in start..len {
+                out[i] += amplitude * noise.get3(xs[i] * freq, ys[i] * freq, zs[i] * freq);
+            }
+        } else {
+            for i in start..len {
+                out[i] = noise.get3(xs[i], ys[i], zs[i]);
+            }
         }
     }
 }
@@ -2728,6 +2762,66 @@ mod tests {
                 }
             }
         }
+
+        // Batch `sample_points` on raw `PerlinNoise` must preserve `-0.0` across all ISAs
+        // (both 1-point scalar fallback and multi-point SIMD lanes) and leave unpaired
+        // output slots untouched.
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        let mut zs = Vec::new();
+        for _ in 0..2 {
+            for x in zeros {
+                for y in zeros {
+                    for z in zeros {
+                        xs.push(x);
+                        ys.push(y);
+                        zs.push(z);
+                    }
+                }
+            }
+        }
+        let expected_raw: Vec<u32> = xs
+            .iter()
+            .zip(&ys)
+            .zip(&zs)
+            .map(|((&x, &y), &z)| reference_get3(x, y, z).to_bits())
+            .collect();
+        for isa in Isa::supported_list() {
+            // 1-point batch: (-0.0, -0.0, -0.0) -> -0.0.
+            let mut single = [7.0_f32, 9.0_f32];
+            noise.sample_points_with_isa(&[-0.0], &[-0.0], &[-0.0], &mut single, isa);
+            assert_eq!(single[0].to_bits(), (-0.0_f32).to_bits(), "{isa:?} 1pt");
+            assert_eq!(single[1].to_bits(), 9.0_f32.to_bits(), "{isa:?} unpaired");
+
+            // Empty coordinate slice leaves output untouched.
+            let mut untouched = [7.0_f32];
+            noise.sample_points_with_isa(&[], &[0.0], &[0.0], &mut untouched, isa);
+            assert_eq!(untouched[0].to_bits(), 7.0_f32.to_bits(), "{isa:?} empty");
+
+            // Multi-point batch exercises SIMD lanes (16 points) plus unpaired trailing sentinel.
+            let mut got = vec![42.0_f32; xs.len() + 1];
+            noise.sample_points_with_isa(&xs, &ys, &zs, &mut got, isa);
+            for (i, &exp) in expected_raw.iter().enumerate() {
+                assert_eq!(
+                    got[i].to_bits(),
+                    exp,
+                    "{isa:?} batch[{i}] ({:?}, {:?}, {:?})",
+                    xs[i],
+                    ys[i],
+                    zs[i]
+                );
+            }
+            assert_eq!(got[xs.len()].to_bits(), 42.0_f32.to_bits(), "{isa:?} tail");
+        }
+
+        // Also check through the `Noise::sample_points` trait method directly.
+        let mut trait_out = [7.0_f32; 2];
+        crate::noise::Noise::sample_points(&noise, &[-0.0], &[-0.0], &[-0.0], &mut trait_out);
+        assert_eq!(trait_out[0].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(trait_out[1].to_bits(), 7.0_f32.to_bits());
+        let mut trait_empty = [7.0_f32];
+        crate::noise::Noise::sample_points(&noise, &[], &[0.0], &[0.0], &mut trait_empty);
+        assert_eq!(trait_empty[0].to_bits(), 7.0_f32.to_bits());
     }
 
     /// An accepted all-zero needed mask returns immediately without touching the

@@ -47,8 +47,10 @@ pub trait Noise: Any + std::fmt::Debug + Send + Sync {
     ) -> Result<(), DensityError> {
         self.add_to_volume(buffer, volume, xz_scale, y_scale, amplitude)
     }
-    /// Evaluates `self.get3(xs[i], ys[i], zs[i])` across a batch of arbitrary coordinates,
-    /// matching scalar [`Noise::get3`] bit-for-bit.
+    /// Evaluates `self.get3(xs[i], ys[i], zs[i])` for `i` in
+    /// `0..out.len().min(xs.len()).min(ys.len()).min(zs.len())`, writing each result to `out[i]`
+    /// bit-for-bit identically to scalar [`Noise::get3`] and leaving any unpaired trailing
+    /// elements of `out` unchanged.
     fn sample_points(&self, xs: &[f64], ys: &[f64], zs: &[f64], out: &mut [f32]) {
         for (slot, ((&x, &y), &z)) in out.iter_mut().zip(xs.iter().zip(ys).zip(zs)) {
             *slot = self.get3(x, y, z);
@@ -88,12 +90,8 @@ impl Noise for PerlinNoise {
         PerlinNoise::add_to_needed(self, buffer, volume, xz_scale, y_scale, amplitude, needed)
     }
     fn sample_points(&self, xs: &[f64], ys: &[f64], zs: &[f64], out: &mut [f32]) {
-        // Safe to zero-initialize and accumulate (`0.0 + 1.0 * v`): every Perlin gradient has
-        // one zero component and the corner-0 product adds a `+0.0` term, so `PerlinNoise::get3`
-        // never returns `-0.0` (verified across all ISAs in `perlin::tests`).
-        out.fill(0.0);
         let isa = super::perlin::perlin_wisdom_isa();
-        self.add_points_with_isa(xs, ys, zs, 1.0, 1.0, out, isa);
+        self.sample_points_with_isa(xs, ys, zs, out, isa);
     }
 }
 impl Noise for SmearedPerlinNoise {
