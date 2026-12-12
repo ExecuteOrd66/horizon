@@ -12446,6 +12446,7 @@ pub(crate) fn run_with(
     // shared resources.
     let cache_dir = std::env::current_dir()?.join(".horizon-cache");
     horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
+    horizon_client::hud::decode_cache::set_cache_dir(&cache_dir);
     Behaviours::set_cache_dir(cache_dir);
     if !synchronous_startup(&options) {
         return run_loading(options, early_settings, vanilla_root, None, started);
