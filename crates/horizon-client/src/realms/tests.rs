@@ -372,6 +372,31 @@ fn the_settings_draft_starts_from_the_realm() {
     assert_eq!((bare.preference, bare.region), (1, None));
 }
 
+/// `EditBox.setValue` on refill: a server name or description past the fields'
+/// 32 UTF-16 units opens (and therefore saves) truncated to the prefix that
+/// fits, a character straddling the cut dropped whole.
+#[test]
+fn a_long_realm_name_and_description_open_truncated_to_the_field_limit() {
+    let server: RealmServer = serde_json::from_str(&format!(
+        r#"{{"id":7,"name":"{}😀","motd":"{}😀x"}}"#,
+        "a".repeat(31),
+        "b".repeat(30)
+    ))
+    .unwrap();
+    let draft = SettingsDraft::of(&server);
+    assert_eq!(draft.name, "a".repeat(31));
+    assert_eq!(draft.description, format!("{}😀", "b".repeat(30)));
+    let longer: RealmServer = serde_json::from_str(&format!(
+        r#"{{"id":7,"name":"{}","motd":"{}"}}"#,
+        "n".repeat(40),
+        "d".repeat(40)
+    ))
+    .unwrap();
+    let draft = SettingsDraft::of(&longer);
+    assert_eq!(draft.name, "n".repeat(32));
+    assert_eq!(draft.description, "d".repeat(32));
+}
+
 /// `ScrollableLayout`'s scissor: the region and open/close buttons live inside the
 /// scroll view, so one below it must not be drawn (nor clickable) outside the tab.
 #[test]
@@ -1347,4 +1372,38 @@ fn transfer_captions_round_decimal_midpoints_half_up() {
     assert_eq!(human_readable(512), "512 B");
     assert_eq!(human_readable(2560), "3 KB");
     assert_eq!(human_readable(1_342_177_280), "1.3 GB");
+}
+
+/// `AbstractSliderButton.onRelease` plays the down sound on every release of a
+/// held slider: the settings distance sliders and the slot-options /
+/// edit-code sliders report the release, and a release holding nothing is silent.
+#[test]
+fn releasing_a_held_realms_slider_reports_the_click_once() {
+    let mut screen = listed(Vec::new());
+    assert!(!screen.release(), "nothing held, no click");
+
+    screen.settings_slider = Some(0);
+    assert!(screen.release(), "the render-distance slider clicks");
+    assert_eq!(screen.settings_slider, None);
+    assert!(!screen.release(), "already released");
+
+    screen.other_slider = Some(1);
+    assert!(screen.release(), "the spawn-protection slider clicks");
+    assert_eq!(screen.other_slider, None);
+
+    screen.other_slider = Some(2);
+    assert!(screen.release(), "the expiration slider clicks");
+
+    // `Title::release` forwards the held-slider report to its caller (the
+    // game plays the click), and stays silent when nothing is held.
+    let mut title = crate::title::Title::new(
+        std::path::PathBuf::new(),
+        std::path::Path::new("/nonexistent/horizon-test-resources"),
+        "",
+    );
+    let mut held = listed(Vec::new());
+    held.settings_slider = Some(0);
+    title.mode = crate::title::Mode::Realms(held);
+    assert!(title.release(), "the title forwards the held slider");
+    assert!(!title.release(), "nothing held through the title, no click");
 }

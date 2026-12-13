@@ -631,6 +631,33 @@ fn indirect_upload(
     Some((indirect_offset(range.start, 0), range))
 }
 
+/// Whether a frame may use the visibility buffer alongside mesh shaders: visibility
+/// resolve only shades mesh pages, so resident far-terrain LOD tiles disable it on mesh
+/// frames (keeping hardware mesh shaders active via the color pass).
+fn mesh_vis_frame_allowed(mesh_frame: bool, lods_empty: bool) -> bool {
+    !mesh_frame || lods_empty
+}
+
+/// Indirect draw ranges (`0..solid_draws`) for far-terrain LOD solid draws in a mesh
+/// frame, where near-section solid draws are handled by the mesh pipeline and `self.draws`
+/// begins with the LOD solid draws. Returns `(opaque_or_all, cutout)` ranges; when
+/// `solid_draws == 0`, both ranges are empty.
+fn mesh_lod_solid_ranges(
+    split_solid: bool,
+    opaque_end: usize,
+    cutout_start: usize,
+    solid_draws: u32,
+) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
+    if solid_draws == 0 {
+        return (0..0, 0..0);
+    }
+    if split_solid {
+        (0..opaque_end as u32, cutout_start as u32..solid_draws)
+    } else {
+        (0..solid_draws, 0..0)
+    }
+}
+
 /// On Vulkan, naga's SPIR-V writer leaves a loop it proves finite without the bound wgpu forces
 /// on every loop (`naga::back::bounded_loop`, THIRD_PARTY_NOTICES.md), so the driver's compiler
 /// sees its trip count; its HLSL and MSL writers still bound them all.
@@ -3078,6 +3105,7 @@ impl Renderer {
                 surface.get_capabilities(&adapter),
                 size,
                 previous.map(|renderer| renderer.config.present_mode),
+                window_on_wayland(&window),
                 previous.is_none(),
             )?),
             (None, _) => None,
@@ -3111,7 +3139,10 @@ impl Renderer {
                 Vec::new()
             };
             let config = wgpu::SurfaceConfiguration {
+                // Bound by the splitscreen compositor where it draws the frame on a window
+                // whose surface takes no copies (`gfx/compositor.rs`).
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
                 format,
@@ -5952,6 +5983,7 @@ impl Renderer {
             &surface,
             &self.surface_config(),
             self.hdr.as_ref(),
+            window_on_wayland(&self.window),
             &self.device_lost,
         );
         if let Err(e) = &configured {
@@ -7076,6 +7108,153 @@ impl Renderer {
             self.sections.set_min_y(layout.min_y());
         }
     }
+    /// A world was closed and the title draws next with this same renderer: what only
+    /// its world held is given back (#19332). A dimension change runs `clear_sections`
+    /// alone: the world stays, and every buffer it fills again keeps its room.
+    pub fn release_world_memory(&mut self, layout: crate::chunk::ColumnLayout) {
+        self.clear_sections(layout);
+        // `Occlusion::clear` parks the graph it dropped in `spare`, and `shrink_to_fit`
+        // leaves that and the queue at the peak view's size: a world that left has
+        // neither. `clear_sections` replaces it this way only on a layout change.
+        self.occlusion = occlusion::Occlusion::new(layout.min_y(), layout.sections() as i32);
+        // The clouds grew to the tallest layer drawn; a new renderer makes four vertices
+        // and a fresh mesh, whose vertex, cell and mask room starts empty.
+        self.cloud_mesh = Default::default();
+        let cloud_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let cloud_size = 4 * std::mem::size_of::<Vertex>() as u64;
+        if let Some(buffer) =
+            frame_targets::buffer(&self.device, "Cloud vertices", cloud_size, cloud_usage)
+        {
+            self.cloud_buffer = buffer;
+            self.cloud_capacity = 4;
+        }
+        // The Hi-Z pyramid and the depth it bound are the window's: the next world's
+        // first `bind_depth` makes them again.
+        if let Some(cull) = &mut self.cull {
+            cull.forget_depth();
+        }
+        // The visibility buffer's IDs and block tables were sized by a world's pages.
+        if let Some(vis) = &mut self.visbuf {
+            vis.release();
+        }
+        if let Some(gpu) = &mut self.gpu_culling {
+            gpu.release(&self.device);
+        }
+        // The staging buffers the world's load and meshing filled go now: `trim_idle` waits
+        // out a burst chunk `IDLE_OVERSIZED_FINISHES`, and the title writes little.
+        self.uploads.release_world();
+        self.section_uploads.release_world();
+        // Far tiles' maps and sets kept the peak's room.
+        self.lods.shrink_to_fit();
+        self.lod_cutout.shrink_to_fit();
+        self.lod_retiring.shrink_to_fit();
+        self.lod_leaving.shrink_to_fit();
+        self.lod_cull_free.shrink_to_fit();
+        self.static_entity_sections.clear();
+        self.static_entity_sections.shrink_to_fit();
+        self.reset_world_buffers();
+        // The skin's bind group still holds the entity buffer `reset_world_buffers` replaced.
+        if let Some(skin) = &mut self.entity_skin {
+            skin.forget_group();
+        }
+    }
+    /// The buffers a world grew back to the sizes `Renderer::new` makes; a world that
+    /// left fills them again at its own (#19332). One the device has no room for keeps
+    /// the buffer it had: the next frame grows it as before.
+    fn reset_world_buffers(&mut self) {
+        let instance_capacity = 4096;
+        let vertex_usage =
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE;
+        if self.instance_capacity > instance_capacity
+            && let Some(buffer) = frame_targets::buffer(
+                &self.device,
+                "Section origins",
+                instance_capacity * 16,
+                vertex_usage,
+            )
+        {
+            self.instances = buffer;
+            self.instance_capacity = instance_capacity;
+        }
+        let prepared_capacity = 64;
+        let prepared_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        if self.prepared_instance_capacity > prepared_capacity
+            && let Some(buffer) = frame_targets::buffer(
+                &self.device,
+                "Prepared model instances",
+                prepared_capacity * std::mem::size_of::<PreparedModelInstance>() as u64,
+                prepared_usage,
+            )
+        {
+            self.prepared_instance_buffer = buffer;
+            self.prepared_instance_capacity = prepared_capacity;
+        }
+        let entity_capacity = 1 << 14;
+        let entity_usage = self.entity_usage();
+        if self.entity_capacity > entity_capacity
+            && let Some(buffer) = frame_targets::buffer(
+                &self.device,
+                "Entity vertices",
+                entity_capacity * std::mem::size_of::<Vertex>() as u64,
+                entity_usage,
+            )
+        {
+            self.entity_buffer = buffer;
+            self.entity_capacity = entity_capacity;
+        }
+        let debug_line_capacity = 4096;
+        if self.debug_line_capacity > debug_line_capacity
+            && let Some(buffer) = frame_targets::buffer(
+                &self.device,
+                "Debug lines",
+                32 * debug_line_capacity,
+                prepared_usage,
+            )
+        {
+            self.debug_line_buffer = buffer;
+            self.debug_line_capacity = debug_line_capacity;
+        }
+        let screen_capacity = 64;
+        if self.screen_capacity > screen_capacity
+            && let Some(buffer) = frame_targets::buffer(
+                &self.device,
+                "Screen effect vertices",
+                screen_capacity * std::mem::size_of::<crate::screen_effects::ScreenVertex>() as u64,
+                prepared_usage,
+            )
+        {
+            self.screen_buffer = buffer;
+            self.screen_capacity = screen_capacity;
+        }
+        let indirect_capacity = 1024;
+        if self.indirect_capacity > indirect_capacity {
+            let usage = if self.multi_draw {
+                wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::COPY_DST
+            };
+            if let Some(buffer) =
+                frame_targets::buffer(&self.device, "Section draws", indirect_capacity * 20, usage)
+            {
+                self.indirect = buffer;
+                self.indirect_capacity = indirect_capacity;
+            }
+        }
+        let index_quads = 1 << 16;
+        if self.index_quads > index_quads
+            && let Some(buffer) = Self::quad_indices(&self.device, index_quads)
+        {
+            self.indices = buffer;
+            self.index_quads = index_quads;
+        }
+        let static_index_quads = 1 << 14;
+        if self.static_entity_index_quads > static_index_quads
+            && let Some(buffer) = Self::quad_indices(&self.device, static_index_quads)
+        {
+            self.static_entity_indices = buffer;
+            self.static_entity_index_quads = static_index_quads;
+        }
+    }
     /// Lays the sections out as `translucent_split` says for the shader pack that
     /// runs, before a world frame draws them. A change drops every section and far
     /// tile, as a new renderer has none, and changes the sorted indices' arena with
@@ -7375,11 +7554,17 @@ impl Renderer {
         surface: &wgpu::Surface<'_>,
         config: &wgpu::SurfaceConfiguration,
         hdr: Option<&hdr::Hdr>,
+        direct_scanout: bool,
         device_lost: &std::sync::atomic::AtomicBool,
     ) -> std::result::Result<(), String> {
-        // Every configuration goes through here, so the frames ahead always follow the mode.
+        // Every configuration goes through here, so the frames ahead always follow the mode
+        // (and the compositor, #23086): the first setup, a resize or HDR switch, and the
+        // retry after a refusal or a lost device all configure the same way.
         let config = &wgpu::SurfaceConfiguration {
-            desired_maximum_frame_latency: output_apply::frame_latency(config.present_mode),
+            desired_maximum_frame_latency: output_apply::frame_latency(
+                config.present_mode,
+                direct_scanout,
+            ),
             ..config.clone()
         };
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -7416,6 +7601,7 @@ impl Renderer {
                 surface,
                 &self.surface_config(),
                 self.hdr.as_ref(),
+                window_on_wayland(&self.window),
                 &self.device_lost,
             )
         {
@@ -9141,6 +9327,10 @@ impl Renderer {
         if checks.is_none() {
             frame_targets::begin_frame();
             if self.depth.is_none() && !self.remake_depth() {
+                // The over-pack depth is window-sized too: let go of it before trying again.
+                if let Some(primitives) = &mut self.pack_primitives {
+                    primitives.release();
+                }
                 self.frame_given_up();
                 return self.refuse(NotDrawn::NoRoom);
             }
@@ -9199,6 +9389,7 @@ impl Renderer {
                 surface,
                 &self.surface_config(),
                 self.hdr.as_ref(),
+                window_on_wayland(&self.window),
                 &self.device_lost,
             )
             .is_err()
@@ -11006,8 +11197,20 @@ impl Renderer {
         let primitives_after_pack =
             world_primitives && pack_post && pack_writes_depth && scaled.is_some();
         let pass_primitives = world_primitives && !primitives_after_pack;
-        if !primitives_after_pack && let Some(p) = &mut self.pack_primitives {
-            p.release();
+        // The over-pack pass's converted depth outlives frames without mod primitives, so a mod
+        // drawing on some frames only doesn't make it again each time; without a pack writing
+        // depth, nothing is kept.
+        if let Some(primitives) = &mut self.pack_primitives {
+            let pack_depth = pack_post
+                && pack_writes_depth
+                && (self.pack_post.as_ref())
+                    .and_then(|p| p.1.as_ref())
+                    .is_some_and(|p| p.depth_texture().is_some());
+            if pack_depth {
+                primitives.keep_for([target_texture.width(), target_texture.height()]);
+            } else {
+                primitives.release();
+            }
         }
         // GameRenderer.useImprovedTransparency. A shader pack keeps its own
         // path. Without the room for its targets (#13624) this frame draws translucent things
@@ -11960,6 +12163,23 @@ impl Renderer {
             // When two-phase mesh Hi-Z is active, both the color and visbuffer ID paths issue a
             // second pair of indirect mesh commands per active page (opaque + cutout).
             let phase2_mesh_calls = if mesh_occluding { mesh_calls } else { 0 };
+            let lod_solid_calls = if solid_draws == 0 {
+                0
+            } else if self.multi_draw && self.info.backend != wgpu::Backend::Metal {
+                let (first, second) =
+                    mesh_lod_solid_ranges(split_solid, opaque_end, cutout_start, solid_draws);
+                let runs = |range: std::ops::Range<u32>| {
+                    (range.start as usize..range.end as usize)
+                        .filter(|&i| {
+                            i == range.start as usize
+                                || self.draw_pages[i] != self.draw_pages[i - 1]
+                        })
+                        .count()
+                };
+                runs(first) + runs(second)
+            } else {
+                solid_draws as usize
+            };
             let translucent_calls = if flat_frame {
                 self.flat
                     .as_ref()
@@ -11973,7 +12193,8 @@ impl Renderer {
             } else {
                 translucent_draws as usize
             };
-            section_draw_calls = mesh_calls + phase2_mesh_calls + translucent_calls;
+            section_draw_calls =
+                mesh_calls + phase2_mesh_calls + lod_solid_calls + translucent_calls;
         }
         // The frame draws into whatever `target_texture` gave: the surface's image,
         // a readback stand-in in the frame's format (a 0.2 pack's float frame, with
@@ -12376,6 +12597,7 @@ impl Renderer {
         // Solid terrain through the visibility buffer (`visbuffer`): flat frames without a
         // pack drawing terrain, a material stage, a surface target or a shadow pass.
         let mut vis_frame = (flat_frame || mesh_frame)
+            && mesh_vis_frame_allowed(mesh_frame, self.lods.is_empty())
             && !msaa_on
             && !frame.title
             && !pack_terrain
@@ -12773,6 +12995,49 @@ impl Renderer {
                             mesh_terrain.draw_pack_solid(&mut pass, flat, pack_mesh);
                         } else {
                             mesh_terrain.draw_solid(&mut pass, flat, hdr);
+                        }
+                    }
+                    // Far-terrain LOD solid draws run once after the near-section mesh pass(es):
+                    // in two-phase Hi-Z frames this keeps LOD depth out of Phase 1's Hi-Z pyramid
+                    // (preventing false occlusion during near-section/LOD crossfades) while letting
+                    // early-Z reject LOD fragments behind all near terrain.
+                    let (lod_first, lod_cutout) =
+                        mesh_lod_solid_ranges(split_solid, opaque_end, cutout_start, solid_draws);
+                    if !lod_first.is_empty() || !lod_cutout.is_empty() {
+                        pass.set_bind_group(0, &self.group, &[]);
+                        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_vertex_buffer(1, self.instances.slice(..));
+                        pass.stage(self.own_timing.as_mut(), "lod solid terrain");
+                        if split_solid {
+                            if !lod_first.is_empty() {
+                                pass.set_pipeline(self.solid_opaque.get(hdr));
+                                self.draw_solid_sections(
+                                    &mut pass,
+                                    &self.indirect,
+                                    0,
+                                    lod_first.start,
+                                    lod_first.len() as u32,
+                                );
+                            }
+                            if !lod_cutout.is_empty() {
+                                pass.set_pipeline(self.solid_cutout.get(hdr));
+                                self.draw_solid_sections(
+                                    &mut pass,
+                                    &self.indirect,
+                                    0,
+                                    lod_cutout.start,
+                                    lod_cutout.len() as u32,
+                                );
+                            }
+                        } else {
+                            pass.set_pipeline(solid_pipeline);
+                            self.draw_solid_sections(
+                                &mut pass,
+                                &self.indirect,
+                                0,
+                                lod_first.start,
+                                lod_first.len() as u32,
+                            );
                         }
                     }
                     pass.set_bind_group(0, &self.group, &[]);
@@ -17714,6 +17979,27 @@ impl DisplayWatch {
     }
 }
 
+/// Whether `window` is a Wayland window: the compositor that scans fullscreen frames out
+/// directly and hands swapchain images back only at the refresh
+/// (`output_apply::frame_latency`). The window's own handle, so it holds with HDR output
+/// off (no watch), where the compositor has no colour management, and not on X11 inside a
+/// Wayland session. Read only when a surface is configured, never per frame.
+fn window_on_wayland(window: &Window) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use wgpu::rwh::{HasDisplayHandle, RawDisplayHandle};
+        matches!(
+            window.display_handle().map(|handle| handle.as_raw()),
+            Ok(RawDisplayHandle::Wayland(_))
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
 /// The log of what the system reports about the display: one line per change. The
 /// renderer is made anew a few times while the game starts and each asks again, and a
 /// slider dragged in the desktop's settings changes the values many times a second, so
@@ -18016,6 +18302,50 @@ mod shadow_caster_tests {
         );
         assert_eq!(draws, listed);
         assert_eq!(indirect_upload(&mut draws, false, None, false), None);
+    }
+
+    #[test]
+    fn mesh_vis_frame_disables_only_when_mesh_frame_has_lods() {
+        assert!(mesh_vis_frame_allowed(false, true));
+        assert!(mesh_vis_frame_allowed(false, false));
+        assert!(mesh_vis_frame_allowed(true, true));
+        assert!(!mesh_vis_frame_allowed(true, false));
+    }
+
+    #[test]
+    fn mesh_lod_solid_ranges_and_indirect_upload_match_mesh_frame_layout() {
+        // Empty draws: no LOD solid range and no indirect upload.
+        assert_eq!(mesh_lod_solid_ranges(false, 0, 0, 0), (0..0, 0..0));
+        assert_eq!(mesh_lod_solid_ranges(true, 0, 0, 0), (0..0, 0..0));
+        let mut empty: [[u32; 5]; 0] = [];
+        assert_eq!(indirect_upload(&mut empty, false, None, true), None);
+
+        // Translucent-only mesh frame: LOD solid ranges stay empty while translucent draws upload.
+        let mut translucent_only = [[6, 1, 0, 12, 5]];
+        assert_eq!(mesh_lod_solid_ranges(false, 0, 0, 0), (0..0, 0..0));
+        assert_eq!(
+            indirect_upload(&mut translucent_only, false, None, true),
+            Some((0, 0..1))
+        );
+
+        // Mesh frame with 3 LOD solid draws (2 opaque, 1 cutout) followed by 1 translucent draw.
+        let listed = [
+            [6, 1, 0, 0, 10],
+            [12, 1, 0, 16, 11],
+            [6, 1, 0, 32, 12],
+            [6, 1, 6, 48, 12],
+        ];
+        let mut draws = listed;
+        assert_eq!(mesh_lod_solid_ranges(false, 3, 0, 3), (0..3, 0..0));
+        assert_eq!(mesh_lod_solid_ranges(true, 2, 2, 3), (0..2, 2..3));
+        assert_eq!(
+            indirect_upload(&mut draws, false, None, true),
+            Some((0, 0..4))
+        );
+        // Instance indices (`visible.len() + lod_i`) remain intact for `self.instances`.
+        assert_eq!(draws, listed);
+        assert_eq!(indirect_offset(0, 0), 0);
+        assert_eq!(indirect_offset(2, 0), 40);
     }
 
     /// On the GPU, a `shaders/` pack's shadow solid draws drawn indirectly

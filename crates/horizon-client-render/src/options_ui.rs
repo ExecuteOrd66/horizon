@@ -370,6 +370,7 @@ impl Opt {
                 "options.modelPart.hat",
             ][i],
             Opt::SkinLayers3d => "horizon.options.three_d_skin_layers",
+            Opt::MacosShiftHotbarScrollFix => "horizon.options.macos_shift_hotbar_scroll_fix",
             Opt::MainHand => "options.mainHand",
             Opt::AllowServerListing => "options.allowServerListing",
             Opt::RealmsNotifications => "options.realmsNotifications.button",
@@ -491,6 +492,24 @@ impl Opt {
                 "options.musicToast.pauseMenu",
                 "options.musicToast.pauseMenuAndToast",
             ][s.file.int("musicToast").clamp(0, 2) as usize],
+            // Options.sharePresence: a tooltip per value.
+            Opt::SharePresence => [
+                "options.sharePresence.none",
+                "options.sharePresence.limited",
+                "options.sharePresence.all",
+            ][s.file.int("sharePresence").clamp(0, 2) as usize],
+            // Options.directionalAudio: a tooltip per value.
+            Opt::DirectionalAudio => {
+                if s.file.bool("directionalAudio") {
+                    "options.directionalAudio.on"
+                } else {
+                    "options.directionalAudio.off"
+                }
+            }
+            // Options.improvedTransparency's tooltip is the OIT one.
+            Opt::ImprovedTransparency => "options.improvedTransparency.oit",
+            // Options.realmsNotifications: the caption's `.button` is not in its tooltip key.
+            Opt::RealmsNotifications => "options.realmsNotifications",
             // InputQuirks.REPLACE_CTRL_KEY_WITH_CMD_KEY: Cmd+B on macOS.
             Opt::NarratorHotkey if cfg!(target_os = "macos") => {
                 "options.accessibility.narrator_hotkey.mac"
@@ -886,6 +905,7 @@ impl Opt {
             } else {
                 "options.off"
             }),
+            Opt::MacosShiftHotbarScrollFix => on_off(s.extras.macos_shift_hotbar_scroll_fix),
             Opt::ToggleAttack => tr(if s.toggle_attack {
                 "options.key.toggle"
             } else {
@@ -1217,6 +1237,9 @@ impl Opt {
             Opt::ToggleCrouch => s.toggle_crouch = !s.toggle_crouch,
             Opt::ToggleSprint => s.toggle_sprint = !s.toggle_sprint,
             Opt::SkinLayers3d => s.extras.three_d_skin_layers = !s.extras.three_d_skin_layers,
+            Opt::MacosShiftHotbarScrollFix => {
+                s.extras.macos_shift_hotbar_scroll_fix = !s.extras.macos_shift_hotbar_scroll_fix
+            }
             Opt::ToggleAttack => s.toggle_attack = !s.toggle_attack,
             Opt::ToggleUse => s.toggle_use = !s.toggle_use,
             Opt::AutoJump => s.auto_jump = !s.auto_jump,
@@ -2140,6 +2163,11 @@ fn tooltip_text(s: &Settings, wd: &Widget) -> Option<Text> {
     }
     let key = match act {
         Act::Cycle(opt) => Some(opt.tooltip_key(s)),
+        // A toggle, choice or colour button carries its setting's tooltip, like its slider.
+        Act::NativeSetting(i, j) => u16::try_from(*i)
+            .ok()
+            .zip(u16::try_from(*j).ok())
+            .map(|(i, j)| Opt::ModSetting(i, j).tooltip_key(s)),
         Act::Push(Page::Language) => Some("options.language.tooltip".into()),
         Act::Push(Page::Accessibility) => Some("options.accessibility.tooltip".into()),
         Act::PvpPreset => Some("horizon.pvp.preset.tooltip".into()),
@@ -3068,6 +3096,12 @@ impl OptionsUi {
                 )];
                 let controls = vanilla_control_options();
                 rows.extend(pairs(&controls));
+                // Horizon's macOS-only Shift-scroll fix (MC-266429), after
+                // vanilla's rows and off by default. A whole row: the caption
+                // is long in every language.
+                if cfg!(target_os = "macos") {
+                    rows.push(Row::Big(Opt::MacosShiftHotbarScrollFix));
+                }
                 // Horizon's controller page, after vanilla's rows.
                 rows.push(Row::Buttons(
                     button(
@@ -5195,7 +5229,13 @@ mod tests {
                     }
                     options
                 });
-        assert_eq!(options, vanilla_control_options());
+        let mut expected = vanilla_control_options();
+        // Horizon's macOS-only Shift-scroll fix (MC-266429) follows vanilla's
+        // rows on macOS, off by default.
+        if cfg!(target_os = "macos") {
+            expected.push(Opt::MacosShiftHotbarScrollFix);
+        }
+        assert_eq!(options, expected);
     }
 
     #[test]
@@ -5251,6 +5291,21 @@ mod tests {
         ] {
             assert!(!opt.available(), "{opt:?} still has no reader");
         }
+    }
+
+    #[test]
+    fn macos_shift_hotbar_scroll_fix_option_can_be_switched() {
+        // MC-266429: the hotbar wheel in play reads it, so it stays clickable.
+        assert!(Opt::MacosShiftHotbarScrollFix.available());
+        assert_eq!(
+            Opt::MacosShiftHotbarScrollFix.caption(),
+            "horizon.options.macos_shift_hotbar_scroll_fix"
+        );
+        let mut s = Settings::default();
+        assert!(!s.extras.macos_shift_hotbar_scroll_fix);
+        Opt::MacosShiftHotbarScrollFix.cycle(&mut s, false, [854, 480]);
+        assert!(s.extras.macos_shift_hotbar_scroll_fix);
+        assert!(crate::extras::Extras::parse(&s.extras.serialize()).macos_shift_hotbar_scroll_fix);
     }
 
     #[test]
@@ -5717,6 +5772,112 @@ mod tests {
             0,
             "uncategorized settings draw no headings"
         );
+    }
+
+    #[test]
+    fn toggle_choice_and_colour_buttons_carry_their_settings_tooltips() {
+        use crate::mod_list::{NativeSetting, NativeSettingValue as V};
+        // Real bundled tooltip keys stand in for the ones a mod registers.
+        const TOGGLE: &str = "horizon.pages.mods.tooltip";
+        const CHOICE: &str = "horizon.pages.music.tooltip";
+        const COLOUR: &str = "horizon.pages.graphics.tooltip";
+        const RANGE: &str = "horizon.pages.settings.tooltip";
+        const MISSING: &str = "test.mod.absent.tooltip";
+        let setting = |key: &str, tooltip: Option<&str>, value: V| NativeSetting {
+            key: key.into(),
+            label: key.into(),
+            tooltip: tooltip.map(str::to_owned),
+            category: None,
+            value,
+        };
+        let mut s = Settings::default();
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "native".into(),
+            title: "Native 1.0".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(crate::mod_list::NativePage {
+                settings: vec![
+                    setting("trails", Some(TOGGLE), V::Toggle(true)),
+                    setting(
+                        "mode",
+                        Some(CHOICE),
+                        V::Choice {
+                            options: vec!["options.on".into(), "options.off".into()],
+                            index: 0,
+                        },
+                    ),
+                    setting("tint", Some(COLOUR), V::Color(0xF9801D)),
+                    setting("plain", None, V::Toggle(false)),
+                    setting("lost", Some(MISSING), V::Toggle(false)),
+                    setting(
+                        "speed",
+                        Some(RANGE),
+                        V::Range {
+                            min: 0.0,
+                            max: 4.0,
+                            step: 1.0,
+                            value: 1.0,
+                        },
+                    ),
+                ],
+                ..Default::default()
+            }),
+        });
+        let ui = OptionsUi::default();
+        let rows = ui.native_rows(&s, 0);
+        // Uncategorized settings draw in registration order, one row each.
+        let widgets: Vec<&Widget> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Buttons(widget, _) => Some(widget),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widgets.len(), 6, "one row per setting");
+        let _ = lang::scoped(lang::Language::load(&[], "en_us"), || {
+            for key in [TOGGLE, CHOICE, COLOUR, RANGE] {
+                assert!(
+                    lang::has(key),
+                    "{key} is a bundled tooltip, not the key itself"
+                );
+            }
+            assert!(!lang::has(MISSING), "{MISSING} stays untranslated");
+            let hint = |widget: &Widget| {
+                let mut narration = crate::widgets::Narratable::button("", [0.0; 4], true);
+                narrate_widget(&mut narration, &s, widget, false, 0, [480, 240]);
+                narration.hint
+            };
+            for (j, key) in [(0, TOGGLE), (1, CHOICE), (2, COLOUR)] {
+                let expected = lang::get(key);
+                assert_eq!(
+                    tooltip_text(&s, widgets[j]).map(|tip| tip.plain()),
+                    Some(expected.clone()),
+                    "setting {j} shows its tooltip"
+                );
+                assert_eq!(
+                    hint(widgets[j]).as_deref(),
+                    Some(expected.as_str()),
+                    "setting {j} narrates its tooltip"
+                );
+            }
+            // No tooltip registered, or none in this language: nothing shows or narrates.
+            for j in [3, 4] {
+                assert_eq!(
+                    tooltip_text(&s, widgets[j]).map(|tip| tip.plain()),
+                    None,
+                    "setting {j} has no tooltip to show"
+                );
+                assert_eq!(hint(widgets[j]), None, "setting {j} narrates no hint");
+            }
+            // The slider beside them keeps its tooltip.
+            let expected = lang::get(RANGE);
+            assert_eq!(
+                tooltip_text(&s, widgets[5]).map(|tip| tip.plain()),
+                Some(expected)
+            );
+        });
     }
 
     /// Typing goes to the Mods search box once a click focuses it; the one match is selected,
@@ -6639,11 +6800,6 @@ mod tests {
                 format!("options.prioritizeChunkUpdates.{name}.tooltip")
             );
         }
-        assert_eq!(
-            Opt::MenuBlur.tooltip_key(&s),
-            "options.accessibility.menu_background_blurriness.tooltip"
-        );
-        // `MusicToastDisplayState`: a tooltip per value.
         for (value, name) in ["never", "pauseMenu", "pauseMenuAndToast"]
             .iter()
             .enumerate()
@@ -6655,6 +6811,43 @@ mod tests {
                 format!("options.musicToast.{name}.tooltip")
             );
         }
+        for (value, name) in ["none", "limited", "all"].iter().enumerate() {
+            s.file
+                .set("sharePresence", crate::options_file::V::Int(value as i32));
+            assert_eq!(
+                Opt::SharePresence.tooltip_key(&s),
+                format!("options.sharePresence.{name}.tooltip")
+            );
+        }
+        assert_eq!(
+            Opt::DirectionalAudio.tooltip_key(&s),
+            "options.directionalAudio.off.tooltip"
+        );
+        s.file
+            .set("directionalAudio", crate::options_file::V::Bool(true));
+        assert_eq!(
+            Opt::DirectionalAudio.tooltip_key(&s),
+            "options.directionalAudio.on.tooltip"
+        );
+        for enabled in [false, true] {
+            s.improved_transparency = enabled;
+            assert_eq!(
+                Opt::ImprovedTransparency.tooltip_key(&s),
+                "options.improvedTransparency.oit.tooltip",
+                "{enabled}"
+            );
+            s.file
+                .set("realmsNotifications", crate::options_file::V::Bool(enabled));
+            assert_eq!(
+                Opt::RealmsNotifications.tooltip_key(&s),
+                "options.realmsNotifications.tooltip",
+                "{enabled}"
+            );
+        }
+        assert_eq!(
+            Opt::MenuBlur.tooltip_key(&s),
+            "options.accessibility.menu_background_blurriness.tooltip"
+        );
     }
 
     #[test]

@@ -3403,7 +3403,13 @@ pub(crate) fn client_program(tag: &str) -> PathBuf {
 }
 
 pub fn server_command(tag: &str, folder: &Path) -> Result<Command, String> {
-    let mut cmd = Command::new(version_dir(tag).join(CLIENT));
+    let program = version_dir(tag).join(CLIENT);
+    let resources = resources(tag);
+    // The program, its resources and the working folder must not be an instance's game
+    // folder (or inside one, through a link): a server there mixes its files with the
+    // player's saves and options.
+    crate::instances::refuse_server_paths(&[folder, &program, &resources])?;
+    let mut cmd = Command::new(program);
     if crate::developer_install::uses_developer(tag) {
         cmd.env("HORIZON_TELEMETRY_URL", "off");
     }
@@ -3422,7 +3428,7 @@ pub fn server_command(tag: &str, folder: &Path) -> Result<Command, String> {
         cmd.env("HORIZON_HOME", &home);
     }
     cmd.arg("--resources")
-        .arg(resources(tag))
+        .arg(resources)
         .args(["--dedicated", "--nogui"]);
     Ok(cmd)
 }
@@ -3434,6 +3440,12 @@ pub fn eula_agreed(folder: &Path) -> bool {
 
 /// Writes eula.txt as vanilla's server expects it, once the player agreed in the launcher.
 pub fn agree_eula(folder: &Path) -> Result<(), String> {
+    agree_eula_in(folder, &game_home(), &data_dir())
+}
+
+fn agree_eula_in(folder: &Path, game_home: &Path, data: &Path) -> Result<(), String> {
+    // Before the folder is made or anything written in it.
+    crate::instances::refuse_server_path_in(folder, game_home, data)?;
     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let text = "#By changing the setting below to TRUE you are indicating your agreement to our EULA (https://aka.ms/MinecraftEULA).\neula=true\n";
     fs::write(folder.join("eula.txt"), text).map_err(|e| e.to_string())
@@ -3708,6 +3720,8 @@ pub fn join_friend(cmd: &mut Command, code: &str) -> Result<(), String> {
 
 /// The dedicated server's command in `folder`, once prepared and the EULA is agreed to.
 pub fn server(tag: &str, folder: &Path, accept_eula: bool) -> Result<Command, String> {
+    // Before the folder is made, the EULA written, or anything else touched.
+    crate::instances::refuse_server_path_in(folder, &game_home(), &data_dir())?;
     if let Some(error) = game_architecture_launch_error(tag) {
         return Err(error);
     }
@@ -3761,13 +3775,15 @@ impl Logged {
             for msg in rx {
                 match msg {
                     Msg::Line(_, line) => {
-                        let mut log = l.lock().unwrap();
+                        let mut log = l.lock().unwrap_or_else(|e| e.into_inner());
                         log.push_back(line);
                         if log.len() > LOG_KEEP {
                             log.pop_front();
                         }
                     }
-                    Msg::Exit(_, result) => *e.lock().unwrap() = Some(result),
+                    Msg::Exit(_, result) => {
+                        *e.lock().unwrap_or_else(|e| e.into_inner()) = Some(result)
+                    }
                     _ => {}
                 }
             }
@@ -3776,11 +3792,11 @@ impl Logged {
     }
 
     pub fn finished(&self) -> Option<Result<(), String>> {
-        self.exit.lock().unwrap().clone()
+        self.exit.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn tail(&self, lines: usize) -> Vec<String> {
-        let log = self.log.lock().unwrap();
+        let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
         log.iter()
             .skip(log.len().saturating_sub(lines))
             .cloned()
@@ -5048,7 +5064,12 @@ pub fn spawn(job: Job, cmd: Command, tx: Sender<Msg>) -> Result<Running, String>
             let _ = r.join();
         }
         let status = loop {
-            if let Some(s) = waited.lock().unwrap().try_wait().transpose() {
+            if let Some(s) = waited
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_wait()
+                .transpose()
+            {
                 break s;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -9279,6 +9300,106 @@ pub fn {f}("
             "{error}"
         );
         assert!(error.ends_with(download), "{error}");
+    }
+
+    /// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
+    fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|scope| {
+                let thread = scope.spawn(|| {
+                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    panic!("deliberately poisoned lock");
+                });
+                let _ = thread.join();
+            });
+        }));
+        assert!(lock.lock().is_err(), "the lock is poisoned");
+    }
+
+    #[test]
+    fn a_poisoned_log_and_exit_slots_recover() {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let logged = Logged {
+            running: Running {
+                child: Arc::new(Mutex::new(child)),
+                stdin: None,
+                leases_refused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+            log: Arc::new(Mutex::new(std::collections::VecDeque::from([
+                "one".to_owned()
+            ]))),
+            exit: Arc::new(Mutex::new(Some(Ok(())))),
+        };
+        poison_lock(&logged.log);
+        assert_eq!(logged.tail(10), ["one".to_owned()]);
+        poison_lock(&logged.exit);
+        assert_eq!(logged.finished(), Some(Ok(())));
+        poison_lock(&logged.running.child);
+        assert!(logged
+            .running
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_wait()
+            .is_ok());
+        // Reaped above, so killing it signals nothing.
+        logged.running.kill();
+    }
+
+    #[test]
+    fn agreeing_to_the_eula_never_writes_into_an_instance() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-eula-instance-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (game, data) = (root.join("horizon"), root.join("launcher"));
+        let alpha = game.join("instances/alpha");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::write(alpha.join("options.txt"), "fov:90\n").unwrap();
+        let refused = agree_eula_in(&alpha, &game, &data).unwrap_err();
+        assert!(refused.contains("alpha"), "{refused}");
+        assert!(!alpha.join("eula.txt").exists());
+        assert_eq!(
+            fs::read_to_string(alpha.join("options.txt")).unwrap(),
+            "fov:90\n"
+        );
+        // The default instance's folder itself is refused the same way.
+        let refused = agree_eula_in(&game, &game, &data).unwrap_err();
+        assert!(refused.contains("Horizon"), "{refused}");
+        assert!(!game.join("eula.txt").exists());
+        #[cfg(unix)]
+        {
+            // `missing/../alias`: making `missing` would traverse `..` onto the link and
+            // write into alpha. Refused before anything is created.
+            let safe = root.join("safe");
+            fs::create_dir_all(&safe).unwrap();
+            std::os::unix::fs::symlink(&alpha, safe.join("alias")).unwrap();
+            let via = safe.join("missing/../alias");
+            let refused = agree_eula_in(&via, &game, &data).unwrap_err();
+            assert!(refused.contains("alpha"), "{refused}");
+            assert!(!safe.join("missing").exists());
+            assert!(!alpha.join("eula.txt").exists());
+        }
+        // An ordinary server folder outside the instances still agrees and writes.
+        let server = root.join("servers/mine");
+        agree_eula_in(&server, &game, &data).unwrap();
+        assert!(eula_agreed(&server));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_server_command_refuses_the_game_home_and_builds_elsewhere() {
+        let refused = server_command("nightly", &game_home()).unwrap_err();
+        assert!(refused.contains("Horizon"), "{refused}");
+        let folder =
+            std::env::temp_dir().join(format!("horizon-server-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        assert!(server_command("nightly", &folder).is_ok());
+        let _ = fs::remove_dir_all(&folder);
     }
 }
 

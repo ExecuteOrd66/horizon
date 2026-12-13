@@ -130,13 +130,21 @@ mod spawn_ticks_tests {
     }
 }
 
-/// `ServerLevel.canSpawnEntitiesInChunk` of `world`: the chunk is loaded.
+/// `ServerLevel.canSpawnEntitiesInChunk`: the chunk is loaded and both its
+/// border corners are inside `border`, as [`SpawnLevel::can_spawn_in_chunk`]
+/// answers it for natural spawning.
 pub(super) fn can_spawn_entities_in_chunk(
     world: &horizon_client::world::World,
+    border: &horizon_client::worldborder::WorldBorder,
     cx: i32,
     cz: i32,
 ) -> bool {
     world.chunks.contains_key(&(cx, cz))
+        && border.contains(f64::from(cx << 4), f64::from(cz << 4))
+        && border.contains(
+            f64::from((cx << 4).wrapping_add(15)),
+            f64::from((cz << 4).wrapping_add(15)),
+        )
 }
 
 /// Natural spawning's candidate chunks (`ChunkMap.collectSpawningChunks`):
@@ -680,6 +688,9 @@ impl LevelHost for NoGame {
 #[cfg_attr(not(feature = "upstream-parallel-mobs"), allow(dead_code))]
 pub(super) struct SpawnHost<'g> {
     pub(super) biome_zoom: BiomeZoom,
+    /// The overworld clock's total (`Level.getOverworldClockTime`), which every
+    /// level's local difficulty is built on, whatever its own clock says.
+    pub(super) overworld_clock: i64,
     pub(super) border: &'g horizon_core::geometry::border::BorderGeometry,
     pub(super) mob_types: &'g HashMap<String, Arc<horizon_client::mobs::MobType>>,
     pub(super) structure_spawns: &'g StructureSpawns,
@@ -1269,6 +1280,9 @@ impl horizon_client::mobs::spawner::SpawnerLevel for GameLevel<'_, '_> {
     fn entity_exists(&self, id: &str) -> bool {
         self.game.res.mob_types().contains_key(id) || self.game.entity_type_exists(id)
     }
+    fn entity_dimensions(&self, id: &str) -> Option<[f32; 2]> {
+        self.game.registered_entity_dimensions(id)
+    }
     fn count_entities(&self, id: &str, bounds: Aabb) -> usize {
         let mobs = self
             .mobs_near(bounds)
@@ -1307,6 +1321,7 @@ impl<'a> Game<'a> {
         let data = self.finalize_spawn_data();
         SpawnHost {
             biome_zoom: self.streaming.biome_zoom,
+            overworld_clock: self.named_clock_time("minecraft:overworld"),
             border: self.border.geometry(),
             mob_types: self.res.mob_types(),
             structure_spawns: &self.structure_spawns,
@@ -1675,6 +1690,43 @@ impl<'a> Game<'a> {
         );
         let mut pending = Vec::new();
         let last_state;
+        // The candidates are shuffled (and thunder rolled over them)
+        // before the spawn level exists, so the strikes can land with
+        // the game still mutable: in vanilla the rolls happen inside the
+        // same shuffled per-chunk loop as the spawns
+        // (`ServerChunkCache.tickSpawningChunk`). Grouped here ahead of
+        // the spawns, they keep the one shuffle and the strike-before-
+        // spawn order; the level stream's per-chunk interleave stays
+        // grouped (rolls first, then the spawn attempts), and a trap
+        // horse struck here is in the counted state the spawns then read
+        // (vanilla's predates it) (#11375).
+        // Util.shuffle.
+        for i in (1..scratch.candidates.len()).rev() {
+            let j = random.next_int_bound(i as i32 + 1).unwrap_or(0) as usize;
+            scratch.candidates.swap(i, j);
+        }
+        laps.lap("sn_shuffle");
+        if self.thundering_now() {
+            let levels = self.tickets.levels();
+            let chunks: Vec<(i32, i32)> = scratch
+                .candidates
+                .iter()
+                .copied()
+                .filter(|&(x, z)| levels.random_ticking(x, z))
+                .collect();
+            // The stream goes back in for the rolls: a strike's target
+            // pick and its trap horse's yaw draw from `world.random`
+            // themselves, and those draws must land in the level stream
+            // (the placeholder taken out for the attempts would lose
+            // them). The attempts retake it right after.
+            self.world.random = random;
+            self.thunder_pass(&chunks);
+            laps.lap("sn_thunder");
+            random = std::mem::replace(
+                &mut self.world.random,
+                horizon_core::random::LevelRandom::for_level(LegacyRandom::new(0)),
+            );
+        }
         let extras = {
             let level = self.natural_level();
             laps.lap("sn_level");
@@ -1693,12 +1745,6 @@ impl<'a> Game<'a> {
             last_state = state.counts();
             let categories = self.natural_categories(&state);
             laps.lap("sn_categories");
-            // Util.shuffle.
-            for i in (1..scratch.candidates.len()).rev() {
-                let j = random.next_int_bound(i as i32 + 1).unwrap_or(0) as usize;
-                scratch.candidates.swap(i, j);
-            }
-            laps.lap("sn_shuffle");
             spawn_selection::attempt_counters(false);
             // The chunks' attempts in lanes, committed in the pass's order, where the parallel tick
             // is on and nothing keeps the draws on this thread (`parallel::lanes_for`).

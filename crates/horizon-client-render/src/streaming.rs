@@ -1566,6 +1566,25 @@ pub use viewed_meshing::{
     MAX_VIEWED_SECTIONS, MeshSource, VIEWED_LINGER, VIEWED_MESH_WORKERS, VIEWED_UPLOADS_PER_FRAME,
     ViewedLevel, ViewedMeshing,
 };
+
+/// The non-air sections of the proto chunk held at (x, z), if one is held:
+/// support is published as soon as the proto is here, decorated or not — a
+/// saved neighbour arriving before its column is decorated, or a neighbour
+/// stored by a decoration that only marked its centre, gives its sections
+/// to a centre column's light layers (#4294), in vanilla's INITIALIZE_LIGHT
+/// role. `decorated` is not consulted: it stays the separate gate for
+/// decoration and latest-status reporting, so this alone marks nothing
+/// finished. A proto checked out to a job (`None`) is unavailable and
+/// counts for nothing, leaving any finished support untouched.
+fn proto_sections(
+    protos: &FxHashMap<(i32, i32), Option<Proto>>,
+    non_air_sections: &dyn Fn(&Proto) -> Option<SectionMask>,
+    x: i32,
+    z: i32,
+) -> Option<SectionMask> {
+    non_air_sections(protos.get(&(x, z))?.as_ref()?)
+}
+
 impl Streaming {
     pub fn new<G: ChunkGenerator>(
         generator: Arc<G>,
@@ -1878,8 +1897,23 @@ impl Streaming {
         if !forced_ring::basis_changed(self) {
             return;
         }
-        let mut queue = self.shared.queue.lock().unwrap();
+        // Take the heap under the lock, but do the O(n) distance pass without it. Workers can
+        // keep choosing other sources while a large teleport's queue is being ranked. Jobs
+        // submitted during the pass already compute their priority from the new basis in
+        // `submit`; merge them into the rebuilt heap before waking the workers again.
+        let mut queue = {
+            let mut guard = self.shared.queue.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
         rank_again(&mut queue, |x, z| self.distance(x, z));
+        let mut guard = self.shared.queue.lock().unwrap();
+        queue.append(&mut *guard);
+        *guard = queue;
+        let wake_workers = !guard.is_empty();
+        drop(guard);
+        if wake_workers {
+            self.jobs.notify_all();
+        }
     }
     fn receive_decorated(
         &mut self,
@@ -1997,10 +2031,8 @@ impl Streaming {
         }
         self.decorated.insert(key);
         // Generated columns are saved like edited ones, as vanilla saves
-        // every chunk it generates.
-        if chunk.fresh {
-            world.modified.insert(key);
-        }
+        // every chunk it generates (marked once the column is installed).
+        let fresh = chunk.fresh;
         world.install_chunk_block_entities(&mut chunk);
         world
             .block_names
@@ -2018,6 +2050,9 @@ impl Streaming {
         world.loaded_chunks.push((key.0, key.1, new));
         chunk.dynamic_pending = self.light_tables.holds_dynamic(&chunk);
         world.chunks.insert(key, Arc::new(chunk));
+        if fresh {
+            world.mark_dirty(key);
+        }
         if loaded {
             self.lit.insert(key);
             for sy in 0..world.layout().sections() as i32 {
@@ -2114,14 +2149,11 @@ impl Streaming {
     pub fn is_lit(&self, x: i32, z: i32) -> bool {
         self.lit.contains(&(x, z))
     }
-    /// The non-air sections of a column that is a decorated proto chunk
-    /// here (vanilla's INITIALIZE_LIGHT and on), if it is one: a level
-    /// chunk's light layers count them (#4294).
+    /// The non-air sections of a column held here as a proto chunk, if one
+    /// is: a level chunk's light layers count them (#4294). Published on
+    /// presence alone, without the `decorated` mark (see the free helper).
     pub fn proto_sections(&self, x: i32, z: i32) -> Option<SectionMask> {
-        if !self.decorated.contains(&(x, z)) {
-            return None;
-        }
-        (self.non_air_sections)(self.protos.get(&(x, z))?.as_ref()?)
+        proto_sections(&self.protos, &*self.non_air_sections, x, z)
     }
     /// `ChunkMap.getLatestStatus` for the loading screen's chunk map: the
     /// furthest step this column has reached, `None` before it is asked for.
@@ -3056,6 +3088,8 @@ impl Streaming {
     /// changed is saved again (`ChunkHolder.sectionLightChanged` marks the
     /// chunk unsaved): an edit's light reaches up to 15 blocks into columns
     /// the edit itself did not mark, which may already have been saved.
+    /// Queued directly, not through `World::mark_dirty`: a light spread can
+    /// reach a column with no resident data, and the save pass skips those.
     fn mark_light_changes(world: &mut World, changed: &LightChanges) {
         for (x, sy, z) in changed.sections() {
             world.modified.insert((x, z));
@@ -5943,6 +5977,29 @@ mod tests {
         assert!(!light_region_ready(
             &world, in_range, &inside, &protos, 0, 0
         ));
+    }
+
+    /// A saved proto neighbour that arrived before its column was decorated
+    /// (`receive_saved` holds it without a `decorated` mark) still gives its
+    /// sections to the centre column's light layers, while a missing or
+    /// checked-out proto counts for nothing.
+    #[test]
+    fn an_undecorated_saved_proto_neighbour_gives_its_sections_to_the_centre_light() {
+        let sections = |_: &Proto| Some(SectionMask::single(4));
+        let mut protos: FxHashMap<(i32, i32), Option<Proto>> = Default::default();
+        // Nothing held at the neighbour yet: it counts for nothing.
+        assert_eq!(proto_sections(&protos, &sections, 1, 0), None);
+        // The saved proto is back (`receive_saved` holds it without a
+        // `decorated` mark, and the helper never sees one): its sections
+        // are published to the centre's light layers.
+        protos.insert((1, 0), Some(Box::new(()) as Proto));
+        assert_eq!(
+            proto_sections(&protos, &sections, 1, 0),
+            Some(SectionMask::single(4))
+        );
+        // Checked out to a job, it is unavailable again.
+        protos.insert((1, 0), None);
+        assert_eq!(proto_sections(&protos, &sections, 1, 0), None);
     }
 
     #[test]

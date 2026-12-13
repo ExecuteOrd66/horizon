@@ -78,6 +78,9 @@ pub struct SavedBody {
     /// (LivingEntity): a wind charge's launch goes on measuring its fall from the
     /// impact point after a rejoin.
     pub impulse: horizon_world::living_fall::ImpulseContext,
+    /// `spawn_extra_particles_on_fall` (ServerPlayer): the explosion-impact
+    /// launch still throws its extra particles on the landing after a rejoin.
+    pub spawn_extra_particles_on_fall: bool,
 }
 
 impl SavedBody {
@@ -95,6 +98,7 @@ impl SavedBody {
             invulnerable: motion.health.permanently_invulnerable,
             invulnerable_time: motion.health.invulnerable_time,
             impulse: motion.impulse,
+            spawn_extra_particles_on_fall: motion.spawn_extra_particles_on_fall,
         }
     }
     /// Put it on a new body.
@@ -110,6 +114,7 @@ impl SavedBody {
         motion.health.permanently_invulnerable = self.invulnerable;
         motion.health.invulnerable_time = self.invulnerable_time;
         motion.impulse = self.impulse;
+        motion.spawn_extra_particles_on_fall = self.spawn_extra_particles_on_fall;
     }
 }
 
@@ -455,6 +460,10 @@ pub struct Guest {
     pub far_cursor: usize,
     /// First far column waiting for a read slot or its result.
     pub far_retry: Option<usize>,
+    /// A far column was turned away at encode time by the shared body budget: the next far
+    /// scan starts at the cursor and leaves `far_retry` for the scan after, so a rejected
+    /// column cannot starve the columns behind it.
+    pub far_retry_deferred: bool,
     /// PlayerChunkSender: batches sent but not yet acknowledged, how many
     /// may be (1 until the client's first acknowledgement, then 10), the
     /// rate the client asks for and the chunks the next batch may hold.
@@ -964,6 +973,7 @@ impl Guest {
             far_queue: Vec::new(),
             far_cursor: 0,
             far_retry: None,
+            far_retry_deferred: false,
             unacknowledged: 0,
             max_unacknowledged: 1,
             chunks_per_tick: 9.0,
@@ -2701,7 +2711,7 @@ pub(super) fn network_stack(
                 horizon_protocol::item::component::WRITABLE_BOOK_CONTENT,
                 horizon_protocol::item::Component::WritableBook {
                     pages: d.writable_pages.clone(),
-                    filtered: Vec::new(),
+                    filtered: d.writable_filtered().to_vec(),
                 },
             ));
         }
@@ -2825,10 +2835,15 @@ pub(super) fn network_stack(
     if s.data()
         .is_some_and(|d| d.other("!minecraft:tooltip_style").is_some())
     {
-        stack
+        if !stack
             .removed
-            .push(horizon_protocol::item::component::TOOLTIP_STYLE);
-    } else if let Some(style) = s.tooltip_style() {
+            .contains(&horizon_protocol::item::component::TOOLTIP_STYLE)
+        {
+            stack
+                .removed
+                .push(horizon_protocol::item::component::TOOLTIP_STYLE);
+        }
+    } else if let Some(style) = s.tooltip_style(None) {
         stack.added.push((
             horizon_protocol::item::component::TOOLTIP_STYLE,
             horizon_protocol::item::Component::Ident(style),
@@ -3206,7 +3221,9 @@ mod tests {
     fn builtin_predicate_streams_keep_typed_conjunctions_and_reject_whole_unknown_forms() {
         let ids = |registry: &str, name: &str| match (registry, name) {
             ("minecraft:block", "minecraft:chest") => Some(245),
-            ("minecraft:data_component_type", "minecraft:custom_name") => Some(6),
+            ("minecraft:data_component_type", "minecraft:custom_name") => {
+                Some(component::CUSTOM_NAME)
+            }
             ("minecraft:data_component_predicate_type", "minecraft:custom_data") => Some(4),
             _ => None,
         };
@@ -3500,8 +3517,10 @@ mod tests {
     #[test]
     fn a_stacks_tooltip_display_reaches_the_client() {
         let synced_id = |registry: &str, name: &str| match (registry, name) {
-            ("minecraft:data_component_type", "minecraft:enchantments") => Some(13),
-            ("minecraft:data_component_type", "minecraft:lore") => Some(9),
+            ("minecraft:data_component_type", "minecraft:enchantments") => {
+                Some(component::ENCHANTMENTS)
+            }
+            ("minecraft:data_component_type", "minecraft:lore") => Some(component::LORE),
             _ => None,
         };
         let mut pickaxe = ItemStack::new("minecraft:diamond_pickaxe", 1);
@@ -3530,7 +3549,7 @@ mod tests {
             sent.component(component::TOOLTIP_DISPLAY),
             Some(&Component::TooltipDisplay {
                 hide: true,
-                hidden: vec![13, 9],
+                hidden: vec![component::ENCHANTMENTS, component::LORE],
             })
         );
         // The raid captain's banner adds its hidden layers to the stack's own.
@@ -3548,7 +3567,7 @@ mod tests {
             sent.component(component::TOOLTIP_DISPLAY),
             Some(&Component::TooltipDisplay {
                 hide: false,
-                hidden: vec![9, component::BANNER_PATTERNS],
+                hidden: vec![component::LORE, component::BANNER_PATTERNS],
             })
         );
     }

@@ -11,10 +11,37 @@ pub(super) fn writing() -> bool {
 }
 // The components whose codec ends in a `show_in_tooltip` boolean until 1.21.4 (26.3 ids; the last is
 // jukebox_playable, whose flag 1.21.5 dropped like the others).
-pub(super) const TOOLTIP_FLAGS: &[i32] = &[4, 13, 14, 15, 16, 45, 47, 58, 64, 66];
+pub(super) const TOOLTIP_FLAGS: &[i32] = &[
+    component::UNBREAKABLE,
+    component::ENCHANTMENTS,
+    component::CAN_PLACE_ON,
+    component::CAN_BREAK,
+    component::ATTRIBUTE_MODIFIERS,
+    component::STORED_ENCHANTMENTS,
+    component::DYED_COLOR,
+    component::TRIM,
+    component::PROVIDES_TRIM_MATERIAL,
+    component::JUKEBOX_PLAYABLE,
+];
 // The old hide_additional_tooltip hid item-specific tooltip providers.
 pub(super) const ADDITIONAL: &[i32] = &[
-    74, 79, 62, 78, 52, 51, 77, 82, 70, 71, 63, 48, 109, 76, 53, 95, 57,
+    component::BANNER_PATTERNS,
+    component::BEES,
+    component::BLOCK_ENTITY_DATA,
+    component::BLOCK_STATE,
+    component::BUNDLE_CONTENTS,
+    component::CHARGED_PROJECTILES,
+    component::CONTAINER,
+    component::CONTAINER_LOOT,
+    component::FIREWORK_EXPLOSION,
+    component::FIREWORKS,
+    component::INSTRUMENT,
+    component::MAP_ID,
+    component::PAINTING_VARIANT,
+    component::POT_DECORATIONS,
+    component::POTION_CONTENTS,
+    component::TROPICAL_FISH_PATTERN,
+    component::WRITTEN_BOOK_CONTENT,
 ];
 
 pub(super) fn tooltip_ids() -> (i32, i32) {
@@ -122,7 +149,9 @@ pub(super) fn read_added_legacy(raw: i32, r: &mut Reader) -> Result<Option<(i32,
 
 pub(super) fn read_component(kind: i32, r: &mut Reader) -> Result<Component> {
     match kind {
-        14 | 15 | 28 => Ok(Component::Raw(rewrite(kind, r, true)?)),
+        component::CAN_PLACE_ON | component::CAN_BREAK | component::TOOL => {
+            Ok(Component::Raw(rewrite(kind, r, true)?))
+        }
         component::TRIM => {
             let material = r.varint()?;
             let pattern = r.varint()?;
@@ -195,7 +224,10 @@ pub(super) fn write_stack(stack: Option<&Stack>, w: &mut Writer) {
 
 pub(super) fn write_component(kind: i32, value: &Component, w: &mut Writer) {
     match (kind, value) {
-        (14 | 15 | 28, Component::Raw(bytes)) => {
+        (
+            component::CAN_PLACE_ON | component::CAN_BREAK | component::TOOL,
+            Component::Raw(bytes),
+        ) => {
             let rewritten =
                 rewrite(kind, &mut Reader::new(bytes), false).unwrap_or_else(|_| bytes.clone());
             w.bytes(&rewritten);
@@ -232,7 +264,7 @@ pub(super) fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Vec<u8>> {
     let n = r.count(65536)?;
     w.varint(n as i32);
     for _ in 0..n {
-        if kind == 28 {
+        if kind == component::TOOL {
             block_set(r, &mut w)?;
             let speed = r.bool()?;
             w.bool(speed);
@@ -257,11 +289,15 @@ pub(super) fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Vec<u8>> {
                 w.varint(0);
                 w.varint(0);
             } else {
+                // The bytes are pinned ones being rewritten down: their matcher
+                // kinds are pinned ids, spent here (the matchers are dropped), so
+                // they are read as pinned, not down-mapped first.
+                let _pinned = ids::unrenumbered();
                 skip::component_matchers(r)?;
             }
         }
     }
-    if kind == 28 {
+    if kind == component::TOOL {
         w.f32(r.f32()?);
         w.varint(r.varint()?);
         if up {
@@ -405,6 +441,39 @@ mod tests {
         }
     }
 
+    /// A pinned can-break whose exact matcher names a component the down
+    /// mapping would renumber to a different pinned kind (dyed_color 47 ->
+    /// 1.21.4's 34, pinned glider): the matcher is spent with the pinned
+    /// codec and dropped, and the block set is renumbered — not the pinned
+    /// bytes verbatim.
+    #[test]
+    fn a_pinned_can_break_matcher_is_spent_as_pinned_when_written_down() {
+        let mut raw = Writer::new();
+        raw.varint(1); // one predicate
+        raw.bool(true); // a block set follows
+        raw.varint(2); // one block, pinned id 24
+        raw.varint(24);
+        raw.bool(false); // no block-state properties
+        raw.bool(false); // no NBT predicate
+        raw.varint(1); // one exact matcher
+        raw.varint(component::DYED_COLOR);
+        raw.i32(0x0102_0304);
+        raw.varint(0); // no component predicates
+        let mut expected = Writer::new();
+        expected.varint(1);
+        expected.bool(true);
+        expected.varint(2);
+        expected.varint(23); // block 24 in 1.21.4's numbering
+        expected.bool(false);
+        expected.bool(false);
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
+            write_component(component::CAN_BREAK, &Component::Raw(raw.data), &mut w);
+        }
+        assert_eq!(w.data, expected.data);
+    }
+
     #[test]
     fn deeply_nested_legacy_container_stacks_are_rejected() {
         for (version, container) in [
@@ -448,7 +517,11 @@ mod tests {
                 .component(component::TOOLTIP_DISPLAY),
             Some(&Component::TooltipDisplay {
                 hide: true,
-                hidden: vec![4, 13, 47]
+                hidden: vec![
+                    component::UNBREAKABLE,
+                    component::ENCHANTMENTS,
+                    component::DYED_COLOR
+                ]
             })
         );
         let mut w = Writer::new();

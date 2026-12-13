@@ -94,6 +94,11 @@ pub struct HudAtlas {
     pub width: u32,
     pub height: u32,
     pub sprites: HashMap<String, Rect>,
+    /// The controller art filtered to the size a view at GUI scale 1 shows it, by the
+    /// sprite it belongs to: the packed art is twice the
+    /// drawn size, so scale 2 samples it whole while scale 1 would halve it again and
+    /// nearest sampling would drop a pack art's thin strokes.
+    pub at_scale_one: HashMap<String, Rect>,
     /// Resolved player-profile names and UUIDs for inline head components.
     pub object_skins: HashMap<String, String>,
     pub object_skins_revision: u64,
@@ -559,6 +564,63 @@ fn gui_sprite_fits_atlas(w: u32, h: u32, blur: bool) -> bool {
 
 /// A packed atlas image: sprite name, size and RGBA pixels.
 type PackedImage = (String, u32, u32, Vec<u8>);
+
+/// `w`x`h` RGBA texels filtered down to `tw`x`th`, each target texel the average of the
+/// source texels whose centres it covers (a 32 texel texture halved averages 2x2 blocks).
+/// Alpha is averaged premultiplied, so a transparent texel does not darken the art's edge.
+pub(crate) fn resample_rgba(pixels: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((tw * th * 4) as usize);
+    let at = |x: u32, y: u32| {
+        let i = ((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize;
+        [
+            f32::from(pixels[i]),
+            f32::from(pixels[i + 1]),
+            f32::from(pixels[i + 2]),
+            f32::from(pixels[i + 3]),
+        ]
+    };
+    for ty in 0..th {
+        let y0 = ty as f32 * h as f32 / th as f32;
+        let y1 = (ty + 1) as f32 * h as f32 / th as f32;
+        let rows = ((y0.floor() as u32)..(y1.ceil() as u32)).filter(|&y| {
+            let centre = y as f32 + 0.5;
+            centre >= y0 && centre < y1
+        });
+        let rows: Vec<u32> = rows.collect();
+        for tx in 0..tw {
+            let x0 = tx as f32 * w as f32 / tw as f32;
+            let x1 = (tx + 1) as f32 * w as f32 / tw as f32;
+            let (mut sum, mut alpha, mut count) = ([0.0f32; 3], 0.0f32, 0.0f32);
+            for &y in &rows {
+                for x in (x0.floor() as u32)..(x1.ceil() as u32) {
+                    let centre = x as f32 + 0.5;
+                    if centre < x0 || centre >= x1 {
+                        continue;
+                    }
+                    let [r, g, b, a] = at(x, y);
+                    let a = a / 255.0;
+                    sum[0] += r * a;
+                    sum[1] += g * a;
+                    sum[2] += b * a;
+                    alpha += a;
+                    count += 1.0;
+                }
+            }
+            let texel = if alpha > 0.0 {
+                [
+                    (sum[0] / alpha).round() as u8,
+                    (sum[1] / alpha).round() as u8,
+                    (sum[2] / alpha).round() as u8,
+                    (alpha / count.max(1.0) * 255.0).round() as u8,
+                ]
+            } else {
+                [0, 0, 0, 0]
+            };
+            out.extend_from_slice(&texel);
+        }
+    }
+    out
+}
 /// A frame of an animated strip at `x, y`, nearest-resampled to the longer
 /// side of the frame: array layers are square, as `Sprites::load` keeps them
 /// for the world's sprite arrays.
@@ -1206,6 +1268,7 @@ impl HudAtlas {
             width: 1,
             height: 1,
             sprites: HashMap::new(),
+            at_scale_one: HashMap::new(),
             object_skins: HashMap::new(),
             object_skins_revision: Self::next_revision(),
             translucent: HashSet::new(),
@@ -1281,6 +1344,7 @@ impl HudAtlas {
             width,
             height,
             sprites,
+            at_scale_one: HashMap::new(),
             translucent: HashSet::new(),
             flags: HashMap::new(),
             object_skins: HashMap::new(),
@@ -1715,6 +1779,11 @@ impl HudAtlas {
                 images.push(image);
             }
         }
+        // The controller art filtered to the size a view at GUI scale 1 draws it (the
+        // sprite a pack replaces included): the packed art is twice that, and nearest
+        // sampling halves it at scale 1, dropping the thin strokes of a pack's art.
+        let (scale_one, scale_one_names) = crate::pad_glyph::scale_one_images(&images, &animated);
+        images.extend(scale_one);
         if full {
             // Official Recipes artwork from Just Enough Items, under MIT.
             for (name, png) in crate::jei_sprites::SPRITES {
@@ -1800,6 +1869,7 @@ impl HudAtlas {
         let height = (glyph_region + GLYPH_ROWS).next_multiple_of(1024);
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         let mut sprites = HashMap::new();
+        let mut at_scale_one = HashMap::new();
         let mut translucent = HashSet::new();
         for ((name, w, h, data), (px, py)) in images.iter().zip(placements) {
             if data
@@ -1822,17 +1892,20 @@ impl HudAtlas {
             // A sprite's logical size is its rect's: the region the UVs cover,
             // past the wrapped border, whatever the default named.
             let (gw, gh) = gui_sizes.get(name).copied().unwrap_or((w, h));
-            sprites.insert(
-                name.clone(),
-                Rect {
-                    u0: px as f32 / width as f32,
-                    v0: py as f32 / height as f32,
-                    u1: (px + w) as f32 / width as f32,
-                    v1: (py + h) as f32 / height as f32,
-                    w: gw,
-                    h: gh,
-                },
-            );
+            let rect = Rect {
+                u0: px as f32 / width as f32,
+                v0: py as f32 / height as f32,
+                u1: (px + w) as f32 / width as f32,
+                v1: (py + h) as f32 / height as f32,
+                w: gw,
+                h: gh,
+            };
+            // The scale-1 copy is kept apart from `sprites`: only the glyph that draws
+            // it looks it up, and nothing else may take it for a texture of its own.
+            match scale_one_names.get(name) {
+                Some(base) => at_scale_one.insert(base.clone(), rect),
+                None => sprites.insert(name.clone(), rect),
+            };
         }
         // Every animated sprite animates: the packed strip is the raw first
         // frame, while the mcmeta's frame list may start anywhere, so each
@@ -1920,6 +1993,7 @@ impl HudAtlas {
             width,
             height,
             sprites,
+            at_scale_one,
             object_skins: HashMap::new(),
             object_skins_revision: Self::next_revision(),
             translucent,
@@ -3041,6 +3115,31 @@ impl HudBatch {
             None,
             atlas.text_shaders.has_gui(),
         )
+    }
+    /// [`Self::text_styled`] scaled by `scale` about `(x, y)`, as a pose scale
+    /// about that point draws it: the glyphs and their shadow grow from the
+    /// line's top left. Returns the drawn width, the unscaled advance times
+    /// `scale`. A scale of 1.0 draws exactly as `text_styled` does; a scale
+    /// that is not finite, zero or negative draws nothing and returns 0.
+    pub fn text_styled_scaled(
+        &mut self,
+        atlas: &HudAtlas,
+        text: &crate::text::Text,
+        x: f32,
+        y: f32,
+        color: u32,
+        shadow: bool,
+        scale: f32,
+    ) -> f32 {
+        if !scale.is_finite() || scale <= 0.0 {
+            return 0.0;
+        }
+        let start = self.vertices.len();
+        let width = self.text_styled(atlas, text, x, y, color, shadow);
+        if scale != 1.0 {
+            self.scale_since(start, x, y, scale, scale);
+        }
+        width * scale
     }
     /// [`Self::text_styled`], reusing `scratch` for staged glyphs across draws.
     pub fn text_styled_with_scratch(
@@ -4531,6 +4630,15 @@ mod coverage_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scale_one_filter_keeps_a_row_on_a_cell_boundary() {
+        let mut pixels = vec![0; 24 * 24 * 4];
+        for x in 0..24 {
+            pixels[(24 + x) * 4..(24 + x) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let result = super::resample_rgba(&pixels, 24, 24, 16, 16);
+        assert!(result.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+    }
     use super::*;
 
     #[test]
@@ -4539,6 +4647,69 @@ mod tests {
         let expected = horizon_client_input::window::GuiSize::new([960, 720], 0, false);
         assert_eq!(batch.scale, expected.scale as f32);
         assert_eq!([batch.width, batch.height], expected.size.map(|v| v as f32));
+    }
+    #[test]
+    fn scaled_text_grows_from_its_top_left_and_a_bad_scale_draws_nothing() {
+        let atlas = HudAtlas::build(&ResourceSource::directory(
+            "/nonexistent/horizon-test-assets".into(),
+        ))
+        .unwrap();
+        let text = crate::text::Text::literal("FPS: 60");
+        let bounds = |batch: &HudBatch| {
+            batch.vertices.iter().fold(
+                [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ],
+                |[a, b, c, d], v| {
+                    [
+                        a.min(v.pos[0]),
+                        b.min(v.pos[1]),
+                        c.max(v.pos[0]),
+                        d.max(v.pos[1]),
+                    ]
+                },
+            )
+        };
+        let mut plain = HudBatch::scratch([320, 240]);
+        let width = plain.text_styled(&atlas, &text, 10.0, 20.0, u32::MAX, true);
+        assert!(!plain.vertices.is_empty());
+        assert!(width > 0.0);
+        // Scale 1.0 is the unscaled draw, vertex for vertex.
+        let mut same = HudBatch::scratch([320, 240]);
+        let same_width = same.text_styled_scaled(&atlas, &text, 10.0, 20.0, u32::MAX, true, 1.0);
+        assert_eq!(same_width, width);
+        assert_eq!(
+            same.vertices.iter().map(|v| v.pos).collect::<Vec<_>>(),
+            plain.vertices.iter().map(|v| v.pos).collect::<Vec<_>>()
+        );
+        // Scale 2.0 doubles every offset from (10, 20), shadow included, and
+        // the returned width.
+        let mut big = HudBatch::scratch([320, 240]);
+        let big_width = big.text_styled_scaled(&atlas, &text, 10.0, 20.0, u32::MAX, true, 2.0);
+        assert_eq!(big_width, width * 2.0);
+        assert_eq!(big.vertices.len(), plain.vertices.len());
+        let [x0, y0, x1, y1] = bounds(&plain);
+        assert_eq!(
+            bounds(&big),
+            [
+                10.0 + (x0 - 10.0) * 2.0,
+                20.0 + (y0 - 20.0) * 2.0,
+                10.0 + (x1 - 10.0) * 2.0,
+                20.0 + (y1 - 20.0) * 2.0,
+            ]
+        );
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut batch = HudBatch::scratch([320, 240]);
+            assert_eq!(
+                batch.text_styled_scaled(&atlas, &text, 10.0, 20.0, u32::MAX, true, scale),
+                0.0,
+                "scale {scale}"
+            );
+            assert!(batch.vertices.is_empty(), "scale {scale}");
+        }
     }
     #[test]
     fn animated_texture_metadata_ignores_trailing_pack_signature() {
@@ -6391,6 +6562,66 @@ texture=wide",
         (0..count)
             .map(|i| (format!("i{i}"), w, h, Vec::new()))
             .collect()
+    }
+    /// The controller art is packed twice the size it is drawn, so GUI scale 2 samples it
+    /// texel for texel. At scale 1 it is halved again, and nearest sampling drops a pack
+    /// art's thin strokes (a green A reads as an F), so the atlas keeps a copy already
+    /// filtered to that size.
+    #[test]
+    fn controller_art_gets_a_copy_filtered_for_gui_scale_one() {
+        let temp =
+            std::env::temp_dir().join(format!("horizon-scale-one-art-{}", std::process::id()));
+        let (defaults, pack) = (temp.join("defaults"), temp.join("pack"));
+        fs::create_dir_all(&defaults).unwrap();
+        let art = pack.join("assets/horizon/textures/gui/controller/xb_a.png");
+        fs::create_dir_all(art.parent().unwrap()).unwrap();
+        let mut encoder = png::Encoder::new(fs::File::create(&art).unwrap(), 32, 32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        // Four 16x16 quarters in their own colours: each filtered texel keeps its quarter's.
+        let quarters = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+        ];
+        let pixels: Vec<u8> = (0..32 * 32)
+            .flat_map(|i| quarters[((i / 32) / 16) * 2 + (i % 32) / 16])
+            .collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+        let atlas = HudAtlas::build_over(
+            &horizon_assets::resource_source::ResourceSource::directory(pack.clone()),
+            &horizon_assets::resource_source::ResourceSource::directory(defaults.clone()),
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&temp);
+        let name = "horizon:gui/controller/xb_a";
+        let size = (atlas.width, atlas.height);
+        assert_eq!(atlas.sprites[name].texels(size), (32, 32));
+        let small = atlas.at_scale_one[name];
+        assert_eq!(small.texels(size), (16, 16));
+        let (tw, th) = small.texels(size);
+        let (x, y) = (
+            (small.u0 * atlas.width as f32).round() as u32,
+            (small.v0 * atlas.height as f32).round() as u32,
+        );
+        let texel = |tx: u32, ty: u32| {
+            let i = (((y + ty) * atlas.width + x + tx) * 4) as usize;
+            [
+                atlas.pixels[i],
+                atlas.pixels[i + 1],
+                atlas.pixels[i + 2],
+                atlas.pixels[i + 3],
+            ]
+        };
+        assert_eq!(texel(0, 0), quarters[0]);
+        assert_eq!(texel(tw - 1, 0), quarters[1]);
+        assert_eq!(texel(0, th - 1), quarters[2]);
+        assert_eq!(texel(tw - 1, th - 1), quarters[3]);
     }
     fn assert_inside(images: &[PackedImage], width: u32, placements: &[(u32, u32)], free: u32) {
         for ((_, w, h, _), (x, y)) in images.iter().zip(placements) {

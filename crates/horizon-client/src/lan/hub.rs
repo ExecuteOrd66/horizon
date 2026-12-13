@@ -24,7 +24,7 @@ use crate::{
 use horizon_core::random::LegacyRandom;
 use horizon_protocol::ids::play::clientbound as ids;
 use horizon_protocol::{
-    entity_data::{Particle, ParticleData, Value, serializer},
+    entity_data::{Particle, ParticleData, Value, encode_optional_unsigned_int, serializer},
     packets::play::{self, Clientbound as C, Serverbound as S},
     text::{literal, translatable},
 };
@@ -406,6 +406,9 @@ pub struct Hub {
     /// Players `refresh_player` hid from everyone: the level a mod hid them
     /// at before (`hidden`), and the tick it began.
     refreshing: Vec<(u128, u64)>,
+    /// Scratch buffers reused by `sync_hidden` to avoid O(N² * |tab_hidden|) scans and per-call allocations.
+    tab_hidden_scratch: crate::fast_hash::FxHashSet<u128>,
+    hidden_candidates_scratch: Vec<usize>,
     pub lan: Lan,
     pub config: HubConfig,
     /// What the hooks fired inside a click or a name format are given; the
@@ -481,8 +484,23 @@ pub struct Hub {
     /// The Overworld clock's total while `World.day_time` follows another clock (the level in
     /// place has its own); None while it follows the Overworld's.
     pub overworld_day: Option<i64>,
-    /// The clock `World.day_time` follows when it is not the Overworld's, with its rate.
-    pub level_clock: Option<(String, f32)>,
+    /// The clock `World.day_time` follows when it is not the Overworld's, with its rate
+    /// and partial tick (`ServerClockInstance.packNetworkState`).
+    pub level_clock: Option<(String, f32, f32)>,
+    /// The Overworld clock instance's partial tick, as told to guests.
+    pub overworld_partial: f32,
+    /// The End clock instance's partial tick, told for the other clocks.
+    pub end_partial: f32,
+    /// Bumped by every `/time` command mutation (`ServerClockManager.modifyClock`):
+    /// the next publication for an audience tells that audience the full clock
+    /// state at once, even when the change is inside `sync_world`'s jump threshold
+    /// (a partial reset on a paused clock). Each level keeps the revision it last
+    /// published (`clock_revision_told`, swapped by `set_dimension`) and each
+    /// viewed level keeps its own in its `Clock`, so a mutation is retained until
+    /// every level's pass has published it, later dimension passes included.
+    pub clock_revision: u64,
+    /// The `clock_revision` last published to the level in place's players.
+    clock_revision_told: u64,
     ticking: (f32, bool),
     /// The `tick_steps` count last broadcast.
     stepping: u32,
@@ -642,9 +660,11 @@ const PLAYER_META_DEFAULTS: usize = 9;
 fn shoulder_meta(state: &mut EntityState, shoulders: [Option<i32>; 2]) {
     for (index, variant) in [(19, shoulders[0]), (20, shoulders[1])] {
         if let Some(v) = variant {
-            state
-                .meta
-                .push((index, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(v + 1)));
+            state.meta.push((
+                index,
+                serializer::OPTIONAL_UNSIGNED_INT,
+                Value::Id(encode_optional_unsigned_int(Some(v))),
+            ));
         }
         state
             .defaults
@@ -659,7 +679,7 @@ fn shoulder_changes(now: [Option<i32>; 2], sent: [Option<i32>; 2]) -> Vec<(u8, i
         .zip(now.into_iter().zip(sent))
         .filter(|(_, (now, sent))| now != sent)
         .map(|(index, (now, _))| {
-            let id = now.map_or(0, |v| v + 1);
+            let id = encode_optional_unsigned_int(now);
             (index, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(id))
         })
         .collect()
@@ -835,6 +855,7 @@ struct LevelSync {
     last_clock: i64,
     last_rate: f32,
     last_level_clock: (i64, f32),
+    clock_revision_told: u64,
     weather: (bool, f32, f32),
 }
 
@@ -844,6 +865,7 @@ impl Default for LevelSync {
             last_clock: i64::MIN,
             last_rate: 0.0,
             last_level_clock: (i64::MIN, 0.0),
+            clock_revision_told: 0,
             weather: (false, 0.0, 0.0),
         }
     }
@@ -901,6 +923,10 @@ impl Hub {
             last_level_clock: (i64::MIN, 0.0),
             overworld_day: None,
             level_clock: None,
+            overworld_partial: 0.0,
+            end_partial: 0.0,
+            clock_revision: 0,
+            clock_revision_told: 0,
             ticking: (20.0, false),
             stepping: 0,
             ops: Default::default(),
@@ -947,6 +973,8 @@ impl Hub {
             pong_listened: false,
             hidden: Default::default(),
             refreshing: Vec::new(),
+            tab_hidden_scratch: Default::default(),
+            hidden_candidates_scratch: Vec::new(),
             teams: Vec::new(),
             nicknames: std::collections::HashMap::new(),
             list_names: std::collections::HashMap::new(),
@@ -1008,10 +1036,12 @@ impl Hub {
         let mut stack = stack_to_network(item_id, |registry, name| sync.id(registry, name), s)?;
         // `ResolvableProfile` resolution: a head of a player who is on shows their skin.
         super::guest::resolve_profile(&mut stack, |id, name| {
-            let g = self.guests.iter().find(|g| match id {
-                Some(id) => g.uuid == id,
-                None => name.is_some_and(|n| g.name.eq_ignore_ascii_case(n)),
-            })?;
+            let g = match id {
+                Some(id) => self.guests.uuid_index(id).map(|i| &self.guests[i]),
+                None => name
+                    .and_then(|n| self.guests.name_indexes(n).next())
+                    .map(|i| &self.guests[i]),
+            }?;
             // The mods' overrides replace the login's properties of the same name.
             let properties = g
                 .properties
@@ -1199,17 +1229,23 @@ impl Hub {
     }
     /// Resolve a player attachment holder in the level in place.
     pub fn holder_guest(&self, uuid: u128, dimension: &str) -> Option<&Guest> {
-        self.guests
-            .iter()
-            .find(|g| g.placed && g.uuid == uuid && g.participates_online())
-            .or_else(|| {
-                self.guests.iter().find(|g| {
-                    g.placed
-                        && g.uuid == uuid
-                        && !g.participates_online()
-                        && g.dimension == dimension
-                })
-            })
+        match self.guests.uuid_row_info(uuid)? {
+            (first, 1) => {
+                let g = &self.guests[first];
+                (g.placed && (g.participates_online() || g.dimension == dimension)).then_some(g)
+            }
+            (first, _) => self.guests[first..]
+                .iter()
+                .find(|g| g.placed && g.uuid == uuid && g.participates_online())
+                .or_else(|| {
+                    self.guests[first..].iter().find(|g| {
+                        g.placed
+                            && g.uuid == uuid
+                            && !g.participates_online()
+                            && g.dimension == dimension
+                    })
+                }),
+        }
     }
 
     /// Placed network players in join order.
@@ -1535,8 +1571,7 @@ impl Hub {
     pub fn drop_held(&mut self, uuid: u128) -> bool {
         let Some(index) = self
             .guests
-            .iter()
-            .position(|g| g.uuid == uuid && g.held && !g.placed)
+            .find_index_by_uuid(uuid, |g| g.held && !g.placed)
         else {
             return false;
         };
@@ -1650,13 +1685,15 @@ impl Hub {
         entity: u128,
         hidden: bool,
     ) -> Option<bool> {
-        let index = (0..self.guests.len())
-            .find(|&i| self.guests[i].uuid == viewer && self.guests[i].placed)?;
-        Some(self.guests.update(index, |g| {
-            let changed = g.tracker.set_entity_hidden(entity, hidden);
-            g.moved |= changed;
-            changed
-        }))
+        self.guests.update_by_uuid(
+            viewer,
+            |g| g.placed,
+            |g| {
+                let changed = g.tracker.set_entity_hidden(entity, hidden);
+                g.moved |= changed;
+                changed
+            },
+        )
     }
     /// Runs `f` on the entity tracker of the placed player `viewer`; `None` when there is none.
     /// A native mod keeps per-client entity state there (data it watches, fake entities).
@@ -1665,9 +1702,8 @@ impl Hub {
         viewer: u128,
         f: impl FnOnce(&mut super::entity::Tracker) -> R,
     ) -> Option<R> {
-        let index = (0..self.guests.len())
-            .find(|&i| self.guests[i].uuid == viewer && self.guests[i].placed)?;
-        Some(self.guests.update(index, |g| f(&mut g.tracker)))
+        self.guests
+            .update_by_uuid(viewer, |g| g.placed, |g| f(&mut g.tracker))
     }
     /// An entity type's registry id by name, for a fake entity.
     pub fn entity_type_id(&mut self, kind: &str) -> Option<i32> {
@@ -1675,7 +1711,7 @@ impl Hub {
     }
     /// Whether `Player.hideEntity` hid the entity `entity` from the placed player `viewer`.
     pub fn entity_hidden_from(&self, viewer: u128, entity: u128) -> Option<bool> {
-        let guest = self.guests.iter().find(|g| g.uuid == viewer && g.placed)?;
+        let guest = self.guests.find_by_uuid(viewer, |g| g.placed)?;
         Some(guest.tracker.entity_hidden(entity))
     }
 
@@ -1691,66 +1727,76 @@ impl Hub {
         {
             return;
         }
-        let candidates: Vec<usize> = (0..self.guests.len())
-            .filter(|&j| {
-                let u = self.guests[j].uuid;
-                self.guests[j].placed
-                    && self.guests[j].participates_online()
-                    && (self.hidden.contains_key(&u)
-                        || self.refreshing.iter().any(|r| r.0 == u)
-                        || self.guests.iter().any(|g| g.tab_hidden.contains(&u)))
-            })
-            .collect();
-        for i in 0..self.guests.len() {
-            // A held client (waiting for its hand-over) keeps a picture of the players, the refresh included.
-            if !(self.guests[i].placed || self.guests[i].held)
-                || !self.guests[i].participates_online()
+        self.tab_hidden_scratch.clear();
+        for g in self.guests.iter() {
+            self.tab_hidden_scratch.extend(g.tab_hidden.iter().copied());
+        }
+        for &(u, _) in &self.refreshing {
+            self.tab_hidden_scratch.insert(u);
+        }
+        let mut candidates = std::mem::take(&mut self.hidden_candidates_scratch);
+        candidates.clear();
+        for j in 0..self.guests.len() {
+            let g = &self.guests[j];
+            let u = g.uuid;
+            if g.placed
+                && g.participates_online()
+                && (self.hidden.contains_key(&u) || self.tab_hidden_scratch.contains(&u))
             {
-                continue;
-            }
-            for &j in &candidates {
-                let (viewer, other) = (&self.guests[i], &self.guests[j]);
-                if i == j {
-                    continue;
-                }
-                let hide = !self.sees_from(viewer, other.uuid);
-                if hide == viewer.tab_hidden.contains(&other.uuid) {
-                    continue;
-                }
-                let packet = if hide {
-                    C::PlayerInfoRemove(play::PlayerInfoRemove {
-                        uuids: vec![other.uuid],
-                    })
-                } else {
-                    C::PlayerInfoUpdate(play::PlayerInfoUpdate {
-                        actions: Self::INFO_ACTIONS,
-                        entries: vec![self.player_info(
-                            other.uuid,
-                            &other.name,
-                            other.game_mode,
-                            other.latency.load(Ordering::Relaxed),
-                        )],
-                    })
-                };
-                let uuid = other.uuid;
-                self.guests.update(i, |viewer| {
-                    viewer.send(&packet);
-                    if hide {
-                        viewer.tab_hidden.insert(uuid);
-                    } else {
-                        viewer.tab_hidden.remove(&uuid);
-                    }
-                    viewer.moved = true;
-                });
+                candidates.push(j);
             }
         }
+        if !candidates.is_empty() {
+            for i in 0..self.guests.len() {
+                // A held client (waiting for its hand-over) keeps a picture of the players, the refresh included.
+                if !(self.guests[i].placed || self.guests[i].held)
+                    || !self.guests[i].participates_online()
+                {
+                    continue;
+                }
+                for &j in &candidates {
+                    let (viewer, other) = (&self.guests[i], &self.guests[j]);
+                    if i == j {
+                        continue;
+                    }
+                    let hide = !self.sees_from(viewer, other.uuid);
+                    if hide == viewer.tab_hidden.contains(&other.uuid) {
+                        continue;
+                    }
+                    let packet = if hide {
+                        C::PlayerInfoRemove(play::PlayerInfoRemove {
+                            uuids: vec![other.uuid],
+                        })
+                    } else {
+                        C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+                            actions: Self::INFO_ACTIONS,
+                            entries: vec![self.player_info(
+                                other.uuid,
+                                &other.name,
+                                other.game_mode,
+                                other.latency.load(Ordering::Relaxed),
+                            )],
+                        })
+                    };
+                    let uuid = other.uuid;
+                    self.guests.update(i, |viewer| {
+                        viewer.send(&packet);
+                        if hide {
+                            viewer.tab_hidden.insert(uuid);
+                        } else {
+                            viewer.tab_hidden.remove(&uuid);
+                        }
+                        viewer.moved = true;
+                    });
+                }
+            }
+        }
+        candidates.clear();
+        self.hidden_candidates_scratch = candidates;
     }
 
     fn player_info(&self, uuid: u128, name: &str, mode: i32, latency: i32) -> play::PlayerInfo {
-        let guest = self
-            .guests
-            .iter()
-            .find(|g| g.uuid == uuid && g.participates_online());
+        let guest = self.guests.find_by_uuid(uuid, |g| g.participates_online());
         play::PlayerInfo {
             uuid,
             name: Some(name.to_owned()),
@@ -1850,7 +1896,7 @@ impl Hub {
     /// game then asks the permission nodes with the player placed and sends the tree itself
     /// (`send_commands`).
     pub fn place_new_player_with(&mut self, conn: u32, ctx: &mut TickCtx, send_tree: bool) {
-        let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
+        let Some(i) = self.guests.connection_index(conn) else {
             return;
         };
         if !self.guests[i].participates_online() {
@@ -2148,8 +2194,7 @@ impl Hub {
     /// confirmation committed): a retry of either, whose reply was lost, is answered the same.
     pub fn placed_arrival(&self, uuid: u128, id: u128) -> Option<usize> {
         self.guests
-            .iter()
-            .position(|g| g.uuid == uuid && g.placed && g.arrival_handover == Some(id))
+            .find_index_by_uuid(uuid, |g| g.placed && g.arrival_handover == Some(id))
     }
 
     /// The guest index of the held player `uuid` whose record of the hand-over `id` was
@@ -2157,8 +2202,7 @@ impl Hub {
     pub fn imported_arrival(&self, uuid: u128, id: u128) -> Result<usize, &'static str> {
         let Some(i) = self
             .guests
-            .iter()
-            .position(|g| g.uuid == uuid && g.held && !g.placed)
+            .find_index_by_uuid(uuid, |g| g.held && !g.placed)
         else {
             return Err("no player with that unique id is held");
         };
@@ -2630,10 +2674,13 @@ impl Hub {
             .sync
             .id("minecraft:world_clock", "minecraft:overworld")
             .unwrap_or(0);
-        let level_clock = self
-            .level_clock
-            .as_ref()
-            .and_then(|(name, rate)| Some((self.sync.id("minecraft:world_clock", name)?, *rate)));
+        let level_clock = self.level_clock.as_ref().and_then(|(name, rate, partial)| {
+            Some((
+                self.sync.id("minecraft:world_clock", name)?,
+                *rate,
+                *partial,
+            ))
+        });
         let mut clocks: Vec<_> = self
             .clock_ids
             .iter()
@@ -2642,22 +2689,23 @@ impl Hub {
                     play::ClockState {
                         clock: id,
                         total_ticks: self.overworld_day.unwrap_or(world.day_time),
-                        partial_tick: 0.0,
+                        partial_tick: self.overworld_partial,
                         rate,
                     }
-                } else if let Some((_, level_rate)) = level_clock.filter(|(clock, _)| *clock == id)
+                } else if let Some((_, level_rate, level_partial)) =
+                    level_clock.filter(|(clock, _, _)| *clock == id)
                 {
                     play::ClockState {
                         clock: id,
                         total_ticks: world.day_time,
-                        partial_tick: 0.0,
+                        partial_tick: level_partial,
                         rate: level_rate,
                     }
                 } else {
                     play::ClockState {
                         clock: id,
                         total_ticks: world.end_clock,
-                        partial_tick: 0.0,
+                        partial_tick: self.end_partial,
                         rate: if rate > 0.0 { 1.0 } else { 0.0 },
                     }
                 }
@@ -2665,7 +2713,7 @@ impl Hub {
             .collect();
         // `Player#setPlayerTime`: the clock this player's level follows is the mod's.
         if let Some((ticks, relative)) = time {
-            let visible = level_clock.map_or(overworld, |(clock, _)| clock);
+            let visible = level_clock.map_or(overworld, |(clock, _, _)| clock);
             if let Some(clock) = clocks.iter_mut().find(|c| c.clock == visible) {
                 if relative {
                     clock.total_ticks = clock.total_ticks.wrapping_add(ticks);
@@ -2753,14 +2801,33 @@ impl Hub {
                 }
                 NetEvent::Joined(j) => {
                     credits.push(credit);
-                    // The uuid index says at once that no row of this uuid exists (the usual join): the scan
-                    // over every guest ran once per join.
-                    while let Some(i) = self.guests.uuid_index(j.uuid).and_then(|_| {
-                        self.guests
-                            .iter()
-                            .position(|g| g.uuid == j.uuid && !g.participates_online())
-                    }) {
+                    while let Some(i) = self
+                        .guests
+                        .find_index_by_uuid(j.uuid, |g| !g.participates_online())
+                    {
                         let guest = self.guests.remove(i);
+                        events.push(self.leave_event(guest));
+                    }
+                    // An older participating guest with this profile does not
+                    // survive the new login either (vanilla's duplicate-login
+                    // takeover): `try_admit`'s kick is only queued while the
+                    // profile holds its place, and the old connection's Left
+                    // can be lost with it, so without this the two rows would
+                    // load and save the same player as ghosts of each other.
+                    while let Some(i) = self
+                        .guests
+                        .find_index_by_uuid(j.uuid, |g| g.conn != j.conn && g.participates_online())
+                    {
+                        let conn = self.guests[i].conn;
+                        let reason = translatable("multiplayer.disconnect.duplicate_login", &[]);
+                        let text = self.english(&reason);
+                        let queued = self.pending_kicks.len();
+                        self.kick(conn, reason);
+                        // The kick is published before the leave that ends
+                        // the connection (its documented order), not at the
+                        // next poll's drain.
+                        events.extend(self.pending_kicks.drain(queued..));
+                        let guest = self.remove_guest(i, &text);
                         events.push(self.leave_event(guest));
                     }
                     let conn = self.admit(*j, ctx);
@@ -2790,7 +2857,7 @@ impl Hub {
                 }
                 NetEvent::Left(conn, reason) => {
                     credits.push(credit);
-                    if let Some(i) = self.guests.iter().position(|g| g.conn == conn) {
+                    if let Some(i) = self.guests.connection_index(conn) {
                         let g = self.remove_guest(i, &reason);
                         events.push(self.leave_event(g));
                     }
@@ -3089,7 +3156,7 @@ impl Hub {
         if let Some(ac) = self.anticheat.as_deref_mut() {
             // The same player already in again (a second login took over): it goes on with the
             // lower of the two credits; otherwise the credit waits for a reconnect.
-            if let Some(j) = self.guests.iter().position(|o| o.uuid == g.uuid) {
+            if let Some(j) = self.guests.uuid_index(g.uuid) {
                 let lag =
                     super::prediction::LagCredit::of(g.replay.as_deref(), g.record.as_deref());
                 self.guests.update(j, |o| {
@@ -3174,7 +3241,7 @@ impl Hub {
 
     /// The guest index of the player `uuid` while it is frozen for the hand-over `id`.
     pub fn handover_of(&self, uuid: u128, id: u128) -> Result<usize, &'static str> {
-        let Some(i) = self.guests.iter().position(|g| g.uuid == uuid) else {
+        let Some(i) = self.guests.uuid_index(uuid) else {
             return Err("that player is not connected to this server");
         };
         let g = &self.guests[i];
@@ -3214,10 +3281,17 @@ impl Hub {
             }));
         }
         // ServerClockManager.modifyClock: a day that jumped (`time set`, `time
-        // add`) or a new rate updates the overworld clock.
+        // add`) or a new rate updates the overworld clock. A command mutation
+        // (a new `clock_revision` this level has not published) is told whole
+        // at once, partial reset included, even inside the step; the threshold
+        // blocks below then stand down.
         let (day, rate) = (self.overworld_day.unwrap_or(world.day_time), ctx.clock_rate);
         let step = i64::from(rate.ceil() as i32).max(1);
-        if self.last_clock != i64::MIN
+        let revision = self.clock_revision;
+        let dirty = revision != self.clock_revision_told;
+        if dirty {
+            self.broadcast_clock(world, rate, &self.time_packet(world, rate));
+        } else if self.last_clock != i64::MIN
             && ((day - self.last_clock).abs() > step || rate != self.last_rate)
         {
             let overworld = self
@@ -3232,7 +3306,7 @@ impl Hub {
                     clocks: vec![play::ClockState {
                         clock: overworld,
                         total_ticks: day,
-                        partial_tick: 0.0,
+                        partial_tick: self.overworld_partial,
                         rate,
                     }],
                 }),
@@ -3243,11 +3317,12 @@ impl Hub {
         // The same for the clock the level follows when it is not the Overworld's: a jump
         // (`time set` in the level) or a new rate reaches its players at once.
         match self.level_clock.clone() {
-            Some((name, level_rate)) => {
+            Some((name, level_rate, level_partial)) => {
                 let total = world.day_time;
                 let (last_total, last_rate) = self.last_level_clock;
                 let step = i64::from(level_rate.ceil() as i32).max(1);
-                if last_total != i64::MIN
+                if !dirty
+                    && last_total != i64::MIN
                     && ((total - last_total).abs() > step || level_rate != last_rate)
                     && let Some(clock) = self.sync.id("minecraft:world_clock", &name)
                 {
@@ -3259,7 +3334,7 @@ impl Hub {
                             clocks: vec![play::ClockState {
                                 clock,
                                 total_ticks: total,
-                                partial_tick: 0.0,
+                                partial_tick: level_partial,
                                 rate: level_rate,
                             }],
                         }),
@@ -3269,6 +3344,7 @@ impl Hub {
             }
             None => self.last_level_clock = (i64::MIN, 0.0),
         }
+        self.clock_revision_told = revision;
         self.sync_ticking(ctx.tick_rate, ctx.tick_frozen, ctx.tick_steps);
         let w = &world.weather;
         let (raining, rain, thunder) = self.weather;
@@ -3382,6 +3458,15 @@ impl Hub {
                                 &protos,
                                 true,
                             ) else {
+                                // The shared per-pass body budget filled after selection (it
+                                // caps every body that is not a static shared one). Keep the
+                                // nearest waiting column as the retry, but let the next scan
+                                // advance past it first so a rejected column cannot starve
+                                // the columns behind it.
+                                self.guests.update(i, |g| {
+                                    g.far_retry = Some(g.far_retry.map_or(idx, |old| old.min(idx)));
+                                    g.far_retry_deferred = true;
+                                });
                                 continue;
                             };
                             body
@@ -3568,6 +3653,7 @@ impl Hub {
             }
             g.far_cursor = 0;
             g.far_retry = None;
+            g.far_retry_deferred = false;
             requeue(&mut g.chunk_queue, &g.sent_chunks, (cx, cz), r);
             if reach > r {
                 requeue_ring(&mut g.far_queue, &g.sent_chunks, (cx, cz), r, reach);
@@ -3627,6 +3713,16 @@ impl Hub {
             include_far: self.far.is_some(),
         };
         let mut terrain = self.terrain.as_mut();
+        let mut terrain_ready = |c: &Chunk| {
+            rules.as_ref().is_none_or(|rules| {
+                terrain
+                    .as_deref_mut()
+                    .unwrap()
+                    .resident
+                    .get(&encode, rules, (c.x, c.z))
+                    .is_some()
+            })
+        };
         let near: Vec<_> = g
             .chunk_queue
             .iter()
@@ -3638,16 +3734,7 @@ impl Hub {
             } else {
                 usize::MAX
             })
-            .filter(|(_, c)| {
-                rules.as_ref().is_none_or(|rules| {
-                    terrain
-                        .as_deref_mut()
-                        .unwrap()
-                        .resident
-                        .get(&encode, rules, (c.x, c.z))
-                        .is_some()
-                })
-            })
+            .filter(|(_, c)| terrain_ready(c))
             .take(near_take)
             .collect();
         let mut far = Vec::new();
@@ -3662,7 +3749,15 @@ impl Hub {
             // Offsets from the retry point keep both ranges disjoint across a wrap.
             let start = g.far_retry.unwrap_or(g.far_cursor) % len.max(1);
             let forward = (g.far_cursor + len - start) % len.max(1);
-            let revisit = forward.min(super::far::LOOKS / 2);
+            // A column turned away at encode time sits behind the cursor; scanning from the
+            // cursor this pass (and retrying it next pass) keeps one slot from selecting it
+            // ahead of every later column on every pass. The skipped offsets below keep it
+            // as the retry.
+            let revisit = if g.far_retry_deferred {
+                0
+            } else {
+                forward.min(super::far::LOOKS / 2)
+            };
             let mut next = 0;
             for offset in (0..revisit).chain(forward..len).take(super::far::LOOKS) {
                 if left == 0 {
@@ -3680,8 +3775,15 @@ impl Hub {
                 let column = match world.chunks.get(&(x, z)) {
                     // Far columns carry all their own saved light layers. They need no
                     // neighbour views, including at the edge of the level's loading buffer.
-                    Some(c) if c.lit => Column::Level(c),
-                    Some(_) if rules.is_some() => continue,
+                    Some(c) if c.lit && terrain_ready(c) => Column::Level(c),
+                    // A protected resident column may still need light or a worker's
+                    // filtered body. Keep its place just like a pending disk read.
+                    Some(_) if rules.is_some() => {
+                        if len > super::far::LOOKS {
+                            retry.get_or_insert(idx);
+                        }
+                        continue;
+                    }
                     _ => match if let Some(rules) = &rules {
                         ring.saved_for_view(x, z, rules, world)
                     } else {
@@ -3712,6 +3814,9 @@ impl Hub {
         self.guests.update(i, |g| {
             g.far_cursor = cursor;
             g.far_retry = retry;
+            // This scan took the deferred turn, if any; an encode rejection in
+            // `update_chunks` sets it again for the next one.
+            g.far_retry_deferred = false;
             if burst {
                 g.batch_quota = g.batch_quota.max(near.len() as f32);
             }
@@ -4524,8 +4629,8 @@ impl Hub {
         if !Arc::ptr_eq(&self.sync, &task.sync) {
             return None;
         }
-        self.guests.iter().position(|g| {
-            g.conn == task.conn && g.uuid == task.player && g.entity_id == task.entity_id
+        self.guests.find_index_by_conn(task.conn, |g| {
+            g.uuid == task.player && g.entity_id == task.entity_id
         })
     }
 
@@ -4619,7 +4724,7 @@ impl Hub {
     /// since (`ServerRecipeBook.addRecipes`), once the player's first tick
     /// has sent their advancements.
     pub fn flush_progress(&mut self, conn: u32) {
-        if let Some(i) = self.guests.iter().position(|g| g.conn == conn)
+        if let Some(i) = self.guests.connection_index(conn)
             && self.guests[i].sent_health.is_some()
         {
             self.flush_advancements(i, true);
@@ -5191,7 +5296,7 @@ impl Hub {
     /// only a tick with no move of either zeroes the known movement. A guest that left
     /// mid-drain has nothing to reset.
     pub fn client_tick_end(&mut self, conn: u32) {
-        let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
+        let Some(i) = self.guests.connection_index(conn) else {
             return;
         };
         self.guests.update(i, |g| {
@@ -5438,12 +5543,10 @@ impl Hub {
         // levitation, gliding, riptide). A move whose ground claim the anticheat dropped never counts:
         // a false claim ends in the anticheat's own kick, logged and told to the operators, or not at all.
         // One it dropped again without a flag (standing still where one was dropped) counts.
-        // `[anticheat] lenient_floating` (off by default): the Season 3 server's wider supports.
-        let on_solid_entity = self
-            .anticheat
-            .as_ref()
-            .is_some_and(|ac| ac.config.lenient_floating)
-            && Self::stands_on_solid_entity(to, self.guests[i].dimensions().width, ctx.entities);
+        // Standing on a vanilla-collidable entity is support, not hovering (see
+        // `stands_on_solid_entity`), and `[anticheat] lenient_floating` (off by default)
+        // additionally spares the Season 3 server's wider supports. Both are asked last,
+        // after the blocks: a player the blocks already hold pays no entity scan.
         let hovers = !corrected && ctx.collision.is_some() && {
             let g = &self.guests[i];
             to[1] - g.position[1] >= -0.03125
@@ -5458,8 +5561,8 @@ impl Hub {
                     .motion
                     .as_ref()
                     .is_some_and(|m| m.auto_spin_attack_ticks > 0)
-                && !on_solid_entity
                 && self.no_blocks_around(i, to, ctx.world)
+                && !self.stands_on_solid_entity(i, to, ctx)
         };
         // Nor does one made where the client can't fall yet (`hover_excused`): it hovers until its
         // level loads or the chunk comes, and floats once the server's deadline passes.
@@ -5516,15 +5619,31 @@ impl Hub {
         no_blocks_in(world, lo, hi, &self.encoder)
     }
 
-    /// Whether any solid stand-on entity (`canBeCollidedWith`: adult happy ghast, shulker,
-    /// boat or raft) supports a player whose feet are at `at`, for `[anticheat] lenient_floating`.
-    /// Vanilla's `Entity.move` collides with `getEntityCollisions` before `clientIsFloating` is
-    /// evaluated; `Hub::collide` checks blocks only. The reach here is wider than those boxes,
-    /// which is why the option is off by default.
-    fn stands_on_solid_entity(at: [f64; 3], player_width: f32, entities: &[EntityState]) -> bool {
-        entities
-            .iter()
-            .any(|e| solid_entity_supports_feet(&e.kind, e.position, at, player_width))
+    /// Whether a solid stand-on entity supports a player whose feet are at `at`: vanilla's
+    /// own supports always (below), and `[anticheat] lenient_floating`'s wider reach too
+    /// when that option is on. Asked only for a move that would otherwise hover over air
+    /// (`position_change`), so the common case pays nothing.
+    ///
+    /// Vanilla's `Entity.move` collides with `getEntityCollisions` before `clientIsFloating`
+    /// is evaluated, and its server tick drops a standing player onto the entity again
+    /// (`verticalCollisionBelow` before the next move), so standing still on one never
+    /// floats. `Hub::collide`'s `stands` sees only a downward step of this move, which a
+    /// still player does not send; support at the destination is the same fact.
+    fn stands_on_solid_entity(&self, i: usize, at: [f64; 3], ctx: &TickCtx) -> bool {
+        let width = self.guests[i].dimensions().width;
+        !ctx.entities.is_empty()
+            && (ctx
+                .entities
+                .iter()
+                .any(|e| vanilla_solid_entity_supports_feet(e, at, width))
+                || (self
+                    .anticheat
+                    .as_ref()
+                    .is_some_and(|ac| ac.config.lenient_floating)
+                    && ctx
+                        .entities
+                        .iter()
+                        .any(|e| solid_entity_supports_feet(&e.kind, e.position, at, width))))
     }
 
     /// `ServerGamePacketListenerImpl.forceSendPlayerSupportBlocks`: the blocks just under the
@@ -5670,11 +5789,7 @@ impl Hub {
             Some(n) => self.nicknames.insert(uuid, n),
             None => self.nicknames.remove(&uuid),
         };
-        let Some(guest) = self
-            .guests
-            .iter()
-            .find(|g| g.uuid == uuid && g.participates_online())
-        else {
+        let Some(guest) = self.guests.find_by_uuid(uuid, |g| g.participates_online()) else {
             return;
         };
         let display_name = self.tab_list_name(uuid, &guest.name);
@@ -5700,8 +5815,7 @@ impl Hub {
     ) -> bool {
         let Some(index) = self
             .guests
-            .iter()
-            .position(|g| g.uuid == viewer && g.participates_online())
+            .find_index_by_uuid(viewer, |g| g.participates_online())
         else {
             return false;
         };
@@ -5732,8 +5846,7 @@ impl Hub {
         }
         let Some(index) = self
             .guests
-            .iter()
-            .position(|g| g.uuid == viewer && g.participates_online())
+            .find_index_by_uuid(viewer, |g| g.participates_online())
         else {
             return false;
         };
@@ -5757,8 +5870,7 @@ impl Hub {
         }
         let Some(index) = self
             .guests
-            .iter()
-            .position(|g| g.uuid == viewer && g.participates_online())
+            .find_index_by_uuid(viewer, |g| g.participates_online())
         else {
             return false;
         };
@@ -5776,11 +5888,7 @@ impl Hub {
             Some(name) => self.list_names.insert(uuid, name),
             None => self.list_names.remove(&uuid),
         };
-        let Some(guest) = self
-            .guests
-            .iter()
-            .find(|g| g.uuid == uuid && g.participates_online())
-        else {
+        let Some(guest) = self.guests.find_by_uuid(uuid, |g| g.participates_online()) else {
             return;
         };
         let display_name = self.tab_list_name(uuid, &guest.name);
@@ -5944,6 +6052,7 @@ impl Hub {
             g.chunk_queue.clear();
             g.far_queue.clear();
             g.far_retry = None;
+            g.far_retry_deferred = false;
             g.viewed.forget_views();
             g.entity_id
         });
@@ -5982,6 +6091,7 @@ impl Hub {
             g.chunk_queue.clear();
             g.far_queue.clear();
             g.far_retry = None;
+            g.far_retry_deferred = false;
             g.tracker.clear();
         });
         self.resend_teleport(i, None);
@@ -6037,6 +6147,7 @@ impl Hub {
             last_clock: self.last_clock,
             last_rate: self.last_rate,
             last_level_clock: self.last_level_clock,
+            clock_revision_told: self.clock_revision_told,
             weather: self.weather,
         };
         let entering = self.level_sync.remove(dimension).unwrap_or_default();
@@ -6046,11 +6157,13 @@ impl Hub {
             self.last_clock,
             self.last_rate,
             self.last_level_clock,
+            self.clock_revision_told,
             self.weather,
         ) = (
             entering.last_clock,
             entering.last_rate,
             entering.last_level_clock,
+            entering.clock_revision_told,
             entering.weather,
         );
         self.config.dimension = dimension.to_owned();
@@ -6488,6 +6601,59 @@ pub(crate) fn stonecutter_table(
 #[cfg(test)]
 mod tests;
 
+/// `AgeableMob.DATA_BABY_ID` in an entity state's meta (absent: grown up).
+fn entity_is_baby(e: &EntityState) -> bool {
+    e.meta
+        .iter()
+        .any(|(index, _, v)| *index == 16 && matches!(v, Value::Bool(true)))
+}
+
+/// `LivingEntity.isAlive` in an entity state's meta: `DATA_HEALTH_ID` (9) is
+/// absent at its default of 1, and a living entity at no health is not alive.
+fn living_entity_alive(e: &EntityState) -> bool {
+    !e.meta
+        .iter()
+        .any(|(index, _, v)| *index == 9 && matches!(v, Value::Float(h) if *h <= 0.0))
+}
+
+/// `HappyGhast.canBeCollidedWith` / `Shulker.canBeCollidedWith` /
+/// `AbstractBoat.canBeCollidedWith` — the only three overrides in vanilla 26.3
+/// (`Entity.canBeCollidedWith` is false) — as support for feet at `at`: the
+/// player's box overlaps the entity's box and its feet rest on the box's top.
+///
+/// A happy ghast's server-side answer for a player is its still timeout, which
+/// `HappyGhast.tick` renews whenever `scanPlayerAboveGhast` sees a
+/// non-spectator player in the box above its top; feet resting on the top and
+/// overlapping is inside that box, so this player is the one holding it still
+/// in vanilla. (Horizons mob tick renews the flag from its one selected
+/// player; the hub does not borrow that narrower answer.)
+fn vanilla_solid_entity_supports_feet(e: &EntityState, at: [f64; 3], player_width: f32) -> bool {
+    let (half, top_lo, top_hi) = match e.kind.as_str() {
+        "minecraft:happy_ghast" => {
+            if entity_is_baby(e) || !living_entity_alive(e) {
+                return false;
+            }
+            (2.0, 4.0, 4.0)
+        }
+        "minecraft:shulker" => {
+            if !living_entity_alive(e) {
+                return false;
+            }
+            // The lid's lift as it peeks: the state carries only the peek
+            // target, not the eased amount, so the top keeps the range of
+            // `solid_entity_supports_feet`.
+            (0.5, 1.0, 1.5)
+        }
+        kind if kind.ends_with("boat") || kind.ends_with("raft") => (0.6875, 0.5625, 0.5625),
+        _ => return false,
+    };
+    let reach = f64::from(player_width) / 2.0 + half;
+    (at[0] - e.position[0]).abs() <= reach
+        && (at[2] - e.position[2]).abs() <= reach
+        && at[1] >= e.position[1] + top_lo - 0.0625
+        && at[1] <= e.position[1] + top_hi + 0.0625
+}
+
 fn solid_entity_supports_feet(
     kind: &str,
     entity_pos: [f64; 3],
@@ -6513,7 +6679,114 @@ fn solid_entity_supports_feet(
 
 #[cfg(test)]
 mod solid_entity_floating_tests {
-    use super::solid_entity_supports_feet;
+    use super::{EntityState, solid_entity_supports_feet, vanilla_solid_entity_supports_feet};
+    use horizon_protocol::entity_data::Value;
+
+    fn state(kind: &str, position: [f64; 3], meta: Vec<(u8, i32, Value)>) -> EntityState {
+        EntityState {
+            kind: kind.into(),
+            position,
+            meta,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vanilla_solid_entity_supports_feet_matches_can_be_collided_with() {
+        let ghast = state("minecraft:happy_ghast", [10.0, 100.0, 20.0], vec![]);
+        // Feet on the four-block top, overlapping the box (half 2.0 + player half 0.3).
+        assert!(vanilla_solid_entity_supports_feet(
+            &ghast,
+            [10.0, 104.0, 20.0],
+            0.6
+        ));
+        assert!(vanilla_solid_entity_supports_feet(
+            &ghast,
+            [12.2, 104.0, 22.2],
+            0.6
+        ));
+        // Hovering above the top, sunk below it, or clear of the box is no support.
+        assert!(!vanilla_solid_entity_supports_feet(
+            &ghast,
+            [10.0, 104.2, 20.0],
+            0.6
+        ));
+        assert!(!vanilla_solid_entity_supports_feet(
+            &ghast,
+            [10.0, 103.8, 20.0],
+            0.6
+        ));
+        assert!(!vanilla_solid_entity_supports_feet(
+            &ghast,
+            [12.4, 104.0, 20.0],
+            0.6
+        ));
+        // A baby happy ghast is never collidable, and a dead one neither
+        // (`HappyGhast.canBeCollidedWith`: `!isBaby() && isAlive()`).
+        let baby = state(
+            "minecraft:happy_ghast",
+            [10.0, 100.0, 20.0],
+            vec![(16, 0, Value::Bool(true))],
+        );
+        assert!(!vanilla_solid_entity_supports_feet(
+            &baby,
+            [10.0, 104.0, 20.0],
+            0.6
+        ));
+        let dead_ghast = state(
+            "minecraft:happy_ghast",
+            [10.0, 100.0, 20.0],
+            vec![(9, 0, Value::Float(0.0))],
+        );
+        assert!(!vanilla_solid_entity_supports_feet(
+            &dead_ghast,
+            [10.0, 104.0, 20.0],
+            0.6
+        ));
+
+        let shulker = state("minecraft:shulker", [0.0, 80.0, 0.0], vec![]);
+        assert!(vanilla_solid_entity_supports_feet(
+            &shulker,
+            [0.0, 81.0, 0.0],
+            0.6
+        ));
+        assert!(vanilla_solid_entity_supports_feet(
+            &shulker,
+            [0.0, 81.5, 0.0],
+            0.6
+        ));
+        let dead_shulker = state(
+            "minecraft:shulker",
+            [0.0, 80.0, 0.0],
+            vec![(9, 0, Value::Float(0.0))],
+        );
+        assert!(!vanilla_solid_entity_supports_feet(
+            &dead_shulker,
+            [0.0, 81.0, 0.0],
+            0.6
+        ));
+
+        // A boat is collidable as it stands (`AbstractBoat.canBeCollidedWith`).
+        let boat = state("minecraft:oak_boat", [5.0, 70.0, 5.0], vec![]);
+        assert!(vanilla_solid_entity_supports_feet(
+            &boat,
+            [5.0, 70.5625, 5.0],
+            0.6
+        ));
+        assert!(!vanilla_solid_entity_supports_feet(
+            &boat,
+            [5.0, 70.7625, 5.0],
+            0.6
+        ));
+
+        // No other entity overrides `canBeCollidedWith`.
+        let zombie = state("minecraft:zombie", [0.0, 70.0, 0.0], vec![]);
+        assert!(!vanilla_solid_entity_supports_feet(
+            &zombie,
+            [0.0, 71.95, 0.0],
+            0.6
+        ));
+    }
 
     #[test]
     fn solid_entity_supports_feet_covers_happy_ghast_shulker_boat_and_raft() {
@@ -6723,5 +6996,628 @@ mod blatant_moved_too_quickly_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod guest_lookup_and_sync_hidden_tests {
+    use super::*;
+    use crate::lan::guest::GuestKind;
+    use crate::lan::{NetConfig, Out, data};
+    use horizon_protocol::ids::play::clientbound as id;
+    use std::sync::mpsc::{Receiver, channel};
+
+    fn test_hub() -> Hub {
+        let mut sync = data::SyncData::empty();
+        sync.builtin.registries.insert(
+            "minecraft:entity_type".to_string(),
+            horizon_protocol::registry::Ids::from_names(vec!["minecraft:player".to_string()]),
+        );
+        let sync = Arc::new(sync);
+        let net = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "LookupTest".into(), 4)
+        };
+        let lan = Lan::start_with(sync.clone(), net).unwrap();
+        let encoder = ChunkEncoder::new(
+            [] as [(Arc<str>, bool); 0],
+            &horizon_protocol::registry::Builtin::default(),
+            &[],
+            &[],
+        );
+        let config = HubConfig {
+            default_game_mode: 0,
+            guest_commands: false,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 4,
+            simulation_distance: 4,
+            dimension: "minecraft:overworld".into(),
+            allow_flight: false,
+            seed: 0,
+            max_players: 600,
+            integrated: false,
+            levels: Default::default(),
+            level_seeds: Default::default(),
+        };
+        Hub::new(
+            lan,
+            sync,
+            encoder,
+            config,
+            crate::test_resources::loop_context(
+                horizon_world::native_load_context::LoopSide::Server,
+            ),
+        )
+    }
+
+    /// A hub whose sync knows three world clocks: overworld (0), the end (1)
+    /// and a test clock (2).
+    fn hub_with_clock_ids() -> Hub {
+        let mut sync = data::SyncData::empty();
+        sync.dynamic.registries.insert(
+            "minecraft:world_clock".to_string(),
+            vec![
+                ("minecraft:overworld".to_string(), None),
+                ("minecraft:the_end".to_string(), None),
+                ("minecraft:test_clock".to_string(), None),
+            ],
+        );
+        let sync = Arc::new(sync);
+        let net = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "PartialTest".into(), 4)
+        };
+        let lan = Lan::start_with(sync.clone(), net).unwrap();
+        let encoder = ChunkEncoder::new(
+            [] as [(Arc<str>, bool); 0],
+            &horizon_protocol::registry::Builtin::default(),
+            &[],
+            &[],
+        );
+        let config = HubConfig {
+            default_game_mode: 0,
+            guest_commands: false,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 4,
+            simulation_distance: 4,
+            dimension: "minecraft:overworld".into(),
+            allow_flight: false,
+            seed: 0,
+            max_players: 600,
+            integrated: false,
+            levels: Default::default(),
+            level_seeds: Default::default(),
+        };
+        Hub::new(
+            lan,
+            sync,
+            encoder,
+            config,
+            crate::test_resources::loop_context(
+                horizon_world::native_load_context::LoopSide::Server,
+            ),
+        )
+    }
+
+    /// `ServerClockInstance.packNetworkState`: the full sync packet carries each
+    /// clock instance's partial tick (and rate), not a 0 partial.
+    #[test]
+    fn time_packet_carries_each_clocks_partial_tick() {
+        let mut hub = hub_with_clock_ids();
+        hub.overworld_partial = 0.37;
+        hub.end_partial = 0.61;
+        hub.level_clock = Some(("minecraft:test_clock".to_string(), 2.0, 0.53));
+        let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let C::SetTime(packet) = hub.time_packet(&world, 1.0) else {
+            panic!("a SetTime packet");
+        };
+        let by_id: std::collections::HashMap<i32, (f32, f32)> = packet
+            .clocks
+            .iter()
+            .map(|c| (c.clock, (c.partial_tick, c.rate)))
+            .collect();
+        assert_eq!(by_id[&0], (0.37, 1.0), "the overworld clock");
+        assert_eq!(by_id[&1], (0.61, 1.0), "the end clock");
+        assert_eq!(by_id[&2], (0.53, 2.0), "the level clock");
+    }
+
+    /// `modifyClock`: a partial reset whose total moved within the tick's
+    /// step (a paused clock set +1) is still published at once, not
+    /// swallowed by the jump threshold in `sync_world`.
+    #[test]
+    fn a_clock_mutation_publishes_even_inside_the_jump_step() {
+        let mut hub = hub_with_clock_ids();
+        let (mut guest, rx) = make_guest(1, 42, "Paused");
+        guest.placed = true;
+        hub.guests.push(guest);
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        world.day_time = 100;
+        let mut next_entity = 2;
+        let border = crate::worldborder::WorldBorder::default();
+        let mut ctx = TickCtx {
+            sea_level: 63,
+            world: &mut world,
+            entities: &[],
+            next_entity: &mut next_entity,
+            spawn: [0.5, 64.0, 0.5],
+            spawn_angle: [0.0; 2],
+            spawn_dimension: "minecraft:overworld",
+            difficulty: 2,
+            difficulty_locked: false,
+            clock_rate: 0.0,
+            tick_rate: 20.0,
+            tick_frozen: false,
+            tick_steps: Default::default(),
+            collision: None,
+            border: &border,
+            streaming: None,
+        };
+        hub.overworld_partial = 0.5;
+        hub.sync_world(&ctx);
+        drain_packet_ids(&rx);
+        hub.ticks = 1;
+        // Paused: total +1 is inside the step (1) and the rate is unchanged,
+        // so without a mutation nothing is told.
+        ctx.world.day_time = 101;
+        hub.sync_world(&ctx);
+        assert!(drain_packet_ids(&rx).is_empty(), "inside the step, silence");
+        // The mutation (the partial reset to 0) is told whole at once; the
+        // revision this level has now published is recorded with its clocks.
+        hub.overworld_partial = 0.0;
+        hub.clock_revision = hub.clock_revision.wrapping_add(1);
+        hub.tick(&mut ctx);
+        assert_eq!(
+            drain_packet_ids(&rx)
+                .into_iter()
+                .filter(|packet| *packet == id::SET_TIME)
+                .count(),
+            1,
+            "the mutation is told once"
+        );
+        hub.sync_world(&ctx);
+        assert!(drain_packet_ids(&rx).is_empty(), "not told twice");
+    }
+
+    /// `modifyClock` across levels: a mutation is retained until each level's
+    /// pass has published it. The first level's publication and the dimension
+    /// switch must not swallow it for the next level (or tell it twice there).
+    #[test]
+    fn a_clock_mutation_is_retained_for_the_next_dimension_pass() {
+        let mut hub = hub_with_clock_ids();
+        let (mut usual, usual_rx) = make_guest(1, 42, "Usual");
+        usual.placed = true;
+        let (mut far, far_rx) = make_guest(2, 43, "Far");
+        far.placed = true;
+        far.dimension = "minecraft:the_nether".into();
+        hub.guests.push(usual);
+        hub.guests.push(far);
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        world.day_time = 100;
+        let mut next_entity = 2;
+        let border = crate::worldborder::WorldBorder::default();
+        let ctx = TickCtx {
+            sea_level: 63,
+            world: &mut world,
+            entities: &[],
+            next_entity: &mut next_entity,
+            spawn: [0.5, 64.0, 0.5],
+            spawn_angle: [0.0; 2],
+            spawn_dimension: "minecraft:overworld",
+            difficulty: 2,
+            difficulty_locked: false,
+            clock_rate: 0.0,
+            tick_rate: 20.0,
+            tick_frozen: false,
+            tick_steps: Default::default(),
+            collision: None,
+            border: &border,
+            streaming: None,
+        };
+        let set_times = |rx: &Receiver<Out>| {
+            drain_packet_ids(rx)
+                .into_iter()
+                .filter(|packet| *packet == id::SET_TIME)
+                .count()
+        };
+        hub.ticks = 1;
+        hub.last_clock = 100;
+        hub.last_rate = 0.0;
+        hub.sync_world(&ctx);
+        assert_eq!(set_times(&usual_rx), 0, "settled");
+        assert_eq!(set_times(&far_rx), 0, "settled");
+        // Paused +1 inside the step, with the partial reset: the mutation.
+        ctx.world.day_time = 101;
+        hub.clock_revision = hub.clock_revision.wrapping_add(1);
+        hub.sync_world(&ctx);
+        assert_eq!(set_times(&usual_rx), 1, "the level in place is told");
+        assert_eq!(set_times(&far_rx), 0, "the other level is not watching");
+        hub.set_dimension("minecraft:the_nether");
+        hub.sync_world(&ctx);
+        assert_eq!(
+            set_times(&far_rx),
+            1,
+            "the next dimension's pass is told as well"
+        );
+        assert_eq!(set_times(&usual_rx), 0);
+        hub.sync_world(&ctx);
+        assert_eq!(set_times(&far_rx), 0, "and only once there");
+        hub.set_dimension("minecraft:overworld");
+        hub.sync_world(&ctx);
+        assert_eq!(set_times(&usual_rx), 0, "back in the first, already told");
+    }
+
+    fn make_guest(conn: u32, uuid: u128, name: &str) -> (Guest, Receiver<Out>) {
+        let (tx, rx) = channel();
+        let g = Guest::new(
+            super::super::Joined {
+                conn,
+                uuid,
+                name: name.into(),
+                properties: Vec::new(),
+                info: horizon_protocol::packets::configuration::ClientInformation::new(4),
+                brand: "vanilla".into(),
+                sender: super::super::PlayerSender::new(tx, Arc::default()),
+                latency: Arc::new(std::sync::atomic::AtomicI32::new(0)),
+                address: "127.0.0.1:25565".parse().unwrap(),
+                expected: false,
+            },
+            conn as i32 + 100,
+            [0.5, 64.0, 0.5],
+            4,
+        );
+        (g, rx)
+    }
+
+    fn drain_packet_ids(rx: &Receiver<Out>) -> Vec<i32> {
+        let mut ids = Vec::new();
+        let mut one = |body: &[u8]| {
+            let mut r = horizon_protocol::buf::Reader::new(body);
+            if let Ok(pid) = r.varint() {
+                ids.push(pid);
+            }
+        };
+        while let Ok(out) = rx.try_recv() {
+            match out {
+                Out::Packet(bytes) => one(&bytes),
+                Out::Packets(batch) => batch.iter().for_each(|b| one(b)),
+                Out::Disconnect(_) => {}
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn duplicate_uuid_lookups_match_linear_scan() {
+        let mut hub = test_hub();
+
+        // Duplicate UUID 42: row 0 unplaced, row 1 placed.
+        let (mut g0, _rx0) = make_guest(1, 42, "DupPlayer");
+        g0.placed = false;
+        let (mut g1, _rx1) = make_guest(2, 42, "DupPlayer");
+        g1.placed = true;
+        // Single UUID 77 unplaced, single UUID 78 placed.
+        let (mut g2, _rx2) = make_guest(3, 77, "UnplacedSolo");
+        g2.placed = false;
+        let (mut g3, _rx3) = make_guest(4, 78, "PlacedSolo");
+        g3.placed = true;
+
+        hub.guests.extend([g0, g1, g2, g3]);
+
+        // entity_hidden_from / set_entity_hidden_from / with_viewer_tracker
+        assert_eq!(hub.entity_hidden_from(42, 999), Some(false));
+        assert_eq!(hub.set_entity_hidden_from(42, 999, true), Some(true));
+        assert_eq!(hub.entity_hidden_from(42, 999), Some(true));
+        assert!(!hub.guests[0].tracker.entity_hidden(999));
+        assert!(hub.guests[1].tracker.entity_hidden(999));
+        assert_eq!(
+            hub.with_viewer_tracker(42, |t| t.entity_hidden(999)),
+            Some(true)
+        );
+        assert_eq!(hub.entity_hidden_from(77, 999), None);
+        assert_eq!(hub.entity_hidden_from(78, 999), Some(false));
+
+        // holder_guest: duplicate UUID 55 with fake in nether (row 4), unplaced network (row 5), placed network (row 6).
+        let (mut f0, _) = make_guest(0, 55, "FakeHolder");
+        f0.kind = GuestKind::Fake;
+        f0.placed = true;
+        f0.dimension = "minecraft:the_nether".into();
+        let (mut n0, _) = make_guest(10, 55, "OfflineHolder");
+        n0.placed = false;
+        let (mut n1, _) = make_guest(11, 55, "OnlineHolder");
+        n1.placed = true;
+        n1.dimension = "minecraft:overworld".into();
+
+        // Single-row fake (uuid 56) and single-row online (uuid 57).
+        let (mut f1, _) = make_guest(0, 56, "SoloFake");
+        f1.kind = GuestKind::Fake;
+        f1.placed = true;
+        f1.dimension = "minecraft:the_end".into();
+        let (mut n2, _) = make_guest(12, 57, "SoloOnline");
+        n2.placed = true;
+        n2.dimension = "minecraft:the_end".into();
+
+        hub.guests.extend([f0, n0, n1, f1, n2]);
+
+        // Online placed row takes priority over fake in matching dimension.
+        assert_eq!(
+            hub.holder_guest(55, "minecraft:the_nether").map(|g| g.conn),
+            Some(11)
+        );
+        // Remove the placed online row (index 6): now falls back to placed fake in matching dimension.
+        let _ = hub.guests.remove(6);
+        assert_eq!(
+            hub.holder_guest(55, "minecraft:the_nether").map(|g| g.conn),
+            Some(0)
+        );
+        assert!(hub.holder_guest(55, "minecraft:overworld").is_none());
+        // Single-row fast paths:
+        assert_eq!(
+            hub.holder_guest(56, "minecraft:the_end").map(|g| g.uuid),
+            Some(56)
+        );
+        assert!(hub.holder_guest(56, "minecraft:overworld").is_none());
+        assert_eq!(
+            hub.holder_guest(57, "minecraft:overworld").map(|g| g.conn),
+            Some(12)
+        );
+
+        // resolve_profile index parity (UUID and ASCII case-insensitive name).
+        assert_eq!(
+            hub.guests.uuid_index(42).map(|i| hub.guests[i].conn),
+            Some(1)
+        );
+        assert_eq!(
+            hub.guests
+                .name_indexes("placedsolo")
+                .next()
+                .map(|i| hub.guests[i].conn),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn duplicate_conn_lookups_for_tick_end_and_flush_progress() {
+        let mut hub = test_hub();
+
+        let (mut f0, _) = make_guest(0, 1001, "Fake0");
+        f0.kind = GuestKind::Fake;
+        f0.known_movement = [1.0, 2.0, 3.0];
+        f0.movement_this_tick = false;
+        f0.sent_health = Some((20.0, 20, false));
+        f0.post_effects_dirty = true;
+
+        let (mut f1, _) = make_guest(0, 1002, "Fake1");
+        f1.kind = GuestKind::Fake;
+        f1.known_movement = [4.0, 5.0, 6.0];
+        f1.movement_this_tick = false;
+        f1.sent_health = Some((20.0, 20, false));
+        f1.post_effects_dirty = true;
+
+        let (mut p0, _) = make_guest(5, 1005, "Player5");
+        p0.known_movement = [7.0, 8.0, 9.0];
+        p0.movement_this_tick = false;
+        p0.sent_health = Some((20.0, 20, false));
+        p0.post_effects_dirty = true;
+
+        hub.guests.extend([f0, f1, p0]);
+
+        hub.client_tick_end(0);
+        assert_eq!(hub.guests[0].known_movement, [0.0; 3]);
+        assert_eq!(hub.guests[1].known_movement, [4.0, 5.0, 6.0]);
+
+        hub.client_tick_end(5);
+        assert_eq!(hub.guests[2].known_movement, [0.0; 3]);
+
+        hub.flush_progress(0);
+        assert!(!hub.guests[0].post_effects_dirty);
+        assert!(hub.guests[1].post_effects_dirty);
+
+        hub.flush_progress(5);
+        assert!(!hub.guests[2].post_effects_dirty);
+    }
+
+    #[test]
+    fn sync_hidden_updates_tab_hidden_and_sends_exact_packets() {
+        let mut hub = test_hub();
+
+        let (mut alice, rx_alice) = make_guest(1, 101, "Alice");
+        alice.placed = true;
+        alice.permission = 0;
+
+        let (mut bob, rx_bob) = make_guest(2, 102, "Bob");
+        bob.placed = true;
+        bob.permission = 0;
+
+        let (mut carol, rx_carol) = make_guest(3, 103, "Carol");
+        carol.placed = true;
+        carol.permission = 2;
+
+        let (mut dave, rx_dave) = make_guest(4, 104, "Dave");
+        dave.placed = true;
+        dave.permission = 1;
+
+        hub.guests.extend([alice, bob, carol, dave]);
+
+        // Hide Bob from players with permission < 2.
+        hub.hidden.insert(102, 2);
+        hub.sync_hidden();
+
+        assert!(hub.guests[0].tab_hidden.contains(&102));
+        assert!(!hub.guests[1].tab_hidden.contains(&102));
+        assert!(!hub.guests[2].tab_hidden.contains(&102));
+        assert!(hub.guests[3].tab_hidden.contains(&102));
+        assert_eq!(drain_packet_ids(&rx_alice), vec![id::PLAYER_INFO_REMOVE]);
+        assert!(drain_packet_ids(&rx_bob).is_empty());
+        assert!(drain_packet_ids(&rx_carol).is_empty());
+        assert_eq!(drain_packet_ids(&rx_dave), vec![id::PLAYER_INFO_REMOVE]);
+
+        // Unhide Bob: candidates must still include Bob via `tab_hidden_scratch`.
+        hub.hidden.remove(&102);
+        hub.sync_hidden();
+
+        assert!(hub.guests[0].tab_hidden.is_empty());
+        assert!(hub.guests[3].tab_hidden.is_empty());
+        assert_eq!(drain_packet_ids(&rx_alice), vec![id::PLAYER_INFO_UPDATE]);
+        assert!(drain_packet_ids(&rx_bob).is_empty());
+        assert!(drain_packet_ids(&rx_carol).is_empty());
+        assert_eq!(drain_packet_ids(&rx_dave), vec![id::PLAYER_INFO_UPDATE]);
+
+        // Subsequent sync_hidden is a no-op.
+        hub.sync_hidden();
+        assert!(drain_packet_ids(&rx_alice).is_empty());
+        assert!(drain_packet_ids(&rx_dave).is_empty());
+    }
+
+    #[test]
+    fn bench_guest_lookups_and_sync_hidden_scaling() {
+        let mut hub = test_hub();
+        let n = 512_u32;
+        let mut rxs = Vec::with_capacity(n as usize);
+        for c in 1..=n {
+            let (mut g, rx) = make_guest(c, u128::from(c) + 10_000, &format!("P{c}"));
+            g.placed = true;
+            g.sent_health = Some((20.0, 20, false));
+            hub.guests.push(g);
+            rxs.push(rx);
+        }
+
+        // 1. client_tick_end + flush_progress (512 players x 20 ticks): indexed vs linear scan
+        let ticks = 20;
+        let t0 = std::time::Instant::now();
+        let mut acc_lin = 0usize;
+        for _ in 0..ticks {
+            for c in 1..=n {
+                if let Some(i) = hub.guests.iter().position(|g| g.conn == c) {
+                    acc_lin = acc_lin.wrapping_add(i);
+                }
+                if let Some(i) = hub.guests.iter().position(|g| g.conn == c) {
+                    acc_lin = acc_lin.wrapping_add(i);
+                }
+            }
+        }
+        let dt_conn_lin = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let mut acc_idx = 0usize;
+        for _ in 0..ticks {
+            for c in 1..=n {
+                if let Some(i) = hub.guests.connection_index(c) {
+                    acc_idx = acc_idx.wrapping_add(i);
+                }
+                if let Some(i) = hub.guests.connection_index(c) {
+                    acc_idx = acc_idx.wrapping_add(i);
+                }
+            }
+        }
+        let dt_conn_idx = t1.elapsed();
+        assert_eq!(acc_lin, acc_idx);
+
+        // 2. holder_guest (512 players x 20 passes): indexed vs linear scan
+        let t2 = std::time::Instant::now();
+        let mut h_lin = 0u32;
+        for _ in 0..ticks {
+            for c in 1..=n {
+                let uuid = u128::from(c) + 10_000;
+                let g = hub
+                    .guests
+                    .iter()
+                    .find(|g| g.placed && g.uuid == uuid && g.participates_online())
+                    .or_else(|| {
+                        hub.guests.iter().find(|g| {
+                            g.placed
+                                && g.uuid == uuid
+                                && !g.participates_online()
+                                && g.dimension == "minecraft:overworld"
+                        })
+                    });
+                if let Some(g) = g {
+                    h_lin = h_lin.wrapping_add(g.conn);
+                }
+            }
+        }
+        let dt_holder_lin = t2.elapsed();
+
+        let t3 = std::time::Instant::now();
+        let mut h_idx = 0u32;
+        for _ in 0..ticks {
+            for c in 1..=n {
+                let uuid = u128::from(c) + 10_000;
+                if let Some(g) = hub.holder_guest(uuid, "minecraft:overworld") {
+                    h_idx = h_idx.wrapping_add(g.conn);
+                }
+            }
+        }
+        let dt_holder_idx = t3.elapsed();
+        assert_eq!(h_lin, h_idx);
+
+        // 3. sync_hidden candidate scan (512 guests, 32 hidden): old O(N^2 * |tab_hidden|) vs new O(N)
+        for c in 1..=32_u32 {
+            hub.hidden.insert(u128::from(c) + 10_000, 2);
+        }
+        hub.sync_hidden();
+
+        let sync_iters = 5;
+        let t4 = std::time::Instant::now();
+        let mut c_old = 0usize;
+        for _ in 0..sync_iters {
+            let candidates: Vec<usize> = (0..hub.guests.len())
+                .filter(|&j| {
+                    let u = hub.guests[j].uuid;
+                    hub.guests[j].placed
+                        && hub.guests[j].participates_online()
+                        && (hub.hidden.contains_key(&u)
+                            || hub.refreshing.iter().any(|r| r.0 == u)
+                            || hub.guests.iter().any(|g| g.tab_hidden.contains(&u)))
+                })
+                .collect();
+            c_old += candidates.len();
+        }
+        let dt_sync_old = t4.elapsed();
+
+        let t5 = std::time::Instant::now();
+        let mut c_new = 0usize;
+        for _ in 0..sync_iters {
+            hub.tab_hidden_scratch.clear();
+            for g in hub.guests.iter() {
+                hub.tab_hidden_scratch.extend(g.tab_hidden.iter().copied());
+            }
+            for &(u, _) in &hub.refreshing {
+                hub.tab_hidden_scratch.insert(u);
+            }
+            let mut candidates = std::mem::take(&mut hub.hidden_candidates_scratch);
+            candidates.clear();
+            for j in 0..hub.guests.len() {
+                let g = &hub.guests[j];
+                let u = g.uuid;
+                if g.placed
+                    && g.participates_online()
+                    && (hub.hidden.contains_key(&u) || hub.tab_hidden_scratch.contains(&u))
+                {
+                    candidates.push(j);
+                }
+            }
+            c_new += candidates.len();
+            candidates.clear();
+            hub.hidden_candidates_scratch = candidates;
+        }
+        let dt_sync_new = t5.elapsed();
+        assert_eq!(c_old, c_new);
+
+        eprintln!(
+            "BENCH hub 512 guests | conn (20 ticks x2): lin={:.3}ms idx={:.3}ms ({:.1}x) | holder_guest (20x): lin={:.3}ms idx={:.3}ms ({:.1}x) | sync_hidden candidates (5x, 32 hidden): old={:.3}ms new={:.3}ms ({:.1}x)",
+            dt_conn_lin.as_secs_f64() * 1e3,
+            dt_conn_idx.as_secs_f64() * 1e3,
+            dt_conn_lin.as_secs_f64() / dt_conn_idx.as_secs_f64().max(1e-9),
+            dt_holder_lin.as_secs_f64() * 1e3,
+            dt_holder_idx.as_secs_f64() * 1e3,
+            dt_holder_lin.as_secs_f64() / dt_holder_idx.as_secs_f64().max(1e-9),
+            dt_sync_old.as_secs_f64() * 1e3,
+            dt_sync_new.as_secs_f64() * 1e3,
+            dt_sync_old.as_secs_f64() / dt_sync_new.as_secs_f64().max(1e-9),
+        );
     }
 }

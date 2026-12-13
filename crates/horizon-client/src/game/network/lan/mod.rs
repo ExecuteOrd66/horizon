@@ -45,7 +45,7 @@ use horizon_client::{
     world::World,
 };
 use horizon_protocol::{
-    entity_data::{Value, serializer},
+    entity_data::{Value, encode_optional_unsigned_int, serializer},
     packets::play::{self, Clientbound as C},
 };
 use horizon_world::block_collision::BlockCollisionRegistry;
@@ -422,8 +422,14 @@ pub(super) fn mob_meta_sync(
     defaults.push((2, serializer::OPTIONAL_COMPONENT, Value::OptText(None)));
     defaults.push((3, serializer::BOOLEAN, Value::Bool(false)));
     // LivingEntity.DATA_LIVING_ENTITY_FLAGS: using an item 1, in the off
-    // hand 2 (a skeleton draws its bow, a witch raises her potion).
-    let using = i8::from(m.extra.using_item > 0) | i8::from(m.extra.using_off_hand) << 1;
+    // hand 2 (a skeleton draws its bow). A drinking witch is the exception:
+    // vanilla never sets these for her drink (her `usingTime` ends her own
+    // drink), so she sends `Witch.DATA_USING_ITEM` instead (`mob_raider_meta`).
+    let using = if horizon_client::mobs::witch::is_drinking(m) {
+        0
+    } else {
+        i8::from(m.extra.using_item > 0) | i8::from(m.extra.using_off_hand) << 1
+    };
     if using != 0 {
         meta.push((8, serializer::BYTE, Value::Byte(using)));
     }
@@ -707,8 +713,9 @@ pub(super) fn mob_meta_sync(
             }
             defaults.push((16, serializer::INT, Value::Int(0)));
         }
-        // AbstractCubeMob.ID_SIZE; SulfurCube then syncs MAX_FUSE (-1 until primed;
-        // clients tick it for the swell / white flash) and FROM_BUCKET (#13721).
+        // AbstractCubeMob.ID_SIZE; SulfurCube then syncs MAX_FUSE (its -1
+        // default until primed or loaded otherwise; clients tick it for the
+        // swell / white flash) and FROM_BUCKET (#13721).
         "minecraft:slime" | "minecraft:magma_cube" | "minecraft:sulfur_cube" => {
             if e.size > 1 {
                 meta.push((18, serializer::INT, Value::Int(e.size)));
@@ -716,7 +723,7 @@ pub(super) fn mob_meta_sync(
             defaults.push((18, serializer::INT, Value::Int(1)));
             if kind == "minecraft:sulfur_cube" {
                 let fuse = horizon_client::mobs::sulfur_cube::fuse(m);
-                if fuse >= 0 {
+                if fuse != -1 {
                     meta.push((19, serializer::INT, Value::Int(fuse)));
                 }
                 defaults.push((19, serializer::INT, Value::Int(-1)));
@@ -918,10 +925,12 @@ pub(super) fn mob_meta_sync(
             defaults.push((18, serializer::ARMADILLO_STATE, Value::Id(0)));
         }
         // Frog.DATA_TONGUE_TARGET_ID (after the variant): the entity id plus
-        // one, 0 for none.
+        // one, 0 for none, in Java's wrapping `int` arithmetic — a high-bit
+        // id keeps its bits (and `u32::MAX`, Java -1, wraps to the none
+        // wire value 0, as vanilla's codec does).
         "minecraft:frog" => {
             if let Some(target) = e.frog.tongue_target {
-                let id = i32::try_from(target).map_or(0, |t| t + 1);
+                let id = encode_optional_unsigned_int(Some(target as i32));
                 meta.push((19, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(id)));
             }
             defaults.push((19, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(0)));
@@ -1057,7 +1066,9 @@ fn mob_effects(m: &Mob) -> impl Iterator<Item = ShownEffect> + '_ {
     })
 }
 
-/// Raider.IS_CELEBRATING: also list false so tracking sends the end of a celebration.
+/// Raider.IS_CELEBRATING (16) and, for a witch, Witch.DATA_USING_ITEM (17,
+/// the entry after it): also list false so tracking sends the end of a
+/// celebration or a drink.
 pub(super) fn mob_raider_meta(
     m: &Mob,
     meta: &mut Vec<(u8, i32, Value)>,
@@ -1069,6 +1080,14 @@ pub(super) fn mob_raider_meta(
             meta.push((16, serializer::BOOLEAN, Value::Bool(true)));
         }
         defaults.push((16, serializer::BOOLEAN, Value::Bool(false)));
+        // A drinking witch raises her potion on this entry alone: her drink
+        // is never a `LivingEntity` item use (the flags at 8 stay 0).
+        if horizon_client::mobs::witch::is_drinking(m) {
+            meta.push((17, serializer::BOOLEAN, Value::Bool(true)));
+        }
+        if m.species() == Species::Witch {
+            defaults.push((17, serializer::BOOLEAN, Value::Bool(false)));
+        }
     }
 }
 
@@ -1454,7 +1473,10 @@ impl Game<'_> {
         };
         // Every open menu closes first, in its guest's level
         // (`ServerPlayer.disconnect` -> `doCloseContainer`), so the cursor,
-        // the trade and the inputs are back in the file that is saved.
+        // the trade and the inputs are back in the file that is saved. A dead
+        // guest's drop where it died instead (`lan_place_back`): vanilla's
+        // `dropOrPlaceInInventory` drops for every player who has disconnected.
+        // They land in the level, which is saved after the players.
         let back = self.dim;
         let open: Vec<(u32, super::Dim)> = host
             .hub
@@ -1594,7 +1616,12 @@ impl Game<'_> {
                 .and_then(|host| host.owner.as_ref())
                 .is_some_and(|o| o.uuid == guest.uuid)
             {
-                playerdata::save_owner(guest, &mut self.level, &self.world_root)
+                playerdata::save_owner_live(
+                    guest,
+                    &mut self.level,
+                    &self.world_root,
+                    Some(&self.player_state.attachments),
+                )
             } else {
                 self.player_autosaves
                     .save_after_disk(guest, &self.world_root, census.is_some())
@@ -1750,9 +1777,23 @@ impl Game<'_> {
             let guest = &host.hub.guests[i];
             let raw = guest.saved.clone();
             let entity = guest.entity_id as u32;
-            let Some(id) = self.restore_saved_vehicle_from(uuid, raw.as_ref(), Some(guest.uuid))
-            else {
-                continue;
+            let id = match self.restore_saved_vehicle_from(uuid, raw.as_ref(), Some(guest.uuid)) {
+                crate::game::persist::SavedVehicle::Restored(id) => id,
+                // The spawned tree was discarded for want of its Attach: the
+                // guest's saved ride is gone, not pending a respawning retry.
+                crate::game::persist::SavedVehicle::Discarded => {
+                    let Some(host) = self.lan.as_mut() else {
+                        return;
+                    };
+                    host.hub.guests.update(i, |g| {
+                        if let Some(horizon_core::nbt::Tag::Compound(p)) = &mut g.saved {
+                            p.remove(&"RootVehicle".into());
+                        }
+                        g.saved_vehicle = None;
+                    });
+                    continue;
+                }
+                crate::game::persist::SavedVehicle::Retry => continue,
             };
             let order = self.boarding_order(id, entity, true);
             let Some(host) = self.lan.as_mut() else {
@@ -1841,9 +1882,7 @@ impl Game<'_> {
         };
         let tree = self.advancement_tree();
         let path = super::stats::player_json(&self.world_root, "advancements", uuid);
-        let saved = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let saved = super::stats::read_advancements_json(&path);
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -2429,9 +2468,8 @@ impl Game<'_> {
                     // PlayerList.placeNewPlayer: the name the user cache knew,
                     // before it learns this one, for a renamed player's join line.
                     let mut renamed = None;
-                    if self.options.execution_role.is_dedicated_server()
-                        && let Some((uuid, name)) =
-                            host.hub.guest(conn).map(|g| (g.uuid, g.name.clone()))
+                    if let Some((uuid, name)) =
+                        host.hub.guest(conn).map(|g| (g.uuid, g.name.clone()))
                         && let Some(old) = super::dedicated::cached_user_by_id(uuid)
                     {
                         if !old.name.eq_ignore_ascii_case(&name) {
@@ -2440,12 +2478,22 @@ impl Game<'_> {
                         host.hub.former_names.insert(uuid, old.name);
                     }
                     self.lan_guest_joined(conn, entities, spawn);
+                    // PlayerList.placeNewPlayer: the joined player is added
+                    // to the nameToIdCache (and the file saved), on an
+                    // integrated server's joins as on a dedicated one's.
+                    if let Some((uuid, name)) = self
+                        .lan
+                        .as_ref()
+                        .and_then(|host| host.hub.guest(conn))
+                        .map(|g| (g.uuid, g.name.clone()))
+                    {
+                        super::dedicated::player_joined(uuid, &name);
+                    }
                     let host = self.lan.as_ref()?;
                     if self.is_dedicated_server()
                         && let Some(g) = host.hub.guest(conn)
                     {
                         // PlayerList.placeNewPlayer, then the broadcast join message.
-                        super::dedicated::player_joined(g.uuid, &g.name);
                         super::dedicated::events::record(
                             "join",
                             &g.name,
@@ -2493,10 +2541,14 @@ impl Game<'_> {
                         // The host's chat hears of the newcomer as the guests do.
                         let (uuid, name) = (g.uuid, g.name.clone());
                         let who = self.player_text(&name, uuid);
-                        self.system_message(
-                            Text::translate("multiplayer.player.joined", &[who])
-                                .with_color(horizon_client::text::YELLOW),
-                        );
+                        let joined = match renamed {
+                            Some(old) => Text::translate(
+                                "multiplayer.player.joined.renamed",
+                                &[who, Text::literal(old)],
+                            ),
+                            None => Text::translate("multiplayer.player.joined", &[who]),
+                        };
+                        self.system_message(joined.with_color(horizon_client::text::YELLOW));
                     }
                     if let Some((uuid, name)) = self
                         .lan
@@ -3232,6 +3284,7 @@ impl Game<'_> {
     ) {
         // The player's stacks are built against this world's item prototypes.
         let prototypes = self.items().component_defaults.clone();
+        let recipe_index = world_stations!(self).recipe_index.clone();
         let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
         let Some(host) = self.lan.as_mut() else {
             return;
@@ -3251,6 +3304,11 @@ impl Game<'_> {
                 Some(o) => playerdata::load_owner(g, &root, o.saved.take().as_deref(), &prototypes),
                 None => playerdata::load_disk(g, &root, &prototypes, provenance.is_some()),
             };
+            // ServerRecipeBook.loadUntrusted: recipes the manager does not have are dropped.
+            g.recipe_book.recipes.retain(|r| recipe_index.contains(r));
+            g.recipe_book
+                .to_be_displayed
+                .retain(|r| recipe_index.contains(r));
             if let Some(provenance) = provenance {
                 use horizon_core::provenance::{Pass, Place};
                 let mut view = provenance.census_view(&max_stack);
@@ -5205,6 +5263,121 @@ mod tests {
         });
     }
 
+    /// `PlayerList.placeNewPlayer` on an integrated server: the joined
+    /// guest is added to the nameToIdCache (and `usercache.json` saved),
+    /// and a guest the cache knew under another name is announced to the
+    /// guests already in as renamed. The cache is the one
+    /// `integrated_open` loads and `stop_integrated` clears, so the test
+    /// goes through those helpers; `USER_CACHE` is process-wide, and an
+    /// integrated server started or stopped by another test in this
+    /// binary would replace or clear it under this fixture, so it runs
+    /// alone in a fresh process.
+    #[test]
+    #[ignore = "daily"]
+    fn a_lan_join_fills_the_user_cache() {
+        if crate::game::native_entity_refs::tests::run_fresh_cases(
+            "game::lan::tests::a_lan_join_fills_the_user_cache",
+            "HORIZON_LAN_USER_CACHE_JOIN",
+            &["join"],
+        ) {
+            return;
+        }
+        use horizon_client::lan::hub::HostEvent;
+        use horizon_client::lan::{Joined, Out, PlayerSender, guest::Guest};
+        use horizon_protocol::packets::{configuration::ClientInformation, play};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicI32, AtomicUsize},
+            mpsc,
+        };
+
+        super::super::native_guest_turn_tests::with_guests(|game| {
+            let dir = std::env::temp_dir()
+                .join(format!("hz-integrated-usercache-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("usercache.json");
+            // UUID 12345 under its former name.
+            std::fs::write(
+                &file,
+                r#"[{"uuid":"00000000-0000-0000-0000-000000003039","name":"OldName","expiresOn":"2099-01-01 00:00:00 +0000"}]"#,
+            )
+            .unwrap();
+            // `integrated_open`'s load: the game directory's cache, installed.
+            crate::game::dedicated::load_integrated_user_cache(&dir);
+            assert_eq!(
+                crate::game::dedicated::cached_user_by_id(12345).map(|u| u.name),
+                Some("OldName".to_owned())
+            );
+
+            let (tx12, rx12) = mpsc::channel();
+            let (tx20, _rx20) = mpsc::channel();
+            let host = game.lan.as_mut().unwrap();
+            let i = host.hub.guests.iter().position(|g| g.conn == 12).unwrap();
+            host.hub
+                .guests
+                .update(i, |g| g.sender = PlayerSender::new(tx12, Arc::default()));
+            host.hub.guests.push(Guest::new(
+                Joined {
+                    conn: 20,
+                    uuid: 12345,
+                    name: "NewName".into(),
+                    properties: Vec::new(),
+                    info: ClientInformation::new(8),
+                    brand: String::new(),
+                    sender: PlayerSender::new(tx20, Arc::new(AtomicUsize::new(0))),
+                    latency: Arc::new(AtomicI32::new(0)),
+                    address: "127.0.0.1:1".parse().unwrap(),
+                    expected: false,
+                },
+                20,
+                [0.5, 64.0, 0.5],
+                2,
+            ));
+
+            let host = game.lan.take().unwrap();
+            game.lan =
+                game.lan_process_events(host, [HostEvent::Joined(20)], &[], [0.5, 64.0, 0.5]);
+
+            // The join added the new name and saved the file.
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(saved.contains(r#""name":"NewName""#), "{saved}");
+            assert_eq!(
+                crate::game::dedicated::cached_user_by_id(12345).map(|u| u.name),
+                Some("NewName".to_owned())
+            );
+            // The guest already in hears of the rename.
+            let mut heard = Vec::new();
+            for out in rx12.try_iter() {
+                let bodies = match out {
+                    Out::Packet(body) => vec![body],
+                    Out::Packets(bodies) => bodies,
+                    Out::Disconnect(_) => continue,
+                };
+                for body in bodies {
+                    let mut reader = horizon_protocol::buf::Reader::new(&body);
+                    if let Ok(id) = reader.varint()
+                        && let Ok(play::Clientbound::SystemChat(chat)) =
+                            play::Clientbound::decode(id, reader.rest())
+                    {
+                        heard.push(horizon_client::component::name_text(&chat.content).plain());
+                    }
+                }
+            }
+            assert!(
+                heard
+                    .iter()
+                    .any(|line| line.contains("NewName") && line.contains("OldName")),
+                "{heard:?}"
+            );
+
+            // `stop_integrated`'s clear: the cache goes with the server.
+            crate::game::dedicated::clear_user_cache();
+            assert!(crate::game::dedicated::cached_user_by_id(12345).is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
     /// What guest 13 is relayed of guest 12's chat lines `said` in one batch, with `mods` loaded:
     /// the content of each player chat packet that reaches it.
     fn relayed_to_another(mods: mod_api::Mods, said: &[&str]) -> Vec<String> {
@@ -6491,6 +6664,64 @@ mod provenance_vehicle_tests {
 }
 
 #[cfg(test)]
+mod guest_recipe_retain_tests {
+    use super::*;
+
+    /// `ServerRecipeBook.loadUntrusted` on the guest join path, as on the
+    /// host's world open: recipe ids this world's manager does not have
+    /// are dropped from a joining guest's book, and so never written back.
+    #[test]
+    #[ignore = "daily"]
+    fn a_joining_guests_book_drops_recipes_the_world_does_not_have() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.world_root = game.save.root.clone();
+            game.options.dedicated = Some(Vec::new());
+            game.native_level_opened(super::super::Dim::Overworld);
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            let known = "minecraft:oak_planks";
+            let unknown = "minecraft:no_such_recipe_anywhere";
+            assert!(
+                world_stations!(game).recipe_index.contains(known),
+                "{known} is in this world's recipes"
+            );
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |guest| {
+                    guest.recipe_book.recipes = [known.into(), unknown.into()].into_iter().collect();
+                    guest.recipe_book.to_be_displayed =
+                        [known.into(), unknown.into()].into_iter().collect();
+                    playerdata::save_now_disk(guest, &game.world_root, true).unwrap();
+                    guest.recipe_book = Default::default();
+                    guest.placed = false;
+                })
+                .unwrap();
+            game.lan_guest_joined(12, &[], [3.0, 64.0, 5.0]);
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            assert!(
+                guest.recipe_book.recipes.contains(known),
+                "the known recipe stays: {:?}",
+                guest.recipe_book.recipes
+            );
+            assert!(
+                !guest.recipe_book.recipes.contains(unknown)
+                    && !guest.recipe_book.to_be_displayed.contains(unknown),
+                "the unknown recipe is dropped, not written back: {:?} / {:?}",
+                guest.recipe_book.recipes,
+                guest.recipe_book.to_be_displayed
+            );
+        });
+    }
+}
+
+#[cfg(test)]
 mod owner_attachment_save_tests {
     use super::*;
     use horizon_core::nbt::Tag;
@@ -6743,7 +6974,8 @@ mod merchant_restock_tests {
     #[test]
     #[ignore = "daily"]
     fn restock_refreshes_the_open_guest_menu_and_survives_close() {
-        let mut game = super::super::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = super::super::native_machines::tests::server_game(&mut resources);
         game.build_registries();
         game.set_allow_commands(true);
         let rx = super::world_spawn_sync_tests::host_for(&mut game);

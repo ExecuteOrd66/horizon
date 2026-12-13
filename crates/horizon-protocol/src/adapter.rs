@@ -10,7 +10,8 @@ pub mod client_session;
 pub mod ids;
 pub mod layout_26_2;
 mod legacy;
-pub(crate) mod pinned_ids;
+#[doc(hidden)]
+pub mod pinned_ids;
 pub mod session;
 pub mod splash_sound;
 mod translate;
@@ -176,10 +177,12 @@ impl ServerVersion {
             ..ids::Quirks::NONE
         };
         // Before 26.1 registry entries in components were EitherHolders, damage resistance a tag,
-        // and components held ItemStacks rather than templates.
+        // and components held ItemStacks rather than templates. Every nested stack (bundle_contents,
+        // charged_projectiles, container) is ItemStack.STREAM_CODEC: the count before the item.
         const BEFORE_26_1: ids::Quirks = ids::Quirks {
             either_holders_and_tag_resistance: true,
             stacks_in_components: true,
+            count_first_templates: true,
             ..BEFORE_26_3
         };
         static V26_2: ids::Ids = ids::Ids {

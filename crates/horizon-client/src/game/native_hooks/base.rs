@@ -4839,6 +4839,33 @@ impl Game<'_> {
             shadow,
         );
     }
+    /// [`native_text`](Self::native_text) scaled by `scale` about `at`, for
+    /// `DrawContext::text_scaled`: a scale that is not finite, zero or
+    /// negative draws nothing, as does fully transparent text.
+    pub(in crate::game) fn native_text_scaled(
+        &self,
+        batch: &mut HudBatch,
+        text: &str,
+        at: [f32; 2],
+        argb: u32,
+        shadow: bool,
+        scale: f32,
+    ) {
+        let [a, r, g, b] = argb.to_be_bytes();
+        if a == 0 {
+            return;
+        }
+        let [x, y] = at;
+        batch.text_styled_scaled(
+            &self.gui.atlas,
+            &Text::literal(text),
+            x,
+            y,
+            rgba(r, g, b, a),
+            shadow,
+            scale,
+        );
+    }
     /// The clock of the world this window shows, for client mods: its game
     /// time and time of day as the server last sent them
     /// (`ClientboundSetTimePacket`), advanced each tick between packets; none
@@ -5194,7 +5221,10 @@ mod held_break_slot_tests {
         game.damage_held_in_slot(1, EquipmentSlot::OffHand);
         assert_eq!(game.offhand.as_ref().unwrap().damage, 1);
         assert!(game.guest_equipment_breaks.is_empty());
-        for (explicit, event) in [(true, 48), (false, 47)] {
+        // `hurtAndBreak(1, player, hand.asEquipmentSlot())`: the default
+        // break slot is the acting hand's, explicit or not.
+        for (explicit, event) in [(true, 48), (false, 48)] {
+            game.guest_equipment_breaks.clear();
             let mut tool = ItemStack::new("minecraft:flint_and_steel", 1);
             tool.damage = max - 1;
             game.offhand = Some(tool);
@@ -5205,8 +5235,19 @@ mod held_break_slot_tests {
             }
             assert!(game.offhand.is_none());
             assert_eq!(game.inventory[game.selected], Some(main.clone()));
-            assert_eq!(*game.guest_equipment_breaks.last().unwrap(), event);
+            assert_eq!(game.guest_equipment_breaks, [event]);
         }
+        // The main hand acting still reports the main-hand slot.
+        game.guest_equipment_breaks.clear();
+        game.hand = Hand::Main;
+        let mut tool = ItemStack::new("minecraft:flint_and_steel", 1);
+        tool.damage = max - 1;
+        game.inventory[game.selected] = Some(tool);
+        game.damage_held(1);
+        assert!(game.inventory[game.selected].is_none());
+        assert_eq!(game.guest_equipment_breaks, [47]);
+        game.inventory[game.selected] = Some(main);
+        game.hand = Hand::Off;
         game.set_mode_id(1);
         game.offhand = Some(ItemStack::new("minecraft:flint_and_steel", 1));
         game.damage_held_in_slot(1, EquipmentSlot::OffHand);

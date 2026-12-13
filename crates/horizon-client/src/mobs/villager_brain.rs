@@ -19,6 +19,7 @@ use super::{
     brain::{Timed, living_near},
     path::{Path, PathNode},
 };
+use crate::entities::ItemEntity;
 use crate::health::DamageLevel;
 use horizon_core::{
     geometry::Vec3,
@@ -871,6 +872,37 @@ pub(super) fn others_tickets(
             slots.iter().for_each(|&i| count(&w.others[i as usize]));
         }
         None => w.others.iter().for_each(count),
+    }
+    taken
+}
+/// The tickets taken on each POI by the living villagers among `mobs`, by
+/// position: every villager's job site, potential job site, home and meeting
+/// point memories count one (`PoiRecord.acquireTicket`, as [`tickets`] reads
+/// them). What a POI save subtracts from its type's max to write the record's
+/// live `free_tickets`.
+pub fn taken_poi_tickets(mobs: &[Mob]) -> std::collections::HashMap<[i32; 3], i32> {
+    let mut taken = std::collections::HashMap::new();
+    for m in mobs {
+        if !m.alive() || m.species() != Species::Villager {
+            continue;
+        }
+        // A villager whose brain was never built (NoAI) still holds its
+        // tickets in the memories it was loaded with, as entity_nbt writes.
+        let saved = super::villager::ext(m).and_then(|e| e.saved_memories.as_deref());
+        let Some(mm) = mem_ref(m).or(saved) else {
+            continue;
+        };
+        for p in [
+            mm.job_site.value(),
+            mm.potential_job_site.value(),
+            mm.home.value(),
+            mm.meeting_point.value(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *taken.entry(p).or_insert(0) += 1;
+        }
     }
     taken
 }
@@ -1833,8 +1865,11 @@ impl B {
                     }
                     let mm = mem(m);
                     // The item's eye height is 0.2125.
-                    mm.look_target
-                        .set(Tracker::Point([at[0], at[1] + 0.2125, at[2]]));
+                    mm.look_target.set(Tracker::Point([
+                        at[0],
+                        at[1] + ItemEntity::EYE_HEIGHT,
+                        at[2],
+                    ]));
                     mm.walk_target.set(WalkTarget {
                         target: Tracker::Point(at),
                         speed: 0.5,
@@ -4517,6 +4552,31 @@ pub fn seen_memories(
 mod poi_classification_tests {
     use super::*;
     use horizon_world::chunk::BlockState;
+
+    #[test]
+    fn taken_tickets_count_each_villagers_poi_memories() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        std::sync::Arc::make_mut(&mut kind).species = Species::Villager;
+        let mut one = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
+        mem(&mut one).job_site.set([5, 64, 5]);
+        mem(&mut one).home.set([1, 64, 1]);
+        mem(&mut one).meeting_point.set([9, 64, 9]);
+        let mut two = Mob::new(2, kind.clone(), Vec3::ZERO, 0.0);
+        mem(&mut two).home.set([1, 64, 1]);
+        mem(&mut two).potential_job_site.set([5, 64, 5]);
+        let mut cow = Mob::new(3, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+        mem(&mut cow).home.set([1, 64, 1]);
+        // A NoAI villager: no brain, its claims stay in the loaded memories.
+        let mut four = Mob::new(4, kind.clone(), Vec3::ZERO, 0.0);
+        let mut saved = Memories::default();
+        saved.home.set([1, 64, 1]);
+        crate::mobs::villager::ext_mut(&mut four).saved_memories = Some(Box::new(saved));
+        let taken = taken_poi_tickets(&[one, two, cow, four]);
+        assert_eq!(taken.get(&[1, 64, 1]), Some(&3));
+        assert_eq!(taken.get(&[5, 64, 5]), Some(&2));
+        assert_eq!(taken.get(&[9, 64, 9]), Some(&1));
+        assert_eq!(taken.len(), 3);
+    }
 
     #[test]
     fn unresolved_profession_does_not_claim_or_reset_a_job() {

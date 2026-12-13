@@ -14,10 +14,13 @@ mod rays;
 mod residency;
 #[path = "dragon/save_lending.rs"]
 mod save_lending;
+#[path = "dragon/sync.rs"]
+mod sync;
 #[path = "dragon/walls.rs"]
 mod walls;
 use super::api_values::TryIntoApi;
 use super::commands::Target;
+use super::entity::finite_velocity_add;
 use super::{
     Game,
     creatures::{Finalized, SpawnSite},
@@ -535,6 +538,8 @@ pub(in crate::game) struct Dragon {
     strafe_request: Option<FightWho>,
     /// `Mob.isNoAi` (`NoAI`): it flaps in place, with no phase or flight.
     pub(super) no_ai: bool,
+    /// `Mob.isLeftHanded` (`LeftHanded`, bit 1 of `Mob.DATA_MOB_FLAGS_ID`).
+    pub(super) left_handed: bool,
     /// `Entity.isSilent` as a server sent it (`Entity.DATA_SILENT`): the
     /// client copy's, which keeps its flaps and growls quiet. The server's
     /// dragon reads its saved `Silent` instead (`Game::dragon_silent`).
@@ -649,7 +654,11 @@ struct DragonHitOrigin<'a> {
 fn shrugs(direct: Option<&ProjectileKind>) -> bool {
     matches!(
         direct,
-        Some(ProjectileKind::Arrow { .. } | ProjectileKind::Trident | ProjectileKind::WindCharge)
+        Some(
+            ProjectileKind::Arrow { .. }
+                | ProjectileKind::Trident { .. }
+                | ProjectileKind::WindCharge,
+        )
     )
 }
 /// `#minecraft:no_knockback` by the damage type's id: `dealDefaultKnockback` skips these.
@@ -713,6 +722,7 @@ fn is_fire(kind: DamageKind) -> bool {
         from: None,
         attacker_species: None,
         direct: false,
+        direct_on_fire: false,
     };
     source.is_fire()
 }
@@ -783,6 +793,7 @@ impl Dragon {
             nearest_crystal: None,
             strafe_request: None,
             no_ai: false,
+            left_handed: false,
             silent: false,
             random: LegacyRandom::new(seed),
             client_random: LegacyRandom::new(seed.wrapping_add(1)),
@@ -862,6 +873,16 @@ impl Dragon {
             Vec3::new(p.x - w / 2.0, p.y, p.z - w / 2.0),
             Vec3::new(p.x + w / 2.0, p.y + h, p.z + w / 2.0),
         )
+    }
+    /// The parts' boxes at a partial tick, as `EntityHitboxDebugRenderer.showHitboxes`
+    /// draws each `EnderDragonPart`: `getBoundingBox().move(getPosition(pt) - position())`,
+    /// from where `EnderDragon.aiStep` left the part last tick (`xo`) to where it is now.
+    pub(in crate::game) fn part_boxes_at(&self, alpha: f32) -> [Aabb; 8] {
+        std::array::from_fn(|i| {
+            let (now, old) = (self.parts[i].0, self.parts[i].1);
+            self.part_box(i)
+                .move_by(old.lerp(now, f64::from(alpha)).subtract(now))
+        })
     }
     /// `EnderDragonPart.hurtServer`: `isInvulnerableToBase` refuses fire
     /// (the dragon's type is fire immune) before `EnderDragon.hurt`.
@@ -1313,7 +1334,7 @@ impl Game<'_> {
         if self.fight.loaded {
             return;
         }
-        let tag = horizon_client::save::read_dat(&self.fight_path());
+        let tag = horizon_client::save::read_saved_dat(&self.fight_path());
         let data = tag.as_ref().and_then(|t| t.get("data"));
         let flag = |k: &str, default: bool| match data.and_then(|d| d.get(k)) {
             Some(Tag::Byte(v)) => *v != 0,
@@ -1884,7 +1905,7 @@ impl Game<'_> {
                 .iter()
                 .find(|q| q.id == p)
                 .map(|q| q.kind.clone()),
-            Some(Target::Trident(_)) => Some(ProjectileKind::Trident),
+            Some(Target::Trident(_)) => Some(ProjectileKind::Trident { critical: false }),
             _ => None,
         };
         // `Entity.isInvulnerableToBase` over the saved flag and window
@@ -2222,6 +2243,7 @@ impl Game<'_> {
                 from: None,
                 attacker_species: None,
                 direct: false,
+                direct_on_fire: false,
             });
             // `damageSources().explosion(crystal, player)`: the crystal is the direct entity.
             if kind == DamageKind::Explosion {
@@ -4215,7 +4237,8 @@ impl Dragon {
             if self.persistent {
                 map.insert("PersistenceRequired".into(), Tag::Byte(1));
             }
-            // Mob.addAdditionalSaveData writes NoAI only when set.
+            // Mob.addAdditionalSaveData always writes LeftHanded and writes NoAI only when set.
+            map.insert("LeftHanded".into(), Tag::Byte(i8::from(self.left_handed)));
             if self.no_ai {
                 map.insert("NoAI".into(), Tag::Byte(1));
             }
@@ -4251,6 +4274,7 @@ impl Dragon {
             d.equipment = horizon_items::equipment::Equipment::read(equipment);
         }
         d.no_ai = matches!(tag.get("NoAI"), Some(Tag::Byte(b)) if *b != 0);
+        d.left_handed = horizon_client::entity_nbt::flag(tag, "LeftHanded");
         Some(d)
     }
 }
@@ -4354,12 +4378,14 @@ impl Game<'_> {
             return;
         };
         self.native_explosion_knockback(self.dim.id(), center, blocks, Some(id), &mut push);
-        if let Some(d) = self.dragon.as_mut() {
-            d.velocity = Vec3::new(
-                d.velocity.x + push[0],
-                d.velocity.y + push[1],
-                d.velocity.z + push[2],
-            );
+        // The dragon is stored apart from the mobs, so the blast walk's
+        // `push_from_explosion` never reaches it: the same finite gate here,
+        // applied whole or not at all.
+        if let Some(d) = self.dragon.as_mut()
+            && let Some(summed) =
+                finite_velocity_add(d.velocity, Vec3::new(push[0], push[1], push[2]))
+        {
+            d.velocity = summed;
         }
     }
 }
@@ -4371,27 +4397,7 @@ impl Game<'_> {
     pub(super) fn lan_dragon_state(&self) -> Option<horizon_client::lan::entity::EntityState> {
         use horizon_protocol::entity_data::{Value, serializer};
         let d = self.dragon.as_ref().filter(|d| d.id != 0)?;
-        let mut meta = Vec::new();
-        let health = d.health.max(0.0);
-        if health != 1.0 {
-            meta.push((9, serializer::FLOAT, Value::Float(health)));
-        }
-        // Mob.DATA_MOB_FLAGS_ID: aggressive is 4.
-        if d.aggressive {
-            meta.push((15, serializer::BYTE, Value::Byte(4)));
-        }
-        let phase = d.phase.id();
-        if phase != 10 {
-            meta.push((16, serializer::INT, Value::Int(phase)));
-        }
-        // Mob.DATA_MOB_FLAGS_ID: NoAI is its first bit.
-        if d.no_ai {
-            meta.push((15, serializer::BYTE, Value::Byte(1)));
-        }
-        // Entity.DATA_SILENT: each client's copy keeps its flaps and growls quiet.
-        if self.dragon_silent() {
-            meta.push((4, serializer::BOOLEAN, Value::Bool(true)));
-        }
+        let meta = d.lan_meta(self.dragon_silent());
         Some(horizon_client::lan::entity::EntityState {
             id: d.id as i32,
             uuid: super::lan::entity_uuid(d.id),
@@ -4509,10 +4515,8 @@ impl Game<'_> {
             f64::from(above[1]),
             f64::from(above[2]),
         );
-        // EndCrystal's constructor: `this.random.nextInt(100000)`, the crystal's own random.
-        let drawn = random_source::entity().next_int_bound(100_000).unwrap_or(0);
         let at = Vec3::new(x + 0.5, y, z + 0.5);
-        let time = Crystal::start_time(at, drawn, self.clock.still());
+        let time = Crystal::initial_time(at, self.clock.still());
         // EndCrystal's constructor takes an id from the entity counter, so
         // the crystal is an entity a command can name (`@e[type=end_crystal]`).
         self.next_entity += 1;
@@ -4531,7 +4535,7 @@ impl Game<'_> {
         });
         // EndCrystalItem.useOn: ENTITY_PLACE at the block above, by the player.
         self.post_block_game_event("minecraft:entity_place", above, self.sculk_actor(), None);
-        self.world.modified.insert((above[0] >> 4, above[2] >> 4));
+        self.world.mark_dirty((above[0] >> 4, above[2] >> 4));
         if self.dimension_type().has_ender_dragon_fight {
             self.try_respawn();
         }
@@ -4812,8 +4816,7 @@ impl Game<'_> {
         let at = Vec3::new(f64::from(cx) + 0.5, f64::from(h + 1), f64::from(cz) + 0.5);
         self.crystals
             .retain(|c| c.position.distance_squared(at) > 0.01);
-        let drawn = self.world.random.next_int_bound(100_000).unwrap_or(0);
-        let time = Crystal::start_time(at, drawn, self.clock.still());
+        let time = Crystal::initial_time(at, self.clock.still());
         self.crystals.push(Crystal {
             beam: Some([0, 128, 0]),
             invulnerable: true,
@@ -4821,7 +4824,7 @@ impl Game<'_> {
         });
         let _ = self.set_state_named([cx, h, cz], "minecraft:bedrock", &[]);
         let _ = self.set_state_named([cx, h + 1, cz], "minecraft:fire", &[]);
-        self.world.modified.insert((cx >> 4, cz >> 4));
+        self.world.mark_dirty((cx >> 4, cz >> 4));
     }
     /// Iron bars connected north, south, west and east.
     fn set_bars(&mut self, pos: [i32; 3], sides: [bool; 4]) {
@@ -4939,7 +4942,7 @@ impl Game<'_> {
                 .position(|c| r.is(c, self.persist.uuids.get(&c.id).copied()))
             {
                 let c = self.crystals.remove(i);
-                self.world.modified.insert((
+                self.world.mark_dirty((
                     c.position.x.floor() as i32 >> 4,
                     c.position.z.floor() as i32 >> 4,
                 ));
@@ -5070,20 +5073,15 @@ impl Game<'_> {
             }
             SpawnSite::Plain | SpawnSite::Raw => Finalized::Done,
         };
-        match finalized {
+        let left_handed = match finalized {
             Finalized::Cancelled => return None,
-            Finalized::Skipped => {}
-            Finalized::Done => {
-                // Mob.finalizeSpawn (EnderDragon keeps it): the follow range's
-                // `random.triangle(0, 0.11485)`, then `setLeftHanded(nextFloat() < 0.05)`, from the
-                // level's random. Neither changes how the dragon flies.
-                let _ = self.world.random.triangle(0.0, 0.114_850_000_000_000_01);
-                let _ = self.world.random.next_float();
-            }
-        }
+            Finalized::Skipped => false,
+            Finalized::Done => Dragon::finalize_spawn_left_handed(&mut self.world.random),
+        };
         // The dragon's own random (`Entity.random`), not the level's.
         let seed = random_source::unique_seed();
         let mut dragon = Dragon::new(position, yaw, seed);
+        dragon.left_handed = left_handed;
         dragon.join = horizon_client::join_seq::JoinSeq::next();
         dragon.id = self.next_entity + 1;
         self.next_entity += 9;
@@ -5125,18 +5123,8 @@ impl Game<'_> {
     /// LivingEntity.DATA_HEALTH_ID and EnderDragon.DATA_PHASE
     /// (`onSyncedDataUpdated` sets the phase).
     pub(super) fn remote_dragon_data(&mut self, id: i32, values: &[(u8, i32, Value)]) {
-        let Some(d) = self.remote_dragon_mut(id) else {
-            return;
-        };
-        for (index, _, value) in values {
-            match (index, value) {
-                (4, Value::Bool(silent)) => d.silent = *silent,
-                (9, Value::Float(health)) => d.health = *health,
-                (16, Value::Int(phase)) => d.set_phase(Phase::from_id(*phase)),
-                // Mob.DATA_MOB_FLAGS_ID: isNoAi.
-                (15, Value::Byte(flags)) => d.no_ai = flags & 1 != 0,
-                _ => {}
-            }
+        if let Some(d) = self.remote_dragon_mut(id) {
+            d.apply_remote_data(values);
         }
     }
     /// `handleSetEntityMotion`: the velocity its wings flap by.
@@ -5447,6 +5435,9 @@ mod dragon_fireball_spawn_tests {
 #[cfg(test)]
 #[path = "dragon/flap_event_tests.rs"]
 mod flap_event_tests;
+#[cfg(test)]
+#[path = "dragon/left_handed_tests.rs"]
+mod left_handed_tests;
 #[cfg(test)]
 #[path = "dragon/wing_push_tests.rs"]
 mod wing_push_tests;

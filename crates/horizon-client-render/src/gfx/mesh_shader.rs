@@ -166,7 +166,13 @@ pub(in crate::gfx) fn mesh_frame_allowed(inputs: &MeshGateInputs) -> bool {
         // Non-flat water mirror draws `self.draws[..solid_draws]`, which mesh frames leave empty.
         && !inputs.has_mirror_plane
         && !inputs.has_shadow_view
-        && !inputs.has_lods
+        // Far-terrain LOD draws on mesh frames use vanilla `solid_opaque`/`solid_cutout`
+        // (single color target, no pack `surface` MRT), so keep `has_lods` gating off
+        // `mesh_frame` when a v0.2 `[material]` pack is active while allowing LODs on
+        // vanilla and post/sky/tonemap-only mesh frames (#22229).
+        && !(inputs.has_lods
+            && inputs.has_external
+            && inputs.external_caps.is_some_and(|caps| caps.material))
         // Honor explicit non-Hi-Z occlusion A/B modes (`HORIZON_GPU_CULL=shader|early`)
         // by routing them through the legacy terrain path rather than skipping occlusion,
         // while still allowing single-pass Mesh on automatic raster fallback.
@@ -2419,7 +2425,15 @@ mod tests {
                 g.has_mirror_plane = true;
             }),
             ("shadow_view", |g| g.has_shadow_view = true),
-            ("lods present", |g| g.has_lods = true),
+            ("v0.2 material pack with lods present", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    material: true,
+                    mesh_terrain: true,
+                    ..Default::default()
+                });
+                g.has_lods = true;
+            }),
             ("non-Hi-Z cull override", |g| g.cull_non_hiz_active = true),
             ("counters_frame", |g| g.counters_frame = true),
         ];
@@ -2431,6 +2445,10 @@ mod tests {
                 "expected mesh_frame_allowed=false for {label}"
             );
         }
+        // Vanilla and post-only frames allow far-terrain LODs alongside hardware mesh shaders.
+        let mut vanilla_lods = base;
+        vanilla_lods.has_lods = true;
+        assert!(mesh_frame_allowed(&vanilla_lods));
     }
 
     #[test]
