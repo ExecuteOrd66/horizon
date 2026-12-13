@@ -790,20 +790,33 @@ fn description(
         (Item::Horizon(H::GpuCulling), _) if s.horizon.gpu_culling == GpuCullingMode::Auto => {
             "Auto: tries it where your CPU limits the frame, keeps it if frames get faster."
         }
-        (Item::Horizon(H::TerrainPipeline), _) => match s.horizon.terrain_pipeline {
-            TerrainPipelineMode::Auto => {
-                "Auto: benchmarks MDI, Flat, and Mesh Shaders (when supported) on your GPU. Next start."
+        (Item::Horizon(H::TerrainPipeline), _) => {
+            let effective = match s.horizon.terrain_pipeline {
+                TerrainPipelineMode::Flat if !crate::graphics::flat_pipeline_offered() => {
+                    TerrainPipelineMode::Mdi
+                }
+                TerrainPipelineMode::Mesh
+                    if crate::graphics::mesh_pipeline_offer().reason().is_some() =>
+                {
+                    TerrainPipelineMode::Mdi
+                }
+                other => other,
+            };
+            match effective {
+                TerrainPipelineMode::Auto => {
+                    "Auto: benchmarks MDI, Flat, and Mesh Shaders (when supported) on your GPU. Next start."
+                }
+                TerrainPipelineMode::Mdi => {
+                    "Standard per-section multi-draw indirect terrain pipeline. Next start."
+                }
+                TerrainPipelineMode::Flat => {
+                    "Single-list flat pulled terrain pipeline for tiled GPUs. Next start."
+                }
+                TerrainPipelineMode::Mesh => {
+                    "Hardware mesh-shader terrain pipeline with per-GPU autotuning. Next start."
+                }
             }
-            TerrainPipelineMode::Mdi => {
-                "Standard per-section multi-draw indirect terrain pipeline. Next start."
-            }
-            TerrainPipelineMode::Flat => {
-                "Single-list flat pulled terrain pipeline for tiled GPUs. Next start."
-            }
-            TerrainPipelineMode::Mesh => {
-                "Hardware mesh-shader terrain pipeline with per-GPU autotuning. Next start."
-            }
-        },
+        }
         (Item::Horizon(H::EntityCulling), _) => match s.horizon.entity_culling {
             EntityCullingMode::Off => "No entity occlusion culling.",
             EntityCullingMode::Synchronous => "CPU occlusion test runs this frame.",

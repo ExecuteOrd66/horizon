@@ -678,10 +678,12 @@ pub(in crate::gfx) fn resolve_mesh_tune(
         TuneDirective::Forced(_) | TuneDirective::Auto | TuneDirective::Rebench => {}
     }
 
+    let rev_owned;
     let rev = if mesh_enabled {
         SHADER_REVISION
     } else {
-        "slice-d-v1-nomesh"
+        rev_owned = format!("{SHADER_REVISION}-nomesh");
+        &rev_owned
     };
     let key = device_cache_key(info, rev);
     if directive == TuneDirective::Auto
