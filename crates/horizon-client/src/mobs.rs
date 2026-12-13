@@ -581,7 +581,7 @@ impl MobTypes {
         Ok(Self { types: out })
     }
 }
-pub use horizon_client_core::who::Who;
+pub use horizon_client_core::who::{HurtWho, Who};
 /// A native damage type's registry name and the tags consumed by mob combat.
 ///
 /// Native code supplies a static name and flags matching its data-pack damage
@@ -821,6 +821,12 @@ pub struct Damage {
     /// primed TNT, cart or crystal), with no causing entity. See
     /// [`Damage::has_direct_entity`].
     pub direct: bool,
+    /// The direct entity is a burning `AbstractArrow` (an arrow or a thrown
+    /// trident on fire), as `SulfurCube.hurtServer` reads it from
+    /// `source.getDirectEntity()`: its damage type is unchanged (never
+    /// `is_fire` by this alone), but the flag lights an explosive cube's
+    /// fuse inside the hurt, before its knockback.
+    pub direct_on_fire: bool,
 }
 impl Damage {
     pub fn fall() -> Self {
@@ -833,6 +839,7 @@ impl Damage {
             from: None,
             attacker_species: None,
             direct: false,
+            direct_on_fire: false,
         }
     }
     pub fn player(from: [f64; 3]) -> Self {
@@ -842,6 +849,7 @@ impl Damage {
             from: Some(from),
             attacker_species: None,
             direct: true,
+            direct_on_fire: false,
         }
     }
     /// `DamageSources.mace`: a player's smash attack.
@@ -852,6 +860,7 @@ impl Damage {
             from: Some(from),
             attacker_species: None,
             direct: true,
+            direct_on_fire: false,
         }
     }
     /// `DamageSources.spear`: a player's stab with a spear.
@@ -862,6 +871,7 @@ impl Damage {
             from: Some(from),
             attacker_species: None,
             direct: true,
+            direct_on_fire: false,
         }
     }
     /// `DamageSources.indirectMagic(potion, owner)`: `attacker` is the owner
@@ -874,6 +884,7 @@ impl Damage {
             from: Some(from),
             attacker_species: None,
             direct: true,
+            direct_on_fire: false,
         }
     }
     /// `DamageSources.fireworks(rocket, owner)`: `attacker` is the owner
@@ -886,6 +897,7 @@ impl Damage {
             from: Some(from),
             attacker_species: None,
             direct: true,
+            direct_on_fire: false,
         }
     }
     pub fn mob(id: u32, from: [f64; 3]) -> Self {
@@ -895,6 +907,7 @@ impl Damage {
             from: Some(from),
             attacker_species: None,
             direct: true,
+            direct_on_fire: false,
         }
     }
     pub fn with_species(mut self, species: Species) -> Self {
@@ -3001,6 +3014,31 @@ impl Mob {
         )
         .unwrap_or(default)
     }
+
+    /// `AttributeMap.getInstance(name)` of the mob's type: creates the
+    /// attribute's instance at its base value once, when the type's supplier
+    /// has it, and persists its saved entry then, so the save keeps it from
+    /// then on. False when the type has no such attribute. Unlike
+    /// [`Mob::live_attribute`], a read, this is creation on purpose: only the
+    /// call sites vanilla makes through `getInstance` use it.
+    pub fn ensure_attribute_instance(
+        &mut self,
+        catalog: &Arc<horizon_world::attributes::entity::Catalog>,
+        name: &str,
+    ) -> bool {
+        // The seed is only read when the map is not built yet.
+        let seed = if self.extra.live.built().is_none() {
+            crate::entity_nbt::attribute_entries(self)
+                .into_iter()
+                .map(|(_, entry)| entry)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.extra
+            .live
+            .ensure_instance(catalog, &self.kind.id, name, || seed)
+    }
     pub fn burning_time(&self) -> f64 {
         let base = finalize::value(self, finalize::Attr::BurningTime);
         let protection: u32 = gear::ARMOR
@@ -3111,6 +3149,7 @@ impl Mob {
                 m.attrs.speed,
             ],
             sitting: m.extra.sitting,
+            sitting_pose: m.extra.sitting_pose,
             silent: m.silent,
             lying: m.species() == Species::Cat && (m.extra.flag || m.extra.relax_one),
             ridden: m.rider.is_some() || m.extra.rider.is_some() || m.extra.mount.is_some(),
@@ -3459,10 +3498,15 @@ pub struct PlayerView {
     pub on_climbable: bool,
     /// `PiglinAi.isWearingSafeArmor`: some golden armour.
     pub gold_armor: bool,
-    /// `getLastHurtByMob` (within 100 ticks) and when.
-    pub hurt_by: Option<(Who, i64)>,
-    /// `getLastHurtMob` and when.
-    pub last_hurt: Option<(Who, i64)>,
+    /// `getLastHurtByMob` (within 100 ticks) and when: a player who hurt
+    /// this player is named by UUID (`HurtWho::Player`), not the generic
+    /// `Who::Player` marker, so a pet can tell them from a bystander.
+    pub hurt_by: Option<(HurtWho, i64)>,
+    /// `getLastHurtMob` and when, player victims named likewise.
+    pub last_hurt: Option<(HurtWho, i64)>,
+    /// This player's scoreboard team as (name, `allowFriendlyFire`), for
+    /// `Player.canHarmPlayer` between two players; None on no team.
+    pub team: Option<(Arc<str>, bool)>,
     pub velocity: Vec3,
     pub yaw: f32,
     /// `Player.isSprinting` and `isPassenger` (what scares an armadillo).
@@ -3618,6 +3662,9 @@ pub struct MobWorld<'a> {
     pub universal_anger: bool,
     /// The `mob_drops` game rule (`shouldDropLoot`).
     pub mob_drops: bool,
+    /// The `pvp` game rule (`ServerPlayer.canHarmPlayer`): whether a player
+    /// may hurt another player at all, before their teams are asked.
+    pub pvp: bool,
     /// The `max_entity_cramming` game rule.
     pub max_entity_cramming: i32,
     /// `getCurrentDifficultyAt` at the mob being ticked (near the player
@@ -3713,6 +3760,19 @@ impl MobWorld<'_> {
             Some(selection) => selection.selected().map(|player| &player.view),
             None => self.player.as_ref(),
         }
+    }
+
+    /// The player in this tick's level whose UUID is `uuid`, selected or
+    /// not: among every player a tick selection carries, else the selected
+    /// player when they are the one named. A nearer bystander never hides
+    /// the named player from a lookup by identity.
+    pub fn player_by_uuid(&self, uuid: [i32; 4]) -> Option<&PlayerView> {
+        if let Some(selection) = self.player_selection
+            && let Some(player) = selection.by_uuid(uuid)
+        {
+            return Some(&player.view);
+        }
+        self.selected_player().filter(|p| p.uuid == uuid)
     }
 
     /// UUID and entity ID of the currently selected player, if any.
@@ -6258,6 +6318,7 @@ mod fire_resistance_damage_tests {
             from: None,
             attacker_species: None,
             direct: false,
+            direct_on_fire: false,
         };
         assert!(mob.damage(level, 1.0, source));
         assert_eq!(mob.health, 10.0);
@@ -6518,6 +6579,7 @@ mod magic_absorb_tests {
             from: Some([4.0, 2.0, 3.0]),
             attacker_species: None,
             direct: false,
+            direct_on_fire: false,
         };
         // playSecondaryHurtSound: HOSTILE for every non-player.
         let sounds = |m: &Mob| -> Vec<(&'static str, [f64; 3], f32, f32)> {
@@ -6595,6 +6657,7 @@ mod magic_absorb_tests {
             from: None,
             attacker_species: Some(Species::Witch),
             direct: false,
+            direct_on_fire: false,
         };
         m.damage(level, 20.0, own);
         assert_eq!(m.health, 10.0);

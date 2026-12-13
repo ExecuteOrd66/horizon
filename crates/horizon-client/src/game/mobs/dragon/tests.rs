@@ -1099,7 +1099,7 @@ fn carry_dragon_dispatches_only_after_phase_and_source_guards() {
     mod_platform::testing::with_mods(mods, || {
         super::super::native_entity_refs::tests::with_game(|game| {
             game.dragon.replace(dragon(Phase::Scanning { time: 0 }));
-            let arrow = ProjectileKind::Trident;
+            let arrow = ProjectileKind::Trident { critical: false };
             let hit = |game: &mut Game<'_>, counts, direct| {
                 game.hurt_dragon_part_at(
                     0,
@@ -1258,7 +1258,7 @@ fn a_hit_names_the_player_behind_it() {
     };
     let melee = source(DamageKind::PlayerAttack, Some(12), None);
     assert_eq!(melee, ("minecraft:player_attack", 12, 12));
-    let mut arrow = Projectile::new(ProjectileKind::Trident, Vec3::ZERO, None);
+    let mut arrow = Projectile::new(ProjectileKind::Trident { critical: false }, Vec3::ZERO, None);
     arrow.id = 37;
     let shot = source(DamageKind::Arrow, Some(12), Some(arrow.id as i32));
     assert_eq!(shot, ("minecraft:arrow", 12, 37));
@@ -1701,5 +1701,46 @@ fn an_aborted_respawn_leaves_the_surviving_portal_crystals_beams_on() {
         assert!(game.fight.respawn.is_none(), "the respawn is aborted");
         let left: Vec<_> = game.crystals.iter().map(|c| (c.id, c.beam)).collect();
         assert_eq!(left, vec![(9001, beam), (9002, beam), (9003, beam)]);
+    });
+}
+
+/// `DragonDeathPhase.doClientTick` on the integrated (single-player) dragon:
+/// an explosion puff on the first dying tick and then every 10 ticks through
+/// the flight, while the health-1 server tick keeps it flying. Three puffs
+/// in 21 ticks (times 0, 10, 20), and none between.
+#[test]
+#[ignore = "daily"]
+fn a_dying_integrated_dragon_puffs_every_ten_ticks() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        let _ = game.dragon.extract();
+        let mut dragon = Dragon::new(Vec3::new(100.5, 100.0, 100.5), 0.0, 0);
+        dragon.health = 1.0;
+        dragon.phase = Phase::Dying {
+            target: Some(Vec3::new(0.5, 100.0, 0.5)),
+            time: 0,
+        };
+        game.dragon.replace(dragon);
+        let puffs = |game: &mut Game<'_>| {
+            game.particles
+                .created_requests
+                .take()
+                .unwrap()
+                .iter()
+                .filter(|(o, _, _)| o.ty == ParticleType::ExplosionEmitter)
+                .count()
+        };
+        game.particles.created_requests = Some(Vec::new());
+        for _ in 0..10 {
+            game.tick_dragon();
+        }
+        assert_eq!(puffs(game), 1, "only the first tick puffs");
+        game.particles.created_requests = Some(Vec::new());
+        for _ in 0..11 {
+            game.tick_dragon();
+        }
+        assert_eq!(puffs(game), 2, "puffs again at dying times 10 and 20");
+        let d = game.dragon.as_ref().expect("dragon");
+        assert_eq!(d.health, 1.0, "still in the dying flight");
+        assert!(matches!(d.phase, Phase::Dying { time: 21, .. }));
     });
 }

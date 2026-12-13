@@ -10,7 +10,9 @@ use horizon_client::mobs::{
     phantom, raider, sniffer, species::can_be_a_baby, sync, tame, zombie_villager,
 };
 use horizon_client::particles::{ParticleOptions, ParticleType};
-use horizon_protocol::entity_data::{Particle, ParticleData, Value};
+use horizon_protocol::entity_data::{
+    Particle, ParticleData, Value, decode_optional_unsigned_int,
+};
 use horizon_protocol::registry::{Builtin, Dynamic};
 use horizon_world::registry::BlockStateId;
 
@@ -199,9 +201,10 @@ pub(super) fn apply(
                 m.extra.size = (*size).clamp(1, 127);
             }
             // SulfurCube.MAX_FUSE: onSyncedDataUpdated copies it into the fuse
-            // the client ticks for swell / white flash (#4548); -1 is not primed.
+            // the client ticks for swell / white flash (#4548), verbatim:
+            // -1 is not primed, and a loaded fuse below -1 stays as saved.
             (Species::SulfurCube, 19, Value::Int(fuse)) => {
-                m.extra.counter2 = (*fuse).max(-1) + 1;
+                m.extra.counter2 = *fuse + 1;
             }
             (Species::SulfurCube, 20, Value::Bool(from_bucket)) => {
                 m.extra.scratch[3] = i32::from(*from_bucket);
@@ -267,6 +270,13 @@ pub(super) fn apply(
             // Axolotl.DATA_PLAYING_DEAD (after DATA_VARIANT): the factors
             // ease in `sync::client_tick`.
             (Species::Axolotl, 19, Value::Bool(dead)) => m.extra.axolotl.playing_dead = *dead,
+            // Frog.DATA_TONGUE_TARGET_ID (after DATA_VARIANT_ID): the
+            // target's entity id plus one, wrapping — a negative wire value
+            // is a high-bit id, not none.
+            (Species::Frog, 19, Value::Id(wire)) => {
+                m.extra.frog.tongue_target =
+                    decode_optional_unsigned_int(*wire).map(|id| id as u32);
+            }
             // CopperGolem.COPPER_GOLEM_STATE (after DATA_WEATHER_STATE).
             (Species::CopperGolem, 17, Value::Id(state)) => {
                 m.extra.variant3 = (*state).clamp(0, 4) as u8;
@@ -458,12 +468,15 @@ fn avatar_poses(m: &mut Mob, values: &[(u8, i32, Value)]) {
             (6, Value::Id(pose)) => m.extra.synced_pose = (*pose).clamp(0, 17) as u8,
             (8, Value::Byte(flags)) => m.extra.auto_spin_attack = flags & 4 != 0,
             // Player.DATA_SHOULDER_PARROT_LEFT and _RIGHT (a mannequin's 19
-            // is its description).
+            // is its description): the variant plus one, wrapping; the
+            // variant itself clamps as `Parrot.Variant.byId` does.
             (19, Value::Id(v)) if player => {
-                m.extra.shoulder_parrots[0] = (*v > 0).then(|| (*v - 1).clamp(0, 4))
+                m.extra.shoulder_parrots[0] =
+                    decode_optional_unsigned_int(*v).map(|variant| variant.clamp(0, 4))
             }
             (20, Value::Id(v)) if player => {
-                m.extra.shoulder_parrots[1] = (*v > 0).then(|| (*v - 1).clamp(0, 4))
+                m.extra.shoulder_parrots[1] =
+                    decode_optional_unsigned_int(*v).map(|variant| variant.clamp(0, 4))
             }
             _ => {}
         }
@@ -1591,6 +1604,10 @@ mod tests {
         // Last fuse tick: still primed at 0 until the server removes it.
         assert_eq!(fuse(&m), 0);
         apply(&mut m, &[(19, s::INT, Value::Int(-1))]);
+        assert!(!primed(&m));
+        // `onSyncedDataUpdated` copies MAX_FUSE verbatim, below -1 included.
+        apply(&mut m, &[(19, s::INT, Value::Int(-50))]);
+        assert_eq!(fuse(&m), -50);
         assert!(!primed(&m));
         apply(&mut m, &[(20, s::BOOLEAN, Value::Bool(true))]);
         assert!(!primed(&m));

@@ -23,7 +23,7 @@ use crate::{
     entity_data::{Value, serializer},
     ids as packet_ids,
     item::{Hashed, HashedSlot, Slot, Stack},
-    packets::play,
+    packets::{configuration, play},
 };
 use horizon_core::nbt::{JavaString, Tag};
 use horizon_world::datafix::json::{self, Json};
@@ -39,6 +39,16 @@ pub(super) enum Out {
 /// The clientbound packet `id` (`payload` in 1.21.5's layout) in 1.21.4's layout; `None` when it is laid out alike.
 pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     use packet_ids::play::clientbound as cb;
+    if state == State::Configuration {
+        return match id {
+            packet_ids::configuration::clientbound::DISCONNECT
+            | packet_ids::configuration::clientbound::RESOURCE_PACK_PUSH => {
+                // A packet this step can't read goes on as it is, as in the play state.
+                Ok(configuration_text_down(id, payload).ok().flatten())
+            }
+            _ => Ok(None),
+        };
+    }
     if state != State::Play {
         return Ok(None);
     }
@@ -64,6 +74,13 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
             Some(p) => p,
             None => return Ok(None),
         },
+        // A packet this step can't read goes on as it is, as a chat line does (see PLAYER_CHAT).
+        cb::BOSS_EVENT | cb::PLAYER_INFO_UPDATE | cb::SET_SCORE | cb::RESOURCE_PACK_PUSH => {
+            match text_packet_down(id, payload).ok().flatten() {
+                Some(p) => p,
+                None => return Ok(None),
+            }
+        }
         cb::SET_PLAYER_TEAM => team_down(payload)?,
         // The show flag is the last field; 1.21.4 has none.
         cb::UPDATE_ADVANCEMENTS => payload[..payload.len().saturating_sub(1)].to_vec(),
@@ -75,8 +92,7 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
 }
 
 /// A packet that carries text components, with their click and hover events in 1.21.4's form: `None` for any
-/// other packet. Not converted yet: boss bars, entity data (custom names, text displays), books, resource pack
-/// prompts, server links and the configuration state's disconnect.
+/// other packet. Not converted yet: books, server links and the item components of a `show_item` hover.
 fn text_packet_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     use play::Clientbound as P;
     let mut p = P::decode(id, payload)?;
@@ -102,8 +118,60 @@ fn text_packet_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
         P::OpenScreen(o) => down(&mut o.title),
         P::PlayerCombatKill(k) => down(&mut k.message),
         P::SetObjective(o) => {
-            if let Some((name, ..)) = &mut o.display {
+            if let Some((name, _, format)) = &mut o.display {
                 down(name);
+                number_format_down(format);
+            }
+        }
+        P::BossEvent(b) => match &mut b.action {
+            play::BossAction::Add { name, .. } | play::BossAction::UpdateName { name } => {
+                down(name)
+            }
+            _ => return Ok(None),
+        },
+        P::PlayerInfoUpdate(u) => {
+            for entry in &mut u.entries {
+                if let Some(Some(name)) = &mut entry.display_name {
+                    down(name);
+                }
+            }
+        }
+        P::SetScore(s) => {
+            if let Some(display) = &mut s.display {
+                down(display);
+            }
+            number_format_down(&mut s.number_format);
+        }
+        P::ResourcePackPush(push) => {
+            if let Some(prompt) = &mut push.prompt {
+                down(prompt);
+            }
+        }
+        _ => return Ok(None),
+    }
+    let encoded = p.encode();
+    let mut r = Reader::new(&encoded);
+    r.varint()?;
+    Ok(Some(r.rest().to_vec()))
+}
+
+/// A score's number format: the style of `styled` and the text of `fixed`, with 1.21.4's event spelling.
+fn number_format_down(format: &mut Option<play::NumberFormat>) {
+    if let Some(play::NumberFormat::Styled(tag) | play::NumberFormat::Fixed(tag)) = format {
+        text::component_down(tag);
+    }
+}
+
+/// The configuration packets with text components (the disconnect's reason, a resource pack's prompt), with their
+/// click and hover events in 1.21.4's form: `None` for any other packet.
+fn configuration_text_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
+    use configuration::Clientbound as C;
+    let mut p = C::decode(id, payload)?;
+    match &mut p {
+        C::Disconnect(d) => text::component_down(&mut d.reason),
+        C::ResourcePackPush(push) => {
+            if let Some(prompt) = &mut push.prompt {
+                text::component_down(prompt);
             }
         }
         _ => return Ok(None),
@@ -146,6 +214,12 @@ pub(super) fn serverbound(
 pub(super) fn entity_data(kind: Option<i32>, data: &mut play::SetEntityData) {
     if let Some(kind) = kind {
         translate::client_layout_v1_21_4::remap_entity_data(kind, data, false);
+    }
+    // A text component of any entry (a custom name, a text display's text) takes 1.21.4's event spelling.
+    for (_, _, value) in &mut data.values {
+        if let Value::Text(tag) | Value::OptText(Some(tag)) = value {
+            text::component_down(tag);
+        }
     }
 }
 
@@ -828,6 +902,59 @@ mod tests {
         assert_eq!((c.sender, c.index, c.content.as_str()), (7, 3, "hi"));
         assert_eq!(c.unsigned_content, Some(click_old()));
         assert_eq!(c.chat_type.name, click_old());
+    }
+
+    #[test]
+    fn a_boss_bar_name_and_a_configuration_disconnect_take_the_old_event_spelling() {
+        let boss = play::Clientbound::BossEvent(play::BossEvent {
+            id: 7,
+            action: play::BossAction::UpdateName { name: click_new() },
+        })
+        .encode();
+        let mut r = Reader::new(&boss);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Play, id, r.rest()).unwrap().unwrap();
+        let Ok(play::Clientbound::BossEvent(b)) = play::Clientbound::decode(id, &down) else {
+            panic!("boss event");
+        };
+        assert_eq!(b.action, play::BossAction::UpdateName { name: click_old() });
+
+        let disconnect = configuration::Clientbound::Disconnect(configuration::Disconnect {
+            reason: click_new(),
+        })
+        .encode();
+        let mut r = Reader::new(&disconnect);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Configuration, id, r.rest())
+            .unwrap()
+            .unwrap();
+        let Ok(configuration::Clientbound::Disconnect(d)) =
+            configuration::Clientbound::decode(id, &down)
+        else {
+            panic!("configuration disconnect");
+        };
+        assert_eq!(d.reason, click_old());
+    }
+
+    #[test]
+    fn a_resource_pack_prompt_in_play_takes_the_old_event_spelling() {
+        let push = play::Clientbound::ResourcePackPush(configuration::ResourcePackPush {
+            id: 9,
+            url: "https://example.com/pack.zip".into(),
+            hash: "abc".into(),
+            required: true,
+            prompt: Some(click_new()),
+        })
+        .encode();
+        let mut r = Reader::new(&push);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Play, id, r.rest()).unwrap().unwrap();
+        let Ok(play::Clientbound::ResourcePackPush(p)) = play::Clientbound::decode(id, &down)
+        else {
+            panic!("resource pack push");
+        };
+        assert_eq!(p.prompt, Some(click_old()));
+        assert!(p.required);
     }
 
     #[test]

@@ -3084,6 +3084,7 @@ version = "0.1.0"
 dependencies = [
  "horizon-simd",
  "libm",
+ "rustix",
  "serde",
  "serde_json",
  "unicode_names2",
@@ -3495,6 +3496,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "sha2",
  "ureq",
 ]
 

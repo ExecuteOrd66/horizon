@@ -3118,6 +3118,9 @@ fn play(
         session.closed();
         return;
     }
+    // From here a duplicate login may kick this session (see `Shared::playing`): marking it
+    // only after the `Joined` above queued puts any such kick behind it in the hub's events.
+    shared.mark_playing(parts.uuid);
     let report = before_play
         .as_ref()
         .and_then(|before_play| shared.reached_play(before_play));

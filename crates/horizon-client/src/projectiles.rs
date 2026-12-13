@@ -171,7 +171,10 @@ pub enum ProjectileKind {
     /// `ThrownTrident` of a mob (a drowned's): flies and sticks with
     /// `AbstractArrow`'s tick; the trident itself is the arrow state's
     /// `pickup_item`.
-    Trident,
+    Trident {
+        /// `AbstractArrow.isCritArrow`, as a summoned trident's `crit` NBT.
+        critical: bool,
+    },
     Snowball,
     Egg,
     EnderPearl,
@@ -237,7 +240,7 @@ impl ProjectileKind {
     /// wind charges, else the default 0.85 of the box height.
     pub fn eye_height(&self) -> f64 {
         match self {
-            Self::Arrow { .. } | Self::Trident => f64::from(0.13_f32),
+            Self::Arrow { .. } | Self::Trident { .. } => f64::from(0.13_f32),
             Self::WindCharge | Self::BreezeWindCharge => 0.0,
             _ => f64::from(self.size() as f32 * 0.85_f32),
         }
@@ -245,7 +248,7 @@ impl ProjectileKind {
     /// The width and height of its entity type's `sized(...)`.
     pub fn size(&self) -> f64 {
         match self {
-            Self::Arrow { .. } | Self::Trident => 0.5,
+            Self::Arrow { .. } | Self::Trident { .. } => 0.5,
             Self::Snowball
             | Self::Egg
             | Self::EnderPearl
@@ -265,7 +268,7 @@ impl ProjectileKind {
     pub fn id(&self) -> &'static str {
         match self {
             Self::Arrow { .. } => "minecraft:arrow",
-            Self::Trident => "minecraft:trident",
+            Self::Trident { .. } => "minecraft:trident",
             Self::Snowball => "minecraft:snowball",
             Self::Egg => "minecraft:egg",
             Self::EnderPearl => "minecraft:ender_pearl",
@@ -587,7 +590,7 @@ impl crate::entity_rules::EntityRules for Projectile {
     /// Each projectile class's `getDefaultGravity`.
     fn get_default_gravity(&self) -> f64 {
         match &self.kind {
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident => 0.05,
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. } => 0.05,
             ProjectileKind::SmallFireball
             | ProjectileKind::LargeFireball { .. }
             | ProjectileKind::DragonFireball
@@ -664,7 +667,10 @@ impl Projectile {
         self.owner_vehicle.map(Who::Mob).or(self.owner)
     }
     pub fn new(kind: ProjectileKind, position: Vec3, owner: Option<Who>) -> Self {
-        let kind_is_arrow = matches!(kind, ProjectileKind::Arrow { .. } | ProjectileKind::Trident);
+        let kind_is_arrow = matches!(
+            kind,
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. }
+        );
         // `Fireball.defineSynchedData`: DATA_ITEM_STACK starts as a fire charge.
         let item = kind
             .is_item_fireball()
@@ -791,11 +797,18 @@ impl Projectile {
     }
     /// `AbstractArrow.isCritArrow`.
     pub fn critical(&self) -> bool {
-        matches!(self.kind, ProjectileKind::Arrow { critical: true, .. })
+        matches!(
+            self.kind,
+            ProjectileKind::Arrow { critical: true, .. }
+                | ProjectileKind::Trident { critical: true }
+        )
     }
     pub fn set_critical(&mut self, value: bool) {
-        if let ProjectileKind::Arrow { critical, .. } = &mut self.kind {
-            *critical = value;
+        match &mut self.kind {
+            ProjectileKind::Arrow { critical, .. } | ProjectileKind::Trident { critical } => {
+                *critical = value;
+            }
+            _ => {}
         }
     }
     /// `AbstractArrow.tick`: critical streaks and submerged bubble trails.
@@ -1137,30 +1150,60 @@ impl Projectile {
         self.pitch = (pitch % 360.0).clamp(-90.0, 90.0);
         self
     }
-    /// `Snowball(level, owner, stack)` / `ThrownEgg(level, owner, stack)`:
-    /// the stack it is thrown or dispensed as (`ThrowableItemProjectile.setItem`),
-    /// which its break crumbs and its drawing read back, and for an egg the
-    /// variant its hatchlings get. The other kinds keep no stack here.
+    /// `Snowball(level, owner, stack)` / `ThrownEgg(level, owner, stack)` /
+    /// `ThrownEnderpearl(level, owner, stack)` /
+    /// `ThrownExperienceBottle(level, owner, stack)`: the stack it is thrown
+    /// or dispensed as (`ThrowableItemProjectile.setItem`), which its break
+    /// crumbs and its drawing read back, and for an egg the variant its
+    /// hatchlings get. The other kinds keep no stack here.
     pub fn set_thrown_stack(&mut self, stack: &crate::items::ItemStack) {
         match self.kind {
             ProjectileKind::Egg => {
                 self.egg_variant = Some(egg_chicken_variant(stack));
                 self.set_thrown_item(stack);
             }
-            ProjectileKind::Snowball => self.set_thrown_item(stack),
+            ProjectileKind::Snowball
+            | ProjectileKind::EnderPearl
+            | ProjectileKind::ExperienceBottle
+            | ProjectileKind::Thrown(_) => self.set_thrown_item(stack),
             _ => {}
         }
     }
-    /// `ThrowableItemProjectile.getItem` of a snowball, an egg or a mod's
-    /// thrown type: the stack it was thrown, loaded or synced as, and its
-    /// kind's own item (`getDefaultItem`) until it was given one. None for
-    /// the kinds that break into no crumbs of their item.
-    pub fn thrown_stack(&self) -> Option<crate::items::ItemStack> {
-        let default = match &self.kind {
-            ProjectileKind::Snowball | ProjectileKind::Egg => self.kind.id(),
-            ProjectileKind::Thrown(t) => t.item,
-            _ => return None,
+    /// `ThrowableItemProjectile.getDefaultItem`: the item a thrown kind
+    /// flies as until it is given one. A mod's type flies as its own item;
+    /// the vanilla kinds' entity ids are their items' ids (`minecraft:egg`
+    /// the item egg, `minecraft:ender_pearl` the item ender pearl, and so
+    /// on). None for the kinds that are no `ThrowableItemProjectile` (a
+    /// thrown potion keeps its stack in its kind instead).
+    pub fn thrown_default_item(&self) -> Option<&'static str> {
+        match &self.kind {
+            ProjectileKind::Snowball
+            | ProjectileKind::Egg
+            | ProjectileKind::EnderPearl
+            | ProjectileKind::ExperienceBottle => Some(self.kind.id()),
+            ProjectileKind::Thrown(t) => Some(t.item),
+            _ => None,
+        }
+    }
+    /// Whether the carried stack is not the kind's default item (or carries
+    /// components, or is not one of it): a server syncs it as
+    /// `ThrowableItemProjectile.DATA_ITEM_STACK`, a plain one being the
+    /// client's default already.
+    pub fn thrown_stack_differs_from_default(&self) -> bool {
+        let Some(default) = self.thrown_default_item() else {
+            return false;
         };
+        self.item
+            .as_ref()
+            .is_some_and(|i| &*i.item != default || i.count != 1 || i.extra.is_some())
+    }
+    /// `ThrowableItemProjectile.getItem`: the stack it was thrown, loaded
+    /// or synced as, and its kind's own item (`getDefaultItem`) until it
+    /// was given one. None for the kinds that are no
+    /// `ThrowableItemProjectile` (a thrown potion keeps its stack in its
+    /// kind instead).
+    pub fn thrown_stack(&self) -> Option<crate::items::ItemStack> {
+        let default = self.thrown_default_item()?;
         Some(
             self.item
                 .clone()
@@ -1843,7 +1886,7 @@ impl Projectile {
                 self.apply_hurting_inertia(water);
             }
             // Arrows and tridents tick with `arrows::tick`.
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident => {}
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. } => {}
             // LlamaSpit.tick: gone in water; drag and gravity follow the move.
             ProjectileKind::LlamaSpit => {
                 if water {
@@ -2020,16 +2063,26 @@ impl Projectile {
         }
         damage as f32
     }
-    /// the item a thrown potion or a mod's type is drawn as with its model
-    /// (`ThrownItemRenderer`): the potion stack itself, or the type's item.
+    /// the item a thrown potion, experience bottle, ender pearl or mod's
+    /// type is drawn as with its model (`ThrownItemRenderer`):
+    /// `ThrowableItemProjectile.getItem`, the carried stack when one was
+    /// set. A pearl with none keeps its kind's sprite (`item_sprite`)
+    /// instead, so it is `None` there; the bottle and a mod's type are
+    /// drawn as their kind's own item until they carry another.
     pub fn drawn_item(&self) -> Option<crate::items::ItemStack> {
         match &self.kind {
             ProjectileKind::Potion(stack, _) => Some((**stack).clone()),
-            ProjectileKind::ExperienceBottle => Some(crate::items::ItemStack::new(
-                "minecraft:experience_bottle",
-                1,
-            )),
-            ProjectileKind::Thrown(t) => Some(crate::items::ItemStack::new(t.item, 1)),
+            ProjectileKind::ExperienceBottle => {
+                Some(self.item.clone().unwrap_or_else(|| {
+                    crate::items::ItemStack::new("minecraft:experience_bottle", 1)
+                }))
+            }
+            ProjectileKind::EnderPearl => self.item.clone(),
+            ProjectileKind::Thrown(t) => Some(
+                self.item
+                    .clone()
+                    .unwrap_or_else(|| crate::items::ItemStack::new(t.item, 1)),
+            ),
             _ => None,
         }
     }
@@ -2054,7 +2107,9 @@ impl Projectile {
             ProjectileKind::WitherSkull { dangerous: false } => "entity/wither/wither",
             ProjectileKind::WitherSkull { dangerous: true } => "entity/wither/wither_invulnerable",
             // Drawn as their models by the game.
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident | ProjectileKind::Thrown(_) => {
+            ProjectileKind::Arrow { .. }
+            | ProjectileKind::Trident { .. }
+            | ProjectileKind::Thrown(_) => {
                 return None;
             }
         })
@@ -3273,6 +3328,21 @@ mod trail_tests {
         p.stuck = true;
         assert!(p.arrow_trail(true).is_empty());
     }
+    /// `AbstractArrow.isCritArrow` on a mob's trident: the flag a summoned
+    /// critical trident carries, cleared by `onHitBlock`'s `setCritArrow(false)`.
+    #[test]
+    fn a_mob_trident_carries_the_critical_flag() {
+        let mut p = Projectile::new(
+            ProjectileKind::Trident { critical: false },
+            Vec3::ZERO,
+            None,
+        );
+        assert!(!p.critical());
+        p.set_critical(true);
+        assert!(p.critical());
+        p.set_critical(false);
+        assert!(!p.critical());
+    }
 }
 #[cfg(test)]
 mod deflect_tests {
@@ -3540,8 +3610,86 @@ mod render_light_tests {
             thrown(ProjectileKind::Snowball, "minecraft:stick"),
             Some(("minecraft:stick".into(), 1))
         );
+        assert_eq!(
+            thrown(ProjectileKind::EnderPearl, "minecraft:diamond"),
+            Some(("minecraft:diamond".into(), 1))
+        );
+        // Until it is given one, `getItem` is the kind's default item.
         let pearl = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
-        assert_eq!(pearl.thrown_stack(), None);
+        assert_eq!(
+            pearl.thrown_stack().map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:ender_pearl".into(), 1))
+        );
+    }
+
+    /// `ThrownItemRenderer.extractRenderState` draws `getItem()`: a pearl
+    /// carrying a replaced stack is drawn as that stack (and a server
+    /// syncs it, it not being the default), while a plain pearl keeps its
+    /// kind's sprite.
+    #[test]
+    fn a_thrown_pearl_draws_and_syncs_the_stack_it_carries() {
+        use crate::items::ItemStack;
+        let plain = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
+        assert_eq!(plain.drawn_item(), None);
+        assert_eq!(plain.item_sprite(), Some("item/ender_pearl"));
+        assert!(!plain.thrown_stack_differs_from_default());
+
+        let mut pearl = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
+        pearl.set_thrown_stack(&ItemStack::new("minecraft:diamond", 16));
+        assert_eq!(
+            pearl.drawn_item().map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:diamond".into(), 1))
+        );
+        assert!(pearl.thrown_stack_differs_from_default());
+
+        // Carried but plain: the client's default, so nothing is synced.
+        let mut plain_carried = Projectile::new(ProjectileKind::EnderPearl, Vec3::ZERO, None);
+        plain_carried.set_thrown_stack(&ItemStack::new("minecraft:ender_pearl", 1));
+        assert!(!plain_carried.thrown_stack_differs_from_default());
+    }
+
+    /// The same `getItem` drawing and sync for the other throwable kinds
+    /// that keep no sprite fallback here: an experience bottle and a mod's
+    /// thrown type fly as their kind's item until they carry another.
+    #[test]
+    fn a_thrown_bottle_and_mod_type_draw_the_stack_they_carry() {
+        use crate::items::ItemStack;
+        static BOLT: ThrownType = ThrownType {
+            id: "ruby:bolt",
+            item: "ruby:gem",
+            damage: 2.0,
+            slot: 0,
+        };
+        let drawn = |kind: ProjectileKind, carried: Option<&str>| {
+            let mut p = Projectile::new(kind, Vec3::ZERO, None);
+            if let Some(item) = carried {
+                p.set_thrown_stack(&ItemStack::new(item, 1));
+            }
+            (
+                p.drawn_item().map(|s| s.item.to_string()),
+                p.thrown_stack_differs_from_default(),
+            )
+        };
+        assert_eq!(
+            drawn(ProjectileKind::ExperienceBottle, None),
+            (Some("minecraft:experience_bottle".into()), false)
+        );
+        assert_eq!(
+            drawn(ProjectileKind::ExperienceBottle, Some("minecraft:diamond")),
+            (Some("minecraft:diamond".into()), true)
+        );
+        assert_eq!(
+            drawn(ProjectileKind::Thrown(&BOLT), None),
+            (Some("ruby:gem".into()), false)
+        );
+        assert_eq!(
+            drawn(ProjectileKind::Thrown(&BOLT), Some("ruby:gem")),
+            (Some("ruby:gem".into()), false)
+        );
+        assert_eq!(
+            drawn(ProjectileKind::Thrown(&BOLT), Some("minecraft:diamond")),
+            (Some("minecraft:diamond".into()), true)
+        );
     }
 }
 

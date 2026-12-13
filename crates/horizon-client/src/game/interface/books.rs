@@ -596,7 +596,7 @@ impl Game<'_> {
             // quill stays renamed and keeps its other components.
             let mut written = stack.transmute("minecraft:written_book", stack.count);
             let data = written.data_mut();
-            data.writable_pages = Vec::new();
+            data.set_writable_pages(Vec::new());
             data.written = Some(WrittenBook {
                 title,
                 author,
@@ -609,11 +609,13 @@ impl Game<'_> {
             });
             *stack = written;
         } else {
-            stack.data_mut().writable_pages = if pages.iter().all(String::is_empty) {
-                Vec::new()
-            } else {
-                pages
-            };
+            stack.data_mut().set_writable_pages(
+                if pages.iter().all(String::is_empty) {
+                    Vec::new()
+                } else {
+                    pages
+                },
+            );
             stack.tidy();
         }
     }
@@ -2521,7 +2523,8 @@ mod lectern_page_resolution_tests {
     #[test]
     #[ignore = "daily"]
     fn a_lectern_resolves_its_books_pages_from_its_own_position() {
-        let mut game = server_game();
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
         game.set_allow_commands(true);
         game.player = Some(
             PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 10.5)).expect("a player position"),
@@ -2587,7 +2590,8 @@ mod lectern_page_resolution_tests {
     #[test]
     #[ignore = "daily"]
     fn a_saved_lecterns_book_resolves_when_its_chunk_loads() {
-        let mut game = server_game();
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
         game.set_allow_commands(true);
         game.player = Some(
             PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 10.5)).expect("a player position"),

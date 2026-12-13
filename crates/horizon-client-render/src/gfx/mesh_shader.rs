@@ -579,6 +579,7 @@ struct SectionEntry {
 #[derive(Default)]
 struct PageTable {
     sections: std::collections::BTreeMap<u32, SectionEntry>,
+    resident_count: usize,
     staging: Vec<GpuMeshlet>,
     order_scratch: Vec<(u64, u32)>,
     dirty: bool,
@@ -622,22 +623,28 @@ impl MeshletTable {
         }
         let rev = self.alloc_revision();
         let relocated: Vec<GpuMeshlet> = meshlets.iter().map(|m| m.to_gpu(solid_base)).collect();
+        let new_len = relocated.len();
         let entry = self.pages.entry(page).or_default();
-        entry.sections.insert(
-            solid_base,
-            SectionEntry {
-                morton: morton3d(section_pos),
-                meshlets: relocated,
-            },
-        );
+        let old_len = entry
+            .sections
+            .insert(
+                solid_base,
+                SectionEntry {
+                    morton: morton3d(section_pos),
+                    meshlets: relocated,
+                },
+            )
+            .map_or(0, |v| v.meshlets.len());
+        entry.resident_count = entry.resident_count - old_len + new_len;
         entry.dirty = true;
         entry.revision = rev;
     }
 
     pub fn remove_section(&mut self, page: u32, solid_base: u32) {
         let removed = if let Some(entry) = self.pages.get_mut(&page)
-            && entry.sections.remove(&solid_base).is_some()
+            && let Some(old) = entry.sections.remove(&solid_base)
         {
+            entry.resident_count -= old.meshlets.len();
             Some(entry.sections.is_empty())
         } else {
             None
@@ -673,6 +680,8 @@ impl MeshletTable {
         let Some(mut section) = from_entry.sections.remove(&from_solid_base) else {
             return;
         };
+        let moved_len = section.meshlets.len();
+        from_entry.resident_count -= moved_len;
         let from_empty = from_entry.sections.is_empty();
         if from_empty {
             self.pages.remove(&from_page);
@@ -691,7 +700,11 @@ impl MeshletTable {
         }
         let to_rev = self.alloc_revision();
         let to_entry = self.pages.entry(to_page).or_default();
-        to_entry.sections.insert(to_solid_base, section);
+        let replaced_len = to_entry
+            .sections
+            .insert(to_solid_base, section)
+            .map_or(0, |v| v.meshlets.len());
+        to_entry.resident_count = to_entry.resident_count - replaced_len + moved_len;
         to_entry.dirty = true;
         to_entry.revision = to_rev;
     }
@@ -740,17 +753,9 @@ impl MeshletTable {
     }
 
     pub fn page_count(&self, page: u32) -> u32 {
-        self.pages.get(&page).map_or(0, |entry| {
-            if entry.dirty {
-                entry
-                    .sections
-                    .values()
-                    .map(|v| v.meshlets.len() as u32)
-                    .sum()
-            } else {
-                entry.staging.len() as u32
-            }
-        })
+        self.pages
+            .get(&page)
+            .map_or(0, |entry| entry.resident_count as u32)
     }
 }
 
@@ -1180,8 +1185,7 @@ impl MeshSectionStore {
             }
             let (revision, resident_count) = {
                 let entry = self.table.pages.get(&page).expect("page exists in table");
-                let count: usize = entry.sections.values().map(|s| s.meshlets.len()).sum();
-                (entry.revision, count)
+                (entry.revision, entry.resident_count)
             };
             if resident_count == 0 {
                 self.invalidate_page(page);
@@ -3968,6 +3972,65 @@ mod tests {
                 "slice_quads={slice_quads}: Tile G page-1 unpacked cutout vis IDs mismatch"
             );
         }
+    }
+
+    #[test]
+    fn meshlet_table_incremental_resident_count_matches_exact_sum() {
+        let mut table = MeshletTable::new();
+        let make = |n: usize| -> Vec<MeshletDesc> {
+            (0..n)
+                .map(|i| MeshletDesc::new(i as u32 * 4, 4, 0, 0, 0, [0, 0, 0, 4, 4, 4]))
+                .collect()
+        };
+        let assert_exact = |table: &MeshletTable| {
+            for (&page, entry) in &table.pages {
+                let exact: usize = entry.sections.values().map(|s| s.meshlets.len()).sum();
+                assert_eq!(
+                    entry.resident_count, exact,
+                    "page {page} resident_count diverged from exact section sum"
+                );
+                assert_eq!(table.page_count(page), exact as u32);
+            }
+        };
+
+        // Insert across multiple pages and sections.
+        table.insert_section(0, 100, &make(3));
+        table.insert_section(0, 200, &make(5));
+        table.insert_section(2, 300, &make(4));
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 8);
+        assert_eq!(table.page_count(2), 4);
+
+        // Replace existing section with smaller and larger counts.
+        table.insert_section(0, 100, &make(1));
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 6);
+        table.insert_section(0, 100, &make(7));
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 12);
+
+        // Relocate within same page and across pages (including overwriting an existing slot).
+        table.relocate_section(0, 200, 0, 250);
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 12);
+        table.relocate_section(0, 250, 2, 400);
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 7);
+        assert_eq!(table.page_count(2), 9);
+        table.relocate_section(0, 100, 2, 300);
+        assert_exact(&table);
+        assert_eq!(table.page_count(0), 0);
+        assert_eq!(table.page_count(2), 12);
+
+        // Insert empty removes the section.
+        table.insert_section(2, 300, &[]);
+        assert_exact(&table);
+        assert_eq!(table.page_count(2), 5);
+
+        // Clear drops everything.
+        table.clear();
+        assert!(table.pages.is_empty());
+        assert_eq!(table.page_count(5), 0);
     }
 
     #[test]

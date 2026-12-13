@@ -16,8 +16,10 @@
 //! | RETRIES | 5 | additional transient-error attempts |
 //! | BUFFER | 131072 | buffer per stream, clamped to 64–256 KiB |
 //!
-//! Redirect targets must use HTTPS. Retry-After delays are capped at 60 seconds. Each destination
+//! An initial URL must use HTTPS (plain http only on the loopback, for test fixtures); redirect
+//! targets must use HTTPS. Retry-After delays are capped at 60 seconds. Each destination
 //! directory is swept once before use for generated partials whose owning process has exited.
+use crate::i18n::tr;
 use futures_util::{stream, StreamExt};
 use reqwest::{header, Client, Response, StatusCode, Url};
 use sha1::{Digest, Sha1};
@@ -246,7 +248,7 @@ impl Downloader {
             counters: Counters::default(),
             started: Instant::now(),
         });
-        *VISIBLE.lock().unwrap() = Some(Arc::downgrade(&metrics));
+        *VISIBLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&metrics));
         self.with_metrics(metrics)
     }
     fn with_metrics(&self, metrics: Arc<Metrics>) -> Self {
@@ -264,7 +266,7 @@ impl Downloader {
     /// A pool is tied to its route. Changing Settings must never reuse an old proxy tunnel.
     fn client_for_proxy(&self, proxy: Option<String>) -> Result<Client, Failure> {
         {
-            let clients = self.clients.lock().unwrap();
+            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
             match &proxy {
                 None => return Ok(clients.direct.clone()),
                 Some(spec) => {
@@ -277,7 +279,7 @@ impl Downloader {
             }
         }
         let client = build_client(&self.config, proxy.as_deref())?;
-        let mut clients = self.clients.lock().unwrap();
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((spec, kept)) = &clients.proxy {
             if Some(spec) == proxy.as_ref() {
                 return Ok(kept.clone());
@@ -293,13 +295,16 @@ impl Downloader {
         etag: Option<&str>,
     ) -> Result<Connection<'_>, Failure> {
         let mut url = Url::parse(url).map_err(Failure::permanent)?;
+        if !crate::proxy::secure_url(url.as_str()) {
+            return Err(Failure::permanent(tr("Initial URL must use HTTPS")));
+        }
         for _ in 0..=10 {
             let host = url
                 .host_str()
                 .ok_or_else(|| Failure::permanent("URL has no host"))?
                 .to_owned();
             let budget = {
-                let mut hosts = self.hosts.lock().unwrap();
+                let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
                 hosts
                     .entry(host)
                     .or_insert_with(|| Arc::new(Semaphore::new(self.config.per_host)))
@@ -585,7 +590,7 @@ impl Downloader {
                 return Err(Failure::permanent("Artifact requires a 40-character SHA-1"));
             }
             let lock = {
-                let mut paths = self.paths.lock().unwrap();
+                let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
                 match paths.get(&artifact.path).and_then(Weak::upgrade) {
                     Some(lock) => lock,
                     None => {
@@ -644,7 +649,7 @@ impl Downloader {
             Relaxed,
         );
         {
-            let mut paths = self.paths.lock().unwrap();
+            let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
             if paths
                 .get(&artifact.path)
                 .is_some_and(|p| p.strong_count() == 0)
@@ -742,7 +747,7 @@ impl Downloader {
         let once = self
             .sweeps
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(parent.to_owned())
             .or_default()
             .clone();
@@ -791,7 +796,7 @@ impl Downloader {
 fn redirect_target(url: &Url, location: &str) -> Result<Url, Failure> {
     let target = url.join(location).map_err(Failure::permanent)?;
     if target.scheme() != "https" {
-        return Err(Failure::permanent("Redirect target must use HTTPS"));
+        return Err(Failure::permanent(tr("Redirect target must use HTTPS")));
     }
     Ok(target)
 }
@@ -911,7 +916,11 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
 }
 pub fn install_metadata(url: &str) -> Result<Vec<u8>, String> {
     let engine = shared()?;
-    let metrics = VISIBLE.lock().unwrap().as_ref().and_then(Weak::upgrade);
+    let metrics = VISIBLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(Weak::upgrade);
     match metrics {
         Some(metrics) => run(engine
             .with_metrics(metrics)
@@ -955,7 +964,15 @@ fn build_client(config: &Config, proxy: Option<&str>) -> Result<Client, Failure>
 }
 
 pub fn current_progress() -> Option<Progress> {
-    let metrics = VISIBLE.lock().unwrap().as_ref()?.upgrade()?;
+    current_progress_in(&VISIBLE)
+}
+
+fn current_progress_in(visible: &Mutex<Option<Weak<Metrics>>>) -> Option<Progress> {
+    let metrics = visible
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .upgrade()?;
     let p = progress_of(&metrics);
     (p.active + p.pending > 0).then_some(p)
 }

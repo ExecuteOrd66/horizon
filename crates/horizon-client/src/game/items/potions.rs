@@ -622,6 +622,10 @@ impl Game<'_> {
 /// `level.addFreshEntity` makes a level entity like a summoned one, so
 /// selectors and `/data` find it (#13201).
 pub(super) fn thrown_projectile(stack: ItemStack, position: Vec3, by_player: bool) -> Projectile {
+    // `ThrownExperienceBottle(level, owner, stack)` keeps the stack it was
+    // thrown as (`ThrowableItemProjectile.setItem`); a potion keeps its in
+    // its kind.
+    let carried = stack.clone();
     let kind = match &*stack.item {
         "minecraft:experience_bottle" => ProjectileKind::ExperienceBottle,
         item => {
@@ -629,7 +633,11 @@ pub(super) fn thrown_projectile(stack: ItemStack, position: Vec3, by_player: boo
             ProjectileKind::Potion(Box::new(stack), lingering)
         }
     };
-    Projectile::new(kind, position, by_player.then_some(Who::Player))
+    let mut p = Projectile::new(kind, position, by_player.then_some(Who::Player));
+    if matches!(p.kind, ProjectileKind::ExperienceBottle) {
+        p.set_thrown_stack(&carried);
+    }
+    p
 }
 /// The player's equipment slots in `EquipmentSlot.VALUES` order, for
 /// `EnchantmentHelper.runIterationOnEquipment` (body and saddle hold
@@ -2171,11 +2179,24 @@ impl Game<'_> {
             Vec3::new(c.at[0] - r, c.at[1], c.at[2] - r),
             Vec3::new(c.at[0] + r, c.at[1] + 0.5, c.at[2] + r),
         );
-        let mut inside = Vec::new();
-        for p in players.iter().filter(|p| p.bounds.intersects(area)) {
-            inside.push((Victim::Player(p.who), p.position.x, p.position.z));
-        }
         let effects = potion.effects.clone();
+        let mut inside = Vec::new();
+        // Players are taken like the mobs below: only when at least one of
+        // the cloud's effects can affect them
+        // (`allEffects.stream().anyMatch(entity::canBeAffected)`), so a
+        // player none can affect neither becomes a victim nor uses up its
+        // radius. A guest is asked as itself, as `cloud_affect` asks.
+        for p in players.iter().filter(|p| p.bounds.intersects(area)) {
+            let mut affected = false;
+            self.as_fight_player(p.who, |g| {
+                affected = effects
+                    .iter()
+                    .any(|(id, ..)| g.can_be_affected(None, "minecraft:player", id));
+            });
+            if affected {
+                inside.push((Victim::Player(p.who), p.position.x, p.position.z));
+            }
+        }
         // Only mobs that at least one of the cloud's effects can affect are
         // taken (`allEffects.stream().anyMatch(entity::canBeAffected)`), so
         // the others neither become victims nor use up its radius.

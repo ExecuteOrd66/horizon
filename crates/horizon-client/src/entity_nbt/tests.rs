@@ -1021,6 +1021,7 @@ fn rocket_and_trident_round_trip() {
             life: 9,
             shake: 3,
             dealt_damage: true,
+            critical: true,
             pickup: Pickup::CreativeOnly,
             left_owner: true,
             has_been_shot: true,
@@ -1044,6 +1045,9 @@ fn rocket_and_trident_round_trip() {
     assert_eq!(tag.get("OnGround"), Some(&Tag::Byte(1)));
     assert_eq!((t.in_ground, t.life, t.shake), (true, 9, 3));
     assert_eq!((t.dealt_damage, t.pickup), (true, Pickup::CreativeOnly));
+    // `AbstractArrow`: the crit flag round-trips through `crit`.
+    assert!(t.critical);
+    assert_eq!(tag.get("crit"), Some(&Tag::Byte(1)));
     assert!(t.left_owner && t.has_been_shot);
     assert_eq!(t.owner, Some([5, 6, 7, 8]));
     assert_eq!((t.yaw, t.pitch), (10.0, 20.0));
@@ -1142,6 +1146,38 @@ fn armor_stand_keeps_no_gravity_through_a_save() {
     let cleared = armor_stand_to_nbt(&a, [0; 4], Some(&saved));
     assert!(cleared.get("NoGravity").is_none());
     assert!(!armor_stand_from_nbt(&cleared, 7).unwrap().no_gravity);
+}
+
+/// `LivingEntity.readAdditionalSaveData`/`addAdditionalSaveData`: the short
+/// `DeathTime` loads and saves live (a zero-health stand's death count
+/// survives a save), and `setHealth` clamps a negative health to 0.
+#[test]
+fn armor_stand_death_time_and_zero_health_round_trip() {
+    let doubles = |v: [f64; 3]| Tag::List(v.map(|d| Tag::Double(d.to_bits())).to_vec());
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("Health", Tag::Float(0.0f32.to_bits())),
+        ("DeathTime", Tag::Short(7)),
+    ]);
+    let mut a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!((a.health, a.death_time), (0.0, 7));
+    a.death_time = 19;
+    let saved = armor_stand_to_nbt(&a, [0; 4], Some(&tag));
+    assert_eq!(saved.get("DeathTime"), Some(&Tag::Short(19)));
+    assert_eq!(saved.get("Health"), Some(&Tag::Float(0.0f32.to_bits())));
+    let restored = armor_stand_from_nbt(&saved, 7).unwrap();
+    assert_eq!((restored.health, restored.death_time), (0.0, 19));
+    // A negative saved health loads as 0, and DeathTime narrows to a short.
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("Health", Tag::Float((-3.0f32).to_bits())),
+        ("DeathTime", Tag::Int(70000)),
+    ]);
+    let a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!(a.health, 0.0);
+    assert_eq!(a.death_time, 4464, "70000 narrowed to a short");
 }
 
 /// `Entity.load`: a Motion component past 10 blocks a tick loads as 0,
@@ -2141,6 +2177,8 @@ fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
         ("LeftOwner", Tag::Byte(0)),
     ]);
     let loaded = trident_from_nbt(&raw).unwrap();
+    // `getBooleanOr("crit", false)`: absent is not critical.
+    assert!(!loaded.critical);
     assert_eq!(loaded.pickup, Pickup::Disallowed);
     assert!(!loaded.left_owner && !loaded.has_been_shot);
     let trident = ItemStack::new("minecraft:trident", 1);
@@ -2154,6 +2192,7 @@ fn summoned_trident_defaults_are_not_pickable_or_already_shot() {
             life: 0,
             shake: 0,
             dealt_damage: false,
+            critical: loaded.critical,
             pickup: loaded.pickup,
             left_owner: loaded.left_owner,
             has_been_shot: loaded.has_been_shot,

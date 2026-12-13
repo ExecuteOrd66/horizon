@@ -540,6 +540,11 @@ pub(in crate::game) struct Dragon {
     /// dragon reads its saved `Silent` instead (`Game::dragon_silent`).
     pub(super) silent: bool,
     random: LegacyRandom,
+    /// The client copy's own random (`EnderDragon` on a client is a second
+    /// entity with its own stream): the integrated dragon's client-only
+    /// draws (the dying puff's offsets) come from here, so they never shift
+    /// the server stream's rolls.
+    client_random: LegacyRandom,
 }
 /// A player in the fight: the window's own player, or a guest by
 /// connection (a LAN or server player).
@@ -644,7 +649,11 @@ struct DragonHitOrigin<'a> {
 fn shrugs(direct: Option<&ProjectileKind>) -> bool {
     matches!(
         direct,
-        Some(ProjectileKind::Arrow { .. } | ProjectileKind::Trident | ProjectileKind::WindCharge)
+        Some(
+            ProjectileKind::Arrow { .. }
+            | ProjectileKind::Trident { .. }
+            | ProjectileKind::WindCharge,
+        )
     )
 }
 /// `#minecraft:no_knockback` by the damage type's id: `dealDefaultKnockback` skips these.
@@ -708,6 +717,7 @@ fn is_fire(kind: DamageKind) -> bool {
         from: None,
         attacker_species: None,
         direct: false,
+        direct_on_fire: false,
     };
     source.is_fire()
 }
@@ -780,6 +790,7 @@ impl Dragon {
             no_ai: false,
             silent: false,
             random: LegacyRandom::new(seed),
+            client_random: LegacyRandom::new(seed.wrapping_add(1)),
         }
     }
     /// DragonFlightHistory.record.
@@ -1878,7 +1889,7 @@ impl Game<'_> {
                 .iter()
                 .find(|q| q.id == p)
                 .map(|q| q.kind.clone()),
-            Some(Target::Trident(_)) => Some(ProjectileKind::Trident),
+            Some(Target::Trident(_)) => Some(ProjectileKind::Trident { critical: false }),
             _ => None,
         };
         // `Entity.isInvulnerableToBase` over the saved flag and window
@@ -2216,6 +2227,7 @@ impl Game<'_> {
                 from: None,
                 attacker_species: None,
                 direct: false,
+                direct_on_fire: false,
             });
             // `damageSources().explosion(crystal, player)`: the crystal is the direct entity.
             if kind == DamageKind::Explosion {
@@ -2817,6 +2829,24 @@ impl Game<'_> {
                 }
             }
             Phase::Dying { target, time } => {
+                // `DragonDeathPhase.doClientTick` on the integrated dragon's
+                // client copy: an explosion puff every 10 ticks through the
+                // whole dying flight, tested on the old time before the
+                // server tick's increment. The remote copy draws the same
+                // puff in `remote_dragon_phase_tick`.
+                if *time % 10 == 0 {
+                    let r = &mut self.dragon.as_mut().expect("dragon").client_random;
+                    let o = [
+                        f64::from((r.next_float() - 0.5) * 8.0),
+                        f64::from((r.next_float() - 0.5) * 4.0),
+                        f64::from((r.next_float() - 0.5) * 8.0),
+                    ];
+                    self.particles.add(
+                        &ParticleOptions::simple(ParticleType::ExplosionEmitter),
+                        [pos.x + o[0], pos.y + 2.0 + o[1], pos.z + o[2]],
+                        [0.0; 3],
+                    );
+                }
                 *time += 1;
                 let t = *target.get_or_insert(Vec3::new(
                     0.5,

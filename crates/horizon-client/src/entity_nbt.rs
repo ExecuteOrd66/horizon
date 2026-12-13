@@ -208,6 +208,76 @@ pub fn write_saved_flags(tag: &mut Tag, on_ground: bool, no_gravity: bool) {
     }
 }
 
+/// Per-entity save keys an older Minecraft wrote and the datafixer renamed or
+/// dropped (`datafix::fixes_b`, `fixes_old`, `fixes_a`, `fixes_legacy`), which
+/// vanilla 26.3 reads for backward compatibility where it reads them at all
+/// and never writes in `addAdditionalSaveData`. The modern name beside each
+/// is the only one a 26.3 save carries. Keys another kind does write stay:
+/// `Size` is a slime's, `Variant` a horse's or axolotl's, `Facing` an item
+/// frame's, `Type` a fox's.
+fn legacy_keys(id: &str) -> &'static [&'static str] {
+    match id.strip_prefix("minecraft:").unwrap_or(id) {
+        "vex" => &["BoundX", "BoundY", "BoundZ", "LifeTicks"],
+        "phantom" => &["AX", "AY", "AZ", "Size"],
+        "pig" | "strider" => &["Saddle", "saddle"],
+        "horse" => &["Saddle", "SaddleItem", "saddle", "ArmorItem"],
+        "donkey" | "mule" | "skeleton_horse" | "zombie_horse" => {
+            &["Saddle", "SaddleItem", "saddle"]
+        }
+        "camel" | "camel_husk" => &["SaddleItem", "saddle"],
+        "llama" | "trader_llama" => &["SaddleItem", "saddle", "DecorItem"],
+        // Added with the `equipment` slots, so no legacy saddle key of their
+        // own; a carried one is still one 26.3 never writes.
+        "happy_ghast" | "nautilus" | "zombie_nautilus" => &["Saddle", "SaddleItem", "saddle"],
+        "frog" => &["Variant"],
+        "cat" => &["CatType"],
+        "turtle" => &[
+            "HasEgg",
+            "HomePosX",
+            "HomePosY",
+            "HomePosZ",
+            "TravelPosX",
+            "TravelPosY",
+            "TravelPosZ",
+        ],
+        "wolf" | "iron_golem" | "polar_bear" | "enderman" | "zombified_piglin" => {
+            &["AngerTime", "AngryAt"]
+        }
+        "bee" => &["AngerTime", "AngryAt", "HivePos", "FlowerPos"],
+        "wandering_trader" => &["WanderTarget"],
+        "witch" | "ravager" | "pillager" | "illusioner" | "evoker" | "vindicator" => {
+            &["PatrolTarget"]
+        }
+        "item_frame" | "glow_item_frame" | "leash_knot" => &["TileX", "TileY", "TileZ"],
+        "painting" => &["TileX", "TileY", "TileZ", "Motive", "Facing"],
+        "tnt" => &["TNTFuse"],
+        "armor_stand" => &[
+            "HandItems",
+            "ArmorItems",
+            "HandDropChances",
+            "ArmorDropChances",
+        ],
+        _ => &[],
+    }
+}
+
+/// Strip the loaded compound's obsolete per-entity keys ([`legacy_keys`]) and
+/// the `FallDistance` every entity renamed to `fall_distance`. Encoding
+/// overlays onto the loaded compound, so without this the legacy keys linger
+/// in fresh saves and `/data get entity` where vanilla's fresh
+/// `saveWithoutId` output carries only the current fields. Unowned keys
+/// (command tags, `CustomData`, mod data) are not touched.
+pub fn strip_legacy_entity_keys(tag: &mut Tag) {
+    let Tag::Compound(map) = tag else { return };
+    map.remove(&horizon_core::nbt::JavaString::from("FallDistance"));
+    let Some(id) = text(map.get(&"id".into())) else {
+        return;
+    };
+    for key in legacy_keys(&id) {
+        map.remove(&horizon_core::nbt::JavaString::from(*key));
+    }
+}
+
 /// `Entity.saveWithoutId` fields every entity has, over the loaded compound.
 struct Base<'a> {
     id: &'a str,
@@ -258,6 +328,7 @@ impl Base<'_> {
         }
         let no_gravity = flag(&tag, "NoGravity");
         write_saved_flags(&mut tag, self.on_ground, no_gravity);
+        strip_legacy_entity_keys(&mut tag);
         tag
     }
     /// Preserve Entity data without flags owned by Mob's save writer.
@@ -1198,6 +1269,9 @@ pub fn mob_to_nbt(
                         p[2].floor() as i32,
                     ]),
                 );
+            } else {
+                // `storeNullable`: no target, no key.
+                map.remove(&"wander_target".into());
             }
         }
         "minecraft:axolotl" => {
@@ -3286,7 +3360,7 @@ pub fn saved_with_chunk(p: &Projectile) -> bool {
         ProjectileKind::Arrow { .. } => p.arrow.is_some(),
         // Not written yet: tridents save from their own list. Wither skulls and
         // bullets are written now.
-        ProjectileKind::Trident => false,
+        ProjectileKind::Trident { .. } => false,
     }
 }
 
@@ -3350,11 +3424,13 @@ pub fn throwable_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Project
     p.no_gravity = flag(tag, "NoGravity");
     load_projectile_entity_fields(&mut p, tag);
     p.on_ground = flag(tag, "OnGround");
-    if !matches!(p.kind, ProjectileKind::Potion(..))
-        && let Some(item) = tag.get("Item").and_then(item_from_nbt)
-    {
+    if !matches!(p.kind, ProjectileKind::Potion(..)) {
+        // `readAdditionalSaveData`: `setItem(Item orElseGet(default item))`.
         // Kept on the projectile: the tag it was loaded from is found by its
         // position, so it is gone once the projectile has moved.
+        let item = tag.get("Item").and_then(item_from_nbt).unwrap_or_else(|| {
+            crate::items::ItemStack::new(p.thrown_default_item().unwrap_or(p.kind.id()), 1)
+        });
         p.set_thrown_item(&item);
     }
     Some(p)
@@ -3852,6 +3928,8 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
         );
     }
     put(&mut tag, "Health", Tag::Float(a.health.to_bits()));
+    // LivingEntity.addAdditionalSaveData: `(short) deathTime`, live.
+    put(&mut tag, "DeathTime", Tag::Short(a.death_time as i16));
     put(&mut tag, "Fire", Tag::Short(a.fire_ticks as i16));
     // ArmorStand.addAdditionalSaveData: the `Pose` parts that are not default.
     let pose: Vec<(&str, Tag)> = ArmorStand::POSE_KEYS
@@ -3866,7 +3944,6 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     if let Tag::Compound(map) = &mut tag {
         for (key, value) in [
             ("HurtTime", Tag::Short(0)),
-            ("DeathTime", Tag::Short(0)),
             ("AbsorptionAmount", Tag::Float(0)),
             ("FallFlying", Tag::Byte(0)),
             ("current_impulse_context_reset_grace_time", Tag::Int(0)),
@@ -3917,7 +3994,11 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
     a.speed_instance = matches!(tag.get("attributes"), Some(Tag::List(list))
         if list.iter().any(|attr| text(attr.get("id")).as_deref() == Some(SPEED_ATTRIBUTE)));
     a.velocity = loaded_motion(tag);
-    a.health = float(tag.get("Health")).unwrap_or(20.0) as f32;
+    // LivingEntity.setHealth clamps at 0: a negative saved health loads as 0.
+    let health = float(tag.get("Health")).unwrap_or(20.0) as f32;
+    a.health = if health < 0.0 { 0.0 } else { health };
+    // LivingEntity.readAdditionalSaveData: `(short) DeathTime`.
+    a.death_time = i32::from(number(tag.get("DeathTime")).unwrap_or(0) as i16);
     a.fire_ticks = i32::from(number(tag.get("Fire")).unwrap_or(0) as i16);
     a.custom_name = tag.get("CustomName").map(name_text);
     a.name_visible = flag(tag, "CustomNameVisible");
@@ -4202,7 +4283,7 @@ mod spell_ticks_nbt_tests;
 #[cfg(test)]
 mod tests;
 
-/// `Brain`'s two measured Warden Unit memories, using actual existing slots.
+/// `Brain`'s measured Warden Unit memories, using actual existing slots.
 fn write_warden_owned_memories(m: &Mob, map: &mut Compound) {
     let brain = map
         .entry("Brain".into())
@@ -4218,6 +4299,10 @@ fn write_warden_owned_memories(m: &Mob, map: &mut Compound) {
     for (key, slot) in [
         ("minecraft:is_emerging", mem.map(|mem| &mem.is_emerging)),
         ("minecraft:dig_cooldown", mem.map(|mem| &mem.dig_cooldown)),
+        (
+            "minecraft:sonic_boom_cooldown",
+            mem.map(|mem| &mem.sonic_boom_cooldown),
+        ),
     ] {
         if let Some(slot) = slot.filter(|slot| slot.present()) {
             let mut entry = Tag::compound([("value", Tag::Compound(Compound::new()))]);
@@ -4239,6 +4324,10 @@ fn restore_warden_owned_memories(m: &mut Mob, tag: &Tag) {
     for (key, slot) in [
         ("minecraft:is_emerging", &mut st.brain.mem.is_emerging),
         ("minecraft:dig_cooldown", &mut st.brain.mem.dig_cooldown),
+        (
+            "minecraft:sonic_boom_cooldown",
+            &mut st.brain.mem.sonic_boom_cooldown,
+        ),
     ] {
         let Some(entry) = memories.and_then(|memories| memories.get(key)) else {
             // Fresh Java read/load: absent entries do not retain finalize's slot.
@@ -4748,6 +4837,9 @@ mod carrier_inventory_tests;
 mod sulfur_attribute_save_tests;
 
 #[cfg(test)]
+mod sulfur_cube_fuse_save_tests;
+
+#[cfg(test)]
 mod mob_hidden_speed_tests {
     use super::*;
     use crate::mobs::{Species, sensor_scan_tests::kind};
@@ -4836,6 +4928,9 @@ mod camel_inherited_saved_tests;
 
 #[cfg(test)]
 mod equine_temper_preservation_tests;
+
+#[cfg(test)]
+mod legacy_keys_tests;
 
 #[cfg(test)]
 mod sulfur_bucket_content_tests {
