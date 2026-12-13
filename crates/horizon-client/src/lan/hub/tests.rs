@@ -4468,7 +4468,7 @@ fn a_level_change_and_a_respawn_end_the_use_the_hub_heard() {
 }
 
 #[test]
-fn track_entities_reuses_guest_scratch_buffers_across_ticks() {
+fn track_entities_clears_guest_scratch_when_guest_is_removed() {
     let mut sync = SyncData::empty();
     sync.builtin.registries.insert(
         "minecraft:entity_type".into(),
@@ -4504,18 +4504,20 @@ fn track_entities_reuses_guest_scratch_buffers_across_ticks() {
         streaming: None,
     };
 
-    hub.track_entities(&mut ctx);
-    assert!(hub.entity_placed_scratch.capacity() >= 3);
-    assert!(hub.guest_entity_states_scratch.capacity() >= 3);
-    let placed_ptr = hub.entity_placed_scratch.as_ptr();
-    let states_ptr = hub.guest_entity_states_scratch.as_ptr();
-    assert!(hub.guests[0].tracker.is_tracking(hub.guests[1].entity_id));
-    assert!(hub.guests[0].tracker.is_tracking(hub.guests[2].entity_id));
+    let g0 = hub.guests[0].entity_id;
+    let g1 = hub.guests[1].entity_id;
+    let g2 = hub.guests[2].entity_id;
 
     hub.track_entities(&mut ctx);
+    assert!(hub.guests[0].tracker.is_tracking(g1));
+    assert!(hub.guests[0].tracker.is_tracking(g2));
+
+    // Remove the middle guest so guest 2 shifts into slot 1; cleared scratch buffers must not
+    // leak stale entries from the removed guest into the next tick's tracking.
+    let _ = hub.guests.remove(1);
     hub.track_entities(&mut ctx);
-    assert_eq!(hub.entity_placed_scratch.as_ptr(), placed_ptr);
-    assert_eq!(hub.guest_entity_states_scratch.as_ptr(), states_ptr);
-    assert!(hub.guests[0].tracker.is_tracking(hub.guests[1].entity_id));
-    assert!(hub.guests[0].tracker.is_tracking(hub.guests[2].entity_id));
+    assert!(!hub.guests[0].tracker.is_tracking(g1));
+    assert!(hub.guests[0].tracker.is_tracking(g2));
+    assert!(hub.guests[1].tracker.is_tracking(g0));
+    assert!(!hub.guests[1].tracker.is_tracking(g1));
 }
