@@ -164,7 +164,7 @@ pub(in crate::gfx) enum Switch {
     On,
     /// `auto`: benchmark Mesh Shaders vs MDI on the adapter and keep the faster backend.
     Auto,
-    /// `0` / `mdi` / unset (with default `Mdi` setting): off (MDI path).
+    /// `0` / `mdi` / unset (with `Mdi` or `Flat` setting): off (MDI/Flat path).
     Off,
 }
 

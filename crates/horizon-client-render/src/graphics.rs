@@ -797,9 +797,9 @@ pub fn gpu_culling_lost() -> bool {
 pub enum TerrainPipelineMode {
     /// Benchmarked on-device at startup: picks the fastest solid-terrain backend for this GPU
     /// across MDI, Flat, and (when offered) Mesh Shaders, and caches the profile on disk.
+    #[default]
     Auto,
     /// Standard per-section multi-draw indirect (MDI) terrain pipeline.
-    #[default]
     Mdi,
     /// Single-list flat pulled terrain pipeline (`gfx/flat.rs`).
     Flat,
@@ -1171,7 +1171,7 @@ impl Default for Graphics {
             shadow_cache: false,
             ray_tracing: RayTracingMode::Auto,
             api: GraphicsApi::Auto,
-            terrain_pipeline: TerrainPipelineMode::Mdi,
+            terrain_pipeline: TerrainPipelineMode::Auto,
             watchdog_api: None,
             watchdog_driver: None,
             translucent_batching: true,
@@ -1862,7 +1862,7 @@ mod tests {
             shadow_cache: true,
             ray_tracing: RayTracingMode::On,
             api: GraphicsApi::Dx12,
-            terrain_pipeline: TerrainPipelineMode::Auto,
+            terrain_pipeline: TerrainPipelineMode::Flat,
             watchdog_api: Some(GraphicsApi::OpenGl),
             watchdog_driver: Some("Dx12 10de:25a9 NVIDIA GeForce RTX 2050; ; 32.0.16.2124".into()),
             translucent_batching: false,
@@ -1913,7 +1913,7 @@ mod tests {
         }
         assert_eq!(
             TerrainPipelineMode::parse("invalid"),
-            TerrainPipelineMode::Mdi
+            TerrainPipelineMode::Auto
         );
         assert_eq!(MeshPipelineAutoPick::Unknown.auto_label(), "Auto");
         assert_eq!(MeshPipelineAutoPick::Mdi.auto_label(), "Auto (MDI)");
