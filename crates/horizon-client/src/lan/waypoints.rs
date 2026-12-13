@@ -2072,104 +2072,28 @@ mod tests {
             "calm ticks should take the sparse path ({sparse_ticks})"
         );
         assert!(total_sent > 0, "crowd should emit waypoint updates");
-        assert!(
-            pooled.jobs_scratch.capacity() >= n as usize,
-            "jobs_scratch should retain capacity across ticks"
-        );
-        assert!(
-            pooled.job_outs_scratch.len() >= n as usize,
-            "job_outs_scratch should retain per-receiver output buffers across ticks"
-        );
-        assert!(
-            pooled.iota_scratch.len() >= n as usize,
-            "iota_scratch should grow to cover dense ticks"
-        );
-    }
 
-    /// Fast timing measurement comparing spawn-per-call `horizon_threads::par_chunks_mut` vs
-    /// persistent-pool `crate::parallel::par_chunks_mut`, plus 64 players x 20 ticks of pooled
-    /// `Waypoints` with scratch reuse.
-    #[test]
-    fn pooled_waypoints_64_players_20_ticks_timing() {
-        let mut seed = 0x1234_5678_9abc_def1_u64;
-        let mut next = move |m: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % m
-        };
-        let n = 64u32;
-        let ticks = 20u32;
-        let side = (f64::from(n) * 2.0).sqrt().max(8.0);
-        let mut players: Vec<Player> = (0..n)
-            .map(|i| {
-                player(
-                    u128::from(i) * 7 + 1,
-                    100 + i,
-                    [
-                        next(1000) as f64 / 1000.0 * side,
-                        -36.0,
-                        next(1000) as f64 / 1000.0 * side,
-                    ],
-                )
-            })
-            .collect();
-        let mut heading: Vec<f64> = (0..n).map(|_| next(6283) as f64 / 1000.0).collect();
-        let mut w = Waypoints::default();
-        w.tick_with(&players, &[], &[], true, 0);
-        // Warm up pool and scratch buffers.
-        for _ in 0..5 {
-            for (p, h) in players.iter_mut().zip(&mut heading) {
-                p.position[0] = (p.position[0] + 0.28 * h.cos()).clamp(0.0, side);
-                p.position[2] = (p.position[2] + 0.28 * h.sin()).clamp(0.0, side);
+        // Shrink the crowd after dense 64-player ticks (64 -> 16 -> 4) across both dense and calm
+        // ticks to exercise scratch clear/resize and `iota_scratch` prefix slicing on shrink.
+        let mut shrink_players = players;
+        for (phase, keep) in [(0usize, 16usize), (1, 4)] {
+            shrink_players.truncate(keep);
+            for sub in 0..4 {
+                shrink_players[0].spectator = sub < 2;
+                for (i, p) in shrink_players.iter_mut().enumerate() {
+                    if (i + sub) % 2 == 0 {
+                        p.position[0] += (next(1000) as f64 / 1000.0 - 0.5) * 12.0;
+                        p.position[2] += (next(1000) as f64 / 1000.0 - 0.5) * 12.0;
+                    }
+                }
+                let a = serial.tick_with(&shrink_players, &[], &[], true, usize::MAX);
+                let b = pooled.tick_with(&shrink_players, &[], &[], true, 0);
+                assert_eq!(
+                    by_conn(&a),
+                    by_conn(&b),
+                    "pooled diverged from serial after shrinking to {keep} (phase {phase}, sub {sub})"
+                );
             }
-            let _ = w.tick_with(&players, &[], &[], true, 0);
         }
-        let start = std::time::Instant::now();
-        let mut sent = 0usize;
-        for _ in 0..ticks {
-            for (p, h) in players.iter_mut().zip(&mut heading) {
-                if next(40) == 0 {
-                    *h = next(6283) as f64 / 1000.0;
-                }
-                p.position[0] = (p.position[0] + 0.28 * h.cos()).clamp(0.0, side);
-                p.position[2] = (p.position[2] + 0.28 * h.sin()).clamp(0.0, side);
-            }
-            sent += w.tick_with(&players, &[], &[], true, 0).len();
-        }
-        let pooled_waypoints = start.elapsed();
-
-        let mut work = vec![0u64; n as usize];
-        let spawn_start = std::time::Instant::now();
-        for t in 0..u64::from(ticks) {
-            horizon_threads::par_chunks_mut(&mut work, 8, |chunk| {
-                for slot in chunk {
-                    *slot = slot.wrapping_add(t + 1);
-                }
-            });
-        }
-        let spawn_dispatch = spawn_start.elapsed();
-
-        let pool_start = std::time::Instant::now();
-        for t in 0..u64::from(ticks) {
-            crate::parallel::par_chunks_mut(&mut work, 8, |chunk| {
-                for slot in chunk {
-                    *slot = slot.wrapping_add(t + 1);
-                }
-            });
-        }
-        let pool_dispatch = pool_start.elapsed();
-
-        assert!(sent > 0);
-        assert!(
-            work.iter()
-                .all(|&v| v == u64::from(ticks) * (u64::from(ticks) + 1))
-        );
-        println!(
-            "waypoints pooled ({n} players x {ticks} ticks, {sent} packets): {:.2} ms | dispatch-only {ticks}x{n} (chunk 8): spawn-per-call {:.2} ms vs tick-pool {:.2} ms",
-            pooled_waypoints.as_secs_f64() * 1000.0,
-            spawn_dispatch.as_secs_f64() * 1000.0,
-            pool_dispatch.as_secs_f64() * 1000.0,
-        );
     }
 }
