@@ -140,6 +140,10 @@ impl WorldRequest {
             create
         });
         let create = create.as_ref();
+        // `validateAndCreateAccess`: a world opened without the world list (from the command
+        // line, by a dedicated server) is refused when it holds a symbolic link, as one opened
+        // from the list is, so no write goes through a link.
+        horizon_client::title::world_management::validate_world_folder(&save_root)?;
         // openWorldLoadLevelData: level data that does not read is RecoverWorldDataScreen's to
         // handle (the title screen shows it); a world opened another way must not become a
         // new one with a random seed under the same name.
@@ -820,8 +824,7 @@ pub(super) fn level_shapes(
         .map(|l| l.enabled_features)
         .unwrap_or_default();
     let saved = horizon_client::save::data_pack_selection(world_root);
-    let enabled =
-        horizon_client::datapack::enabled_ids(saved.as_ref(), &packs, &enabled_features);
+    let enabled = horizon_client::datapack::enabled_ids(saved.as_ref(), &packs, &enabled_features);
     let enabled: Vec<_> = enabled
         .iter()
         .filter_map(|id| packs.iter().find(|p| &p.id == id))
@@ -1476,7 +1479,7 @@ pub(super) fn make_streaming(
     streaming.opaque_ice = settings.horizon.opaque_ice;
     streaming.leaf_culling = settings
         .horizon
-        .leaf_culling_effective(&settings.resource_packs);
+        .leaf_culling_effective(pack.packs_override_leaves);
     streaming.biome_zoom = BiomeZoom::new(obfuscate_seed(seed));
     let facts = horizon_world::dimension_type::DimensionFacts::of_builtin_level(
         horizon_core::LevelKey::builtin_or_overworld(dim.id()),
@@ -1718,7 +1721,7 @@ mod tests {
             let chunk = &game.world.chunks[&(8, 8)];
             let id = chunk.biome(4, 16, 8);
             assert_eq!(world_biomes!(game).saved_name(id), "gone_mod:highland");
-            game.world.modified.insert((8, 8));
+            game.world.mark_dirty((8, 8));
             game.save_level(true).unwrap();
             let reloaded = game
                 .save

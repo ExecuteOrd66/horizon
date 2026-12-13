@@ -862,7 +862,7 @@ impl Game<'_> {
             map.remove(&"Fire".into());
         }
     }
-    fn cart_loaded_on_fire(&self, id: u32) -> bool {
+    pub(in crate::game) fn cart_loaded_on_fire(&self, id: u32) -> bool {
         self.persist
             .raw
             .get(&id)
@@ -910,6 +910,7 @@ impl Game<'_> {
         }
 
         c.tick_count += 1;
+        c.last_tick = Some(self.ticks);
         c.previous = c.position;
         c.previous_yaw = c.yaw;
         c.previous_pitch = c.pitch;

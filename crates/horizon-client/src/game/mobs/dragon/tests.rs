@@ -1099,7 +1099,7 @@ fn carry_dragon_dispatches_only_after_phase_and_source_guards() {
     mod_platform::testing::with_mods(mods, || {
         super::super::native_entity_refs::tests::with_game(|game| {
             game.dragon.replace(dragon(Phase::Scanning { time: 0 }));
-            let arrow = ProjectileKind::Trident;
+            let arrow = ProjectileKind::Trident { critical: false };
             let hit = |game: &mut Game<'_>, counts, direct| {
                 game.hurt_dragon_part_at(
                     0,
@@ -1258,7 +1258,7 @@ fn a_hit_names_the_player_behind_it() {
     };
     let melee = source(DamageKind::PlayerAttack, Some(12), None);
     assert_eq!(melee, ("minecraft:player_attack", 12, 12));
-    let mut arrow = Projectile::new(ProjectileKind::Trident, Vec3::ZERO, None);
+    let mut arrow = Projectile::new(ProjectileKind::Trident { critical: false }, Vec3::ZERO, None);
     arrow.id = 37;
     let shot = source(DamageKind::Arrow, Some(12), Some(arrow.id as i32));
     assert_eq!(shot, ("minecraft:arrow", 12, 37));
@@ -1743,4 +1743,21 @@ fn a_dying_integrated_dragon_puffs_every_ten_ticks() {
         assert_eq!(d.health, 1.0, "still in the dying flight");
         assert!(matches!(d.phase, Phase::Dying { time: 21, .. }));
     });
+}
+
+/// `EntityHitboxDebugRenderer.showHitboxes` draws each `EnderDragonPart` at
+/// `getPosition(partialTick)`, the lerp from where the part stood last tick
+/// to where it stands now: a quarter of the way from (10, 64, -4) to
+/// (14, 66, -2) puts the 5-by-3 body around (11, 64.5, -3.5), not at its
+/// tick position.
+#[test]
+fn a_dragon_parts_debug_box_follows_the_partial_tick() {
+    let mut d = Dragon::new(Vec3::new(0.0, 64.0, 0.0), 0.0, 0);
+    d.parts[2].1 = Vec3::new(10.0, 64.0, -4.0);
+    d.parts[2].0 = Vec3::new(14.0, 66.0, -2.0);
+    let body = d.part_boxes_at(0.25)[2];
+    assert_eq!(
+        (body.min_position(), body.max_position()),
+        (Vec3::new(8.5, 64.5, -6.0), Vec3::new(13.5, 67.5, -1.0))
+    );
 }

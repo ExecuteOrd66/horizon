@@ -59,12 +59,14 @@ impl Game<'_> {
                 address,
                 lan,
                 realm,
+                server_name,
             } => self.connect_server_with_options(
                 &address,
                 &self.options.player_name(),
                 None,
                 lan,
                 realm,
+                server_name.as_deref(),
             )?,
             Action::DataPacks { dir, selected } => {
                 self.keys.clear();
@@ -290,6 +292,7 @@ impl Game<'_> {
         self.post_effects.clear();
         self.spectated_post_effect = None;
         self.spectated_effect_active = false;
+        self.spectated_camera_last.set(None);
         // Mod screens' living scenes go with the world their entities were copied from.
         self.live_scenes.get_mut().clear();
         if self.external_server() {

@@ -2094,7 +2094,7 @@ mod tests {
             // update to save and unload, including their entity data.
             let old = std::sync::Arc::new(horizon_client::chunk::Chunk::empty(-40, 40));
             game.world.chunks.insert((-40, 40), old.clone());
-            game.world.modified.insert((-40, 40));
+            game.world.mark_dirty((-40, 40));
             assert!(!game.chunk_loaded(far));
             assert!(game.chunk_set_forced(far, true));
             assert!(game.chunk_loaded(far), "loaded before returning");
@@ -2371,7 +2371,11 @@ mod tests {
             assert!(game.streaming.mod_tickets().holds((51, 51)));
             drop(guard);
             let _other = in_mod("other");
-            assert_eq!(game.chunk_request_ticket_state(held), None, "not the owner's");
+            assert_eq!(
+                game.chunk_request_ticket_state(held),
+                None,
+                "not the owner's"
+            );
             assert!(!game.chunk_request_ticket_release(held));
             drop(_other);
             let _guard = in_mod("machines");
@@ -4057,7 +4061,8 @@ mod environment_read_tests {
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;
         }
-        let mut game = crate::game::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         game.world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
