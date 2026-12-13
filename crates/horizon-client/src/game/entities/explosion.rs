@@ -4,12 +4,11 @@
 //! merged drops and TNT chain priming, and optional fire.
 use super::{
     Game,
-    entity::{Blast, Entity, EntityHandle, with_entity, with_entity_mut},
+    entity::{Blast, Entity, EntityHandle, finite_velocity_add, with_entity, with_entity_mut},
 };
 use horizon_client::health::DamageLevel;
 use horizon_client::{
-    Result, blocks::Fluid, collisions::SceneCollisions, items::ItemStack, mobs::Who,
-    projectiles::ProjectileKind, text::Text,
+    Result, blocks::Fluid, collisions::SceneCollisions, items::ItemStack, mobs::Who, text::Text,
 };
 use horizon_core::{
     geometry::{Vec3, VoxelShape},
@@ -245,18 +244,6 @@ pub(super) fn blast_spares_decorations(
 ) -> bool {
     // `BlockAttachedEntity.ignoreExplosion`: a source in water first.
     source_in_water || mob_refused || (!mob_griefing && !interaction.affects_blocklike())
-}
-
-/// `#minecraft:redirectable_projectile` membership by kind: a ghast's
-/// fireball and both wind charges (not a small fireball, whose type is
-/// `minecraft:small_fireball`).
-fn redirectable_projectile_kind(kind: &ProjectileKind) -> bool {
-    matches!(
-        kind,
-        ProjectileKind::LargeFireball { .. }
-            | ProjectileKind::WindCharge
-            | ProjectileKind::BreezeWindCharge
-    )
 }
 
 /// How far the blast's `center` is from `p`.
@@ -539,8 +526,9 @@ impl Game<'_> {
         i: usize,
         fields: &(Option<Who>, Option<[i32; 4]>, Option<u32>),
     ) {
+        let redirectable = self.is_redirectable_type(self.creatures.projectiles[i].entity_type());
         self.creatures.projectiles.update(i, |p| {
-            if redirectable_projectile_kind(&p.kind) {
+            if redirectable {
                 (p.owner, p.owner_uuid, p.guest) = *fields;
                 p.owner_vehicle = None;
             }
@@ -565,8 +553,9 @@ impl Game<'_> {
         if with_entity!(self, handle, e => e.ignores_explosion(blast)) {
             return;
         }
+        let redirectable = self.is_redirectable_type(self.creatures.projectiles[i].entity_type());
         self.creatures.projectiles.update(i, |p| {
-            if !redirectable_projectile_kind(&p.kind) {
+            if !redirectable {
                 return;
             }
             let feet = p.position;
@@ -972,15 +961,19 @@ impl Game<'_> {
             let mut push = [dir[0] * power, dir[1] * power, dir[2] * power];
             self.native_explosion_knockback(self.dim.id(), center, blocks, None, &mut push);
             if let Some(p) = self.player.as_mut() {
-                p.velocity = Vec3::new(
-                    p.velocity.x + push[0],
-                    p.velocity.y + push[1],
-                    p.velocity.z + push[2],
-                );
-                if !(creative && flying) {
-                    // ServerExplosion.hitPlayers: the packet carries the push even when the hurt
-                    // also marks the velocity (its motion packet follows).
-                    pushed = Some(push);
+                // A rejected (non-finite) push leaves the velocity standing
+                // and is not reported: no packet knockback for a push that
+                // never applied. The hurt above still stands.
+                if let Some(summed) = finite_velocity_add(
+                    p.velocity,
+                    Vec3::new(push[0], push[1], push[2]),
+                ) {
+                    p.velocity = summed;
+                    if !(creative && flying) {
+                        // ServerExplosion.hitPlayers: the packet carries the push even when the hurt
+                        // also marks the velocity (its motion packet follows).
+                        pushed = Some(push);
+                    }
                 }
             }
         }
@@ -1311,6 +1304,7 @@ impl Game<'_> {
                             // cart or crystal); a bed's blast has neither.
                             direct: self.combat.explosion_direct.is_some()
                                 || self.combat.explosion_source.is_some(),
+                            direct_on_fire: false,
                         };
                         // `DamageSource.isDirect`: a blast's direct entity is the
                         // one that exploded, so only a mob's own blast (a creeper's,
@@ -2915,6 +2909,100 @@ mod tests {
         m.push_from_explosion(push);
         assert_eq!(m.health, health);
         pushed(&m);
+    }
+
+    #[test]
+    fn a_non_finite_explosion_push_is_rejected_whole_but_damage_still_lands() {
+        let start = Vec3::new(1.0, 2.0, 3.0);
+        let good = Vec3::new(0.5, 0.25, -0.5);
+        // The gate the local player's velocity and packet knockback share:
+        // only an accepted push is applied and reported.
+        assert_eq!(
+            finite_velocity_add(start, good),
+            Some(Vec3::new(1.5, 2.25, 2.5))
+        );
+        for push in [
+            Vec3::new(f64::NAN, 0.25, -0.5),
+            Vec3::new(0.5, f64::INFINITY, -0.5),
+            Vec3::new(0.5, 0.25, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(finite_velocity_add(start, push), None, "push {push:?}");
+        }
+        // Finite + finite overflowing to infinity is rejected whole too.
+        assert_eq!(
+            finite_velocity_add(Vec3::new(f64::MAX, 2.0, 3.0), Vec3::new(f64::MAX, 0.25, -0.5)),
+            None
+        );
+        // An already non-finite current velocity stays as it is: no finite
+        // push sums back to a finite velocity.
+        for current in [
+            Vec3::new(f64::NAN, 2.0, 3.0),
+            Vec3::new(1.0, f64::INFINITY, 3.0),
+            Vec3::new(1.0, 2.0, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                finite_velocity_add(current, good),
+                None,
+                "current {current:?}"
+            );
+        }
+
+        let mut test_level = horizon_client::health::TestLevel::new(0);
+        let items = horizon_client::items::Items::for_tests(Default::default());
+        let level = &mut test_level.level_with(&items);
+        use horizon_client::mobs::{Damage, DamageKind, Mob};
+        let hit = (10.0, Damage::of(DamageKind::Explosion));
+        let mob = |velocity| {
+            let kind = (*zombie_type()).clone();
+            let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+            m.velocity = velocity;
+            m
+        };
+        // A rejected push: velocity and sync flag stand, damage lands.
+        for (velocity, push) in [
+            (start, Vec3::new(f64::NAN, 0.25, -0.5)),
+            (start, Vec3::new(0.5, f64::INFINITY, -0.5)),
+            (start, Vec3::new(0.5, 0.25, f64::NEG_INFINITY)),
+            (
+                Vec3::new(f64::MAX, 2.0, 3.0),
+                Vec3::new(f64::MAX, 0.25, -0.5),
+            ),
+            // Already non-finite: the push changes nothing.
+            (Vec3::new(f64::NAN, 2.0, 3.0), good),
+            (Vec3::new(1.0, f64::INFINITY, 3.0), good),
+        ] {
+            let mut m = mob(velocity);
+            let health = m.health;
+            hurt_mob(level, &mut m, true, None, hit);
+            assert!(m.health < health, "push {push:?}: blast damage still lands");
+            let sync = m.needs_sync;
+            m.push_from_explosion(push);
+            assert_eq!(m.velocity, velocity, "push {push:?} rejected whole");
+            assert_eq!(m.needs_sync, sync, "push {push:?} marks no sync");
+        }
+        // A normal finite push still applies.
+        let mut m = mob(start);
+        let health = m.health;
+        hurt_mob(level, &mut m, true, None, hit);
+        assert!(m.health < health);
+        m.push_from_explosion(good);
+        assert_eq!(m.velocity, Vec3::new(1.5, 2.25, 2.5));
+        assert!(m.needs_sync);
+
+        // A projectile's own override rejects the same pushes whole, and
+        // applies a finite one.
+        use horizon_client::projectiles::{Projectile, ProjectileKind};
+        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+        p.velocity = start;
+        p.push_from_explosion(Vec3::new(0.5, f64::INFINITY, -0.5));
+        assert_eq!(p.velocity, start, "projectile push rejected whole");
+        assert!(!p.needs_sync);
+        p.push_from_explosion(Vec3::new(f64::NAN, 0.25, -0.5));
+        assert_eq!(p.velocity, start, "projectile push rejected whole");
+        assert!(!p.needs_sync);
+        p.push_from_explosion(good);
+        assert_eq!(p.velocity, Vec3::new(1.5, 2.25, 2.5));
+        assert!(p.needs_sync);
     }
 
     #[test]

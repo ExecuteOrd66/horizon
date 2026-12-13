@@ -18,6 +18,7 @@ mod save_lending;
 mod walls;
 use super::api_values::TryIntoApi;
 use super::commands::Target;
+use super::entity::finite_velocity_add;
 use super::{
     Game,
     creatures::{Finalized, SpawnSite},
@@ -649,7 +650,11 @@ struct DragonHitOrigin<'a> {
 fn shrugs(direct: Option<&ProjectileKind>) -> bool {
     matches!(
         direct,
-        Some(ProjectileKind::Arrow { .. } | ProjectileKind::Trident | ProjectileKind::WindCharge)
+        Some(
+            ProjectileKind::Arrow { .. }
+            | ProjectileKind::Trident { .. }
+            | ProjectileKind::WindCharge,
+        )
     )
 }
 /// `#minecraft:no_knockback` by the damage type's id: `dealDefaultKnockback` skips these.
@@ -713,6 +718,7 @@ fn is_fire(kind: DamageKind) -> bool {
         from: None,
         attacker_species: None,
         direct: false,
+        direct_on_fire: false,
     };
     source.is_fire()
 }
@@ -1884,7 +1890,7 @@ impl Game<'_> {
                 .iter()
                 .find(|q| q.id == p)
                 .map(|q| q.kind.clone()),
-            Some(Target::Trident(_)) => Some(ProjectileKind::Trident),
+            Some(Target::Trident(_)) => Some(ProjectileKind::Trident { critical: false }),
             _ => None,
         };
         // `Entity.isInvulnerableToBase` over the saved flag and window
@@ -2222,6 +2228,7 @@ impl Game<'_> {
                 from: None,
                 attacker_species: None,
                 direct: false,
+                direct_on_fire: false,
             });
             // `damageSources().explosion(crystal, player)`: the crystal is the direct entity.
             if kind == DamageKind::Explosion {
@@ -4354,12 +4361,14 @@ impl Game<'_> {
             return;
         };
         self.native_explosion_knockback(self.dim.id(), center, blocks, Some(id), &mut push);
-        if let Some(d) = self.dragon.as_mut() {
-            d.velocity = Vec3::new(
-                d.velocity.x + push[0],
-                d.velocity.y + push[1],
-                d.velocity.z + push[2],
-            );
+        // The dragon is stored apart from the mobs, so the blast walk's
+        // `push_from_explosion` never reaches it: the same finite gate here,
+        // applied whole or not at all.
+        if let Some(d) = self.dragon.as_mut()
+            && let Some(summed) =
+                finite_velocity_add(d.velocity, Vec3::new(push[0], push[1], push[2]))
+        {
+            d.velocity = summed;
         }
     }
 }

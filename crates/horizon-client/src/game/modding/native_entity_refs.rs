@@ -2898,7 +2898,7 @@ pub(super) mod tests {
             held.data_mut().custom_name = Some(horizon_core::nbt::Tag::String("kept".into()));
             game.inventory[game.selected] = Some(held.clone());
             game.mobs.push(Mob::new(12, kind.clone(), Vec3::ZERO, 0.0));
-            assert!(game.interact_sulfur_cube(0, &item));
+            assert!(game.interact_sulfur_cube(0, &item).unwrap());
             assert_eq!(game.inventory[game.selected].as_ref().unwrap().count, 2);
             held.count = 1;
             assert_eq!(game.mobs[0].equipment_stacks()[6], Some(held.clone()));
@@ -4985,8 +4985,8 @@ pub(super) mod tests {
             remote.profile = 42;
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
-            game.spawn_entity(16, "minecraft:pig", [40.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(16, 16, "minecraft:pig", [40.0, 0.0, 0.0], [0.0; 3]);
             let level = game.level("minecraft:overworld").unwrap();
             let ids = |host: &dyn Host, level: LevelRef, min, max| {
                 level
@@ -5031,7 +5031,9 @@ pub(super) mod tests {
         use horizon_core::geometry::Vec3;
         use horizon_protocol::{
             connection::Pipe,
-            packets::play::{AddEntity, Clientbound as C, RemoveEntities},
+            packets::play::{
+                AddEntity, Clientbound as C, PlayerInfo, PlayerInfoUpdate, RemoveEntities,
+            },
         };
         use mod_api::{Host, LevelRef};
         with_game(|game| {
@@ -5051,7 +5053,7 @@ pub(super) mod tests {
                 .unwrap();
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             let add_player = |game: &mut crate::game::Game<'_>, id, uuid, x| {
                 game.handle_packet(C::AddEntity(AddEntity {
                     id,
@@ -5066,6 +5068,20 @@ pub(super) mod tests {
                 }))
                 .unwrap();
             };
+            // Vanilla refuses a player entity with no player-info entry, so
+            // the roster entries land before the spawns.
+            game.handle_packet(C::PlayerInfoUpdate(PlayerInfoUpdate {
+                actions: 1,
+                entries: [9, 10, 11]
+                    .into_iter()
+                    .map(|uuid| PlayerInfo {
+                        uuid,
+                        name: Some(format!("Player{uuid}")),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }))
+            .unwrap();
             // 18 stands in the box, 19 far outside it, 20 in it until the server removes it.
             add_player(game, 18, 9, 1.0);
             add_player(game, 19, 10, 40.0);
@@ -5118,7 +5134,7 @@ pub(super) mod tests {
             remote.profile = 42;
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             let level = game.level("minecraft:overworld").unwrap();
             let ids = |host: &dyn Host, level: LevelRef, min, max| {
                 level

@@ -45,7 +45,7 @@ use horizon_client::{
     world::World,
 };
 use horizon_protocol::{
-    entity_data::{Value, serializer},
+    entity_data::{Value, encode_optional_unsigned_int, serializer},
     packets::play::{self, Clientbound as C},
 };
 use horizon_world::block_collision::BlockCollisionRegistry;
@@ -422,8 +422,14 @@ pub(super) fn mob_meta_sync(
     defaults.push((2, serializer::OPTIONAL_COMPONENT, Value::OptText(None)));
     defaults.push((3, serializer::BOOLEAN, Value::Bool(false)));
     // LivingEntity.DATA_LIVING_ENTITY_FLAGS: using an item 1, in the off
-    // hand 2 (a skeleton draws its bow, a witch raises her potion).
-    let using = i8::from(m.extra.using_item > 0) | i8::from(m.extra.using_off_hand) << 1;
+    // hand 2 (a skeleton draws its bow). A drinking witch is the exception:
+    // vanilla never sets these for her drink (her `usingTime` ends her own
+    // drink), so she sends `Witch.DATA_USING_ITEM` instead (`mob_raider_meta`).
+    let using = if horizon_client::mobs::witch::is_drinking(m) {
+        0
+    } else {
+        i8::from(m.extra.using_item > 0) | i8::from(m.extra.using_off_hand) << 1
+    };
     if using != 0 {
         meta.push((8, serializer::BYTE, Value::Byte(using)));
     }
@@ -707,8 +713,9 @@ pub(super) fn mob_meta_sync(
             }
             defaults.push((16, serializer::INT, Value::Int(0)));
         }
-        // AbstractCubeMob.ID_SIZE; SulfurCube then syncs MAX_FUSE (-1 until primed;
-        // clients tick it for the swell / white flash) and FROM_BUCKET (#13721).
+        // AbstractCubeMob.ID_SIZE; SulfurCube then syncs MAX_FUSE (its -1
+        // default until primed or loaded otherwise; clients tick it for the
+        // swell / white flash) and FROM_BUCKET (#13721).
         "minecraft:slime" | "minecraft:magma_cube" | "minecraft:sulfur_cube" => {
             if e.size > 1 {
                 meta.push((18, serializer::INT, Value::Int(e.size)));
@@ -716,7 +723,7 @@ pub(super) fn mob_meta_sync(
             defaults.push((18, serializer::INT, Value::Int(1)));
             if kind == "minecraft:sulfur_cube" {
                 let fuse = horizon_client::mobs::sulfur_cube::fuse(m);
-                if fuse >= 0 {
+                if fuse != -1 {
                     meta.push((19, serializer::INT, Value::Int(fuse)));
                 }
                 defaults.push((19, serializer::INT, Value::Int(-1)));
@@ -918,10 +925,12 @@ pub(super) fn mob_meta_sync(
             defaults.push((18, serializer::ARMADILLO_STATE, Value::Id(0)));
         }
         // Frog.DATA_TONGUE_TARGET_ID (after the variant): the entity id plus
-        // one, 0 for none.
+        // one, 0 for none, in Java's wrapping `int` arithmetic — a high-bit
+        // id keeps its bits (and `u32::MAX`, Java -1, wraps to the none
+        // wire value 0, as vanilla's codec does).
         "minecraft:frog" => {
             if let Some(target) = e.frog.tongue_target {
-                let id = i32::try_from(target).map_or(0, |t| t + 1);
+                let id = encode_optional_unsigned_int(Some(target as i32));
                 meta.push((19, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(id)));
             }
             defaults.push((19, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(0)));
@@ -1057,7 +1066,9 @@ fn mob_effects(m: &Mob) -> impl Iterator<Item = ShownEffect> + '_ {
     })
 }
 
-/// Raider.IS_CELEBRATING: also list false so tracking sends the end of a celebration.
+/// Raider.IS_CELEBRATING (16) and, for a witch, Witch.DATA_USING_ITEM (17,
+/// the entry after it): also list false so tracking sends the end of a
+/// celebration or a drink.
 pub(super) fn mob_raider_meta(
     m: &Mob,
     meta: &mut Vec<(u8, i32, Value)>,
@@ -1069,6 +1080,14 @@ pub(super) fn mob_raider_meta(
             meta.push((16, serializer::BOOLEAN, Value::Bool(true)));
         }
         defaults.push((16, serializer::BOOLEAN, Value::Bool(false)));
+        // A drinking witch raises her potion on this entry alone: her drink
+        // is never a `LivingEntity` item use (the flags at 8 stay 0).
+        if horizon_client::mobs::witch::is_drinking(m) {
+            meta.push((17, serializer::BOOLEAN, Value::Bool(true)));
+        }
+        if m.species() == Species::Witch {
+            defaults.push((17, serializer::BOOLEAN, Value::Bool(false)));
+        }
     }
 }
 
@@ -1594,7 +1613,12 @@ impl Game<'_> {
                 .and_then(|host| host.owner.as_ref())
                 .is_some_and(|o| o.uuid == guest.uuid)
             {
-                playerdata::save_owner(guest, &mut self.level, &self.world_root)
+                playerdata::save_owner_live(
+                    guest,
+                    &mut self.level,
+                    &self.world_root,
+                    Some(&self.player_state.attachments),
+                )
             } else {
                 self.player_autosaves
                     .save_after_disk(guest, &self.world_root, census.is_some())
@@ -6743,7 +6767,8 @@ mod merchant_restock_tests {
     #[test]
     #[ignore = "daily"]
     fn restock_refreshes_the_open_guest_menu_and_survives_close() {
-        let mut game = super::super::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = super::super::native_machines::tests::server_game(&mut resources);
         game.build_registries();
         game.set_allow_commands(true);
         let rx = super::world_spawn_sync_tests::host_for(&mut game);

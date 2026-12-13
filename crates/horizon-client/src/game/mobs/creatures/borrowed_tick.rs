@@ -66,6 +66,7 @@ pub(super) struct BorrowedMobTick<'a> {
     pub(super) snapshot: &'a mut Vec<Seen>,
     pub(super) passenger_objects: &'a [Seen],
     pub(super) blocked: &'a std::collections::HashSet<u32>,
+    pub(super) lazy_passengers: &'a std::collections::HashSet<u32>,
     pub(super) events: &'a mut Vec<MobEvent>,
     pub(super) pushes: &'a mut horizon_client::mobs::PendingPushes,
     pub(super) dead: &'a mut Vec<Mob>,
@@ -97,6 +98,7 @@ impl Game<'_> {
     ) {
         let passenger_objects = state.passenger_objects;
         let mut blocked = std::borrow::Cow::Borrowed(state.blocked);
+        let lazy_passengers = state.lazy_passengers;
         let mut mobs = state.mobs.take_owned_pass();
         let mut snapshot = std::mem::take(state.snapshot);
         let mut events = std::mem::take(state.events);
@@ -265,6 +267,7 @@ impl Game<'_> {
                         && !retried
                         && pre_done_for != Some(m.id)
                         && !round.canceled(m.id)
+                        && !lazy_passengers.contains(&m.id)
                         && base.world.loaded(bx, bz)
                         && ticking(bx, bz)
                     {
@@ -274,6 +277,7 @@ impl Game<'_> {
                     let post_each = each_mob.then(|| (m.id, m.kind.clone()));
                     if !resuming
                         && !retried
+                        && !lazy_passengers.contains(&m.id)
                         && m.species() == horizon_client::mobs::Species::Mannequin
                         && m.extra.static_env_stamp
                             == Some((
@@ -376,6 +380,14 @@ impl Game<'_> {
                     // (PersistentEntitySectionManager.startTicking/stopTicking).
                     // Keep this guard before both checkDespawn and its native event (#16749).
                     if !resuming && !ticking(bx, bz) {
+                        keep[slot] = true;
+                        cursor += 1;
+                        continue;
+                    }
+                    // `ServerLevel.tickPassenger`: a mounted mob whose vehicle
+                    // chain does not tick this tick is not ticked on its own,
+                    // even in a ticking chunk of its own.
+                    if !resuming && lazy_passengers.contains(&m.id) {
                         keep[slot] = true;
                         cursor += 1;
                         continue;
@@ -506,9 +518,33 @@ impl Game<'_> {
                     // A listener can redirect to any real player in this level. Keep
                     // immutable views for this tick so changing selection never
                     // invalidates a view a goal already borrowed. No allocation is
-                    // made when nobody listens for target changes.
+                    // made when nobody listens for target changes — except for a
+                    // tame pet in a level with several players: its owner-defence
+                    // goals resolve the owner and the hurt player by UUID among
+                    // every player (and switch the selection to the victim), which
+                    // the one lent view cannot answer when they are not the
+                    // selected player.
+                    let tame_pet = m.extra.tame
+                        && matches!(m.species(), Species::Wolf | Species::Cat | Species::Parrot);
+                    let several_players = || {
+                        let mut count = usize::from(active_identity.is_some());
+                        if seen_guest.is_some() && base.player_identity.is_some() {
+                            count += 1;
+                        }
+                        if count < 2 {
+                            count += guests
+                                .iter()
+                                .enumerate()
+                                .filter(|(index, _)| Some(*index) != lent)
+                                .filter(|(_, (conn, _))| self.guest_identity(*conn).is_some())
+                                .count();
+                        }
+                        count > 1
+                    };
                     let selection =
-                        if mod_api::__private::listened(mod_api::HookId::LivingChangeTarget) {
+                        if mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)
+                            || (tame_pet && several_players())
+                        {
                             use horizon_client::mobs::player_selection::{
                                 PlayerSelection, TickPlayer,
                             };

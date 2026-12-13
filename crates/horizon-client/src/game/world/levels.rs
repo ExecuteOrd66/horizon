@@ -1893,6 +1893,11 @@ impl Game<'_> {
             self.entity_attachments.remove(id);
         }
         self.enter_level(back)?;
+        // The level leaves memory after its save: its failed entity reads are
+        // forgotten with it, not carried into a later open of the level.
+        if let Some(parked) = self.levels.parked.get(&dim) {
+            parked.save.clear_failed_entity_reads();
+        }
         self.levels.parked.remove(&dim);
         if let Some(census) = census {
             self.publish_provenance_census(horizon_core::provenance::Pass::Unload, &census);
@@ -1969,6 +1974,18 @@ impl Game<'_> {
     pub(super) fn native_levels_closing(&mut self) {
         for dim in Dim::all() {
             self.native_level_closed(dim);
+        }
+    }
+
+    /// Forget every level's failed entity reads. Only once no save can
+    /// follow: a closing that precedes the final save (a failed or crashing
+    /// stop saves afterwards, in `finish_server_save`) must keep its marks
+    /// until that save has skipped the unread records, so this is not part
+    /// of `native_levels_closing`.
+    pub(in crate::game) fn clear_failed_entity_reads(&mut self) {
+        self.save.clear_failed_entity_reads();
+        for parked in self.levels.parked.values() {
+            parked.save.clear_failed_entity_reads();
         }
     }
 
@@ -2159,40 +2176,15 @@ mod tests {
 
     /// A game on the prepared resources in `HORIZON_TEST_RESOURCES`, with no
     /// world opened and commands allowed.
-    fn prepared_game() -> Game<'static> {
-        use crate::game::{Audio, Options, Progress, Settings, load_resources};
+    fn prepared_game<'a>(
+        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+    ) -> Game<'a> {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        // The game keeps its resources for the whole test.
-        let resources: &'static _ = Box::leak(Box::new(loaded.resources));
-        let mut game = Game::new(
+        let mut game = crate::game::game_tests::tests::loaded_game(
             resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+            root.clone(),
+            crate::game::execution_role::ExecutionRole::IntegratedServer,
+        );
         game.build_registries();
         game.set_allow_commands(true);
         game
@@ -2225,7 +2217,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn worldborder_add_extends_a_change_in_flight() {
-        let mut game = prepared_game();
+        let mut resources = None;
+        let mut game = prepared_game(&mut resources);
         assert!(game.run_command("worldborder set 100 1000"));
         assert_eq!(game.border.remaining_ticks(), 1000);
         // Part way through the change, where the size is between its ends.
@@ -2335,7 +2328,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn each_level_keeps_its_own_world_border() {
-        let mut game = prepared_game();
+        let mut resources = None;
+        let mut game = prepared_game(&mut resources);
         assert!(game.run_command("worldborder set 1000"));
         assert!(game.run_command("execute in minecraft:the_nether run worldborder set 100"));
         assert_eq!(game.dim, Dim::Overworld);
@@ -2386,7 +2380,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_level_keeps_its_portal_palettes_while_another_ticks() {
-        let mut game = prepared_game();
+        let mut resources = None;
+        let mut game = prepared_game(&mut resources);
         let columns = |game: &mut Game| {
             for x in 0..4 {
                 for z in 0..4 {
@@ -2423,7 +2418,8 @@ mod tests {
     #[ignore = "daily"]
     fn a_reload_clears_the_rest_keys_of_stands_in_a_parked_level() {
         use horizon_client::entities::{ArmorStand, StandRestKey};
-        let mut game = prepared_game();
+        let mut resources = None;
+        let mut game = prepared_game(&mut resources);
         game.enter_level(Dim::Nether).unwrap();
         let mut stand = ArmorStand::new(1, horizon_core::geometry::Vec3::ZERO, 0.0);
         stand.rest = Some(StandRestKey {

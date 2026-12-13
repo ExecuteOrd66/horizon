@@ -416,6 +416,9 @@ pub(super) fn with_raw(mut modelled: Tag, raw: Option<&Tag>) -> Tag {
     let on_ground = entity_nbt::flag(&modelled, "OnGround");
     let no_gravity = entity_nbt::flag(&modelled, "NoGravity");
     entity_nbt::write_saved_flags(&mut modelled, on_ground, no_gravity);
+    // The overlay above restores the loaded compound's legacy keys; a 26.3
+    // save carries only the current fields (see `strip_legacy_entity_keys`).
+    entity_nbt::strip_legacy_entity_keys(&mut modelled);
     modelled
 }
 
@@ -2370,7 +2373,7 @@ impl Game<'_> {
     }
 
     /// A loaded projectile's `Owner`: living hit credit and vehicle collision identity.
-    fn claim_owner(&self, p: &mut horizon_client::projectiles::Projectile) {
+    pub(in crate::game) fn claim_owner(&self, p: &mut horizon_client::projectiles::Projectile) {
         let Some(uuid) = p.owner_uuid else {
             return;
         };
@@ -2581,8 +2584,9 @@ impl Game<'_> {
         let (id, at) = (self.rockets[i].id, self.rockets[i].position);
         keys.contains(&chunk_of(at)).then(|| {
             let uuid = self.uuid_for(id);
-            let tag =
+            let mut tag =
                 self.rockets[i].to_nbt(uuid, self.level.player_uuid, self.persist.raw.get(&id));
+            self.save_portal_cooldown(id, &mut tag);
             (chunk_of(at), tag)
         })
     }
@@ -2594,7 +2598,8 @@ impl Game<'_> {
         let (id, at) = (self.tridents[i].id, self.tridents[i].position);
         keys.contains(&chunk_of(at)).then(|| {
             let (uuid, reg) = (self.uuid_for(id), self.pack.assets.registry);
-            let tag = self.tridents[i].to_nbt(uuid, reg, self.persist.raw.get(&id));
+            let mut tag = self.tridents[i].to_nbt(uuid, reg, self.persist.raw.get(&id));
+            self.save_portal_cooldown(id, &mut tag);
             (chunk_of(at), tag)
         })
     }
