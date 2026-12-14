@@ -1642,14 +1642,16 @@ mod tests {
         for sec in 0..bench::BENCH_SECTIONS {
             let q = bench::section_quad_count(sec);
             assert!(
-                q > 0 && q % 64 == 0,
+                q > 0 && q.is_multiple_of(64),
                 "section {sec} quads {q} must be a 64-quad multiple"
             );
             total_quads += q;
             min_q = min_q.min(q);
             max_q = max_q.max(q);
         }
-        assert!(bench::BENCH_SECTIONS >= 128);
+        const {
+            assert!(bench::BENCH_SECTIONS >= 128);
+        }
         assert!(min_q < max_q, "fixture must span sparse and dense sections");
         assert!(total_quads >= 200_000, "fixture must exercise far-RD scale");
         assert_eq!(bench::median_u64(&mut []), None);
