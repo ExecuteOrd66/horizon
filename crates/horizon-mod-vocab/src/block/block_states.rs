@@ -150,6 +150,13 @@ impl BlockStates<'_> {
     pub fn map_color(&self, state: BlockState) -> Option<u8> {
         self.backend?.block_state_map_color(state)
     }
+    /// `MapColor.getColorFromPackedId`: decode a packed map pixel (upper 6 bits palette ID,
+    /// lower 2 bits shade) to shaded RGBA bytes, matching vanilla map rendering. Palette ID 0
+    /// (`MapColor.NONE`) and undefined IDs decode to `[0, 0, 0, 0]`. None for a host without
+    /// a game.
+    pub fn map_color_rgba(&self, packed: u8) -> Option<[u8; 4]> {
+        self.backend?.block_state_map_color_rgba(packed)
+    }
     /// The block's property names and legal serialized values. None without resolved tables.
     pub fn definition(&self, block: crate::BlockKey) -> Option<Vec<StateProperty>> {
         self.backend?.block_state_definition(block)
@@ -184,6 +191,18 @@ impl BlockStates<'_> {
     /// None as for `replaceable`.
     pub fn friction(&self, state: BlockState) -> Option<f32> {
         self.backend?.block_state_friction(state)
+    }
+    /// `Block.getSpeedFactor()`: the horizontal movement multiplier of `state`'s block
+    /// (1.0 for most, 0.4 for soul sand and honey). Reads the block's declared movement
+    /// table without asking `block_speed_factor` parts. None as for `replaceable`.
+    pub fn speed_factor(&self, state: BlockState) -> Option<f32> {
+        self.backend?.block_state_speed_factor(state)
+    }
+    /// `Block.getJumpFactor()`: the jump impulse multiplier of `state`'s block (1.0 for
+    /// most, 0.5 for honey). Reads the block's declared movement table without asking
+    /// `block_jump_factor` parts. None as for `replaceable`.
+    pub fn jump_factor(&self, state: BlockState) -> Option<f32> {
+        self.backend?.block_state_jump_factor(state)
     }
     /// `BlockState.isSolidRender()`: an opaque full cube that hides the faces beside it (stone
     /// yes, glass no). None as for `replaceable`.
@@ -253,9 +272,12 @@ mod tests {
         assert_eq!(facts.sound(state), None);
         assert_eq!(facts.has_block_entity(state), None);
         assert_eq!(facts.map_color(state), None);
+        assert_eq!(facts.map_color_rgba(4), None);
         assert_eq!(facts.states_of(crate::BlockKey(0)), None);
         assert_eq!(facts.light_emission(state), None);
         assert_eq!(facts.friction(state), None);
+        assert_eq!(facts.speed_factor(state), None);
+        assert_eq!(facts.jump_factor(state), None);
         assert_eq!(facts.is_solid_render(state), None);
         assert_eq!(facts.is_fire(state), None);
         assert_eq!(facts.is_redstone_conductor(state), None);

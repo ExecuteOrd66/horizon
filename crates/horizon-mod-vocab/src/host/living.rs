@@ -296,6 +296,15 @@ pub trait LivingBackend {
     /// is stale.
     #[access(WorldOnly)]
     fn living_bed_orientation(&self, living: LivingRef) -> Option<Direction>;
+    /// Side: server.
+    /// The player this living entity is, as a [`PlayerRef`] (carrying its UUID),
+    /// or `None` when the entity is not an online player, is a fake player,
+    /// the handle is stale, or on a client. Resolves through the same server
+    /// player lookup as `host.player(uuid)`, and works under a read-only
+    /// [`Host`], so listeners such as `living_visibility` can identify the
+    /// player behind a living entity without a writable host.
+    #[access(WorldOnly)]
+    fn living_player(&self, living: LivingRef) -> Option<PlayerRef>;
 }
 /// The handles' client reads of the `living` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -373,6 +382,15 @@ pub trait LivingBackendMut {
     /// dragon, a stale handle or a client.
     #[access(WorldOnly)]
     fn living_remove_all_effects(&mut self, living: LivingRef) -> bool;
+    /// Side: server.
+    /// `LivingEntity.startFallFlying`: sets the raw glide flag on the player in
+    /// place, a guest or a mob, without running `Player.tryToStartFallFlying`
+    /// eligibility checks (glider item, ground, flight, levitation, fluid or
+    /// vehicle). The caller owns those checks; watching players learn the
+    /// change with the entity's next flag sync. True for a player, a guest or
+    /// a mob; false for an armor stand, the dragon, a stale handle or a client.
+    #[access(WorldOnly)]
+    fn living_start_gliding(&mut self, living: LivingRef) -> bool;
     /// Side: server.
     /// `LivingEntity.stopFallFlying`: clears the glide flag, so the glide's
     /// wear and sound stop and the next fall is a fall. The players around

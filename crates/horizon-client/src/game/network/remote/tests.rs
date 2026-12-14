@@ -221,10 +221,7 @@ fn a_vetoed_container_close_keeps_a_mod_screens_menu_reads_but_refuses_submits()
                 .lock()
                 .unwrap()
                 .push(event.current.title.map(|title| title.plain()));
-            self.armed
-                .lock()
-                .unwrap()
-                .then_some(ScreenOpening::Cancel)
+            self.armed.lock().unwrap().then_some(ScreenOpening::Cancel)
         }
     }
 
@@ -2269,6 +2266,99 @@ fn client_menu_close_and_button_click_reach_the_server() {
         };
         assert_eq!(close.container, 5);
         assert!(sent(&mut reader).is_none());
+    });
+}
+
+/// `MenuRef::destroy_carried` clears only the creative screen's locally owned
+/// carried cursor stack and drag state without sending packets, refusing
+/// non-creative, server-owned, non-client and stale menus with `None`.
+#[test]
+#[ignore = "daily"]
+fn client_menu_destroy_carried_only_clears_creative_cursor() {
+    use super::super::{
+        Screen, execution_role::ExecutionRole, native_entity_refs::tests::with_game,
+    };
+    use horizon_client::items::ItemStack;
+    use horizon_core::nbt::Tag;
+    use horizon_protocol::packets::play::{self, Clientbound as C};
+
+    with_game(|game| {
+        let (mut reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_millis(20)))
+            .unwrap();
+        let drain_packets = |reader: &mut horizon_protocol::connection::ConnReader| {
+            let mut count = 0usize;
+            while reader.recv().is_ok() {
+                count += 1;
+            }
+            count
+        };
+        let _ = drain_packets(&mut reader);
+
+        let inventory = game
+            .local_player()
+            .and_then(|player| game.player_container_menu(player))
+            .unwrap();
+
+        // Non-creative screens (Playing and survival Inventory) refuse without touching carried.
+        game.carried = Some(ItemStack::new("minecraft:stone", 16));
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(inventory.destroy_carried(game), None);
+        assert_eq!(game.carried.as_ref().map(|s| s.count), Some(16));
+
+        game.screen = Screen::Inventory;
+        assert_eq!(inventory.destroy_carried(game), None);
+        assert_eq!(game.carried.as_ref().map(|s| s.count), Some(16));
+
+        // Creative inventory screen: destroys local carried stack and resets drag state, no packets.
+        game.screen = Screen::Creative;
+        game.inv_drag = Some((0, vec![0]));
+        assert_eq!(inventory.destroy_carried(game), Some(true));
+        assert_eq!(inventory.carried(game), Some(None));
+        assert!(game.carried.is_none());
+        assert!(game.inv_drag.is_none());
+        assert_eq!(drain_packets(&mut reader), 0);
+
+        // Calling again when cursor is already empty returns Some(false) and sends nothing.
+        assert_eq!(inventory.destroy_carried(game), Some(false));
+        assert!(game.carried.is_none());
+        assert_eq!(drain_packets(&mut reader), 0);
+
+        // Non-client execution role refuses even while on the creative screen.
+        game.carried = Some(ItemStack::new("minecraft:dirt", 4));
+        game.options.execution_role = ExecutionRole::IntegratedServer;
+        assert_eq!(inventory.destroy_carried(game), None);
+        assert_eq!(game.carried.as_ref().map(|s| s.count), Some(4));
+        game.options.execution_role = ExecutionRole::Client;
+
+        // Server-owned container menu (and stale inventory handle) both refuse with None.
+        let loom = game
+            .remote
+            .as_ref()
+            .unwrap()
+            .builtin
+            .get("minecraft:menu")
+            .unwrap()
+            .id("minecraft:loom")
+            .unwrap();
+        game.handle_packet(C::OpenScreen(play::OpenScreen {
+            container: 5,
+            menu: loom,
+            title: Tag::String("Loom".into()),
+        }))
+        .unwrap();
+        let menu = game
+            .local_player()
+            .and_then(|player| game.player_container_menu(player))
+            .unwrap();
+        assert_eq!(game.screen, Screen::Inventory);
+        game.carried = Some(ItemStack::new("minecraft:diamond", 2));
+        assert_eq!(menu.destroy_carried(game), None);
+        assert_eq!(inventory.destroy_carried(game), None);
+        assert_eq!(game.carried.as_ref().map(|s| s.count), Some(2));
+        assert_eq!(drain_packets(&mut reader), 0);
     });
 }
 
@@ -5588,6 +5678,7 @@ fn a_predicted_throw_from_a_slot_swings_the_hand() {
         can_equip: None,
         known_recipes: None,
         slot_rules: None,
+        item_names: None,
     };
     let mut menu = Menu::new(Kind::Inventory);
     let cobblestone = ItemStack {
@@ -6362,10 +6453,27 @@ fn open_screen_replacement_clears_station_and_separates_container_state_ids() {
         let r = game.remote.as_ref().unwrap();
         assert_eq!(r.inventory_state_id, 42);
         assert_eq!(r.menu_state_id, 7);
+        let open_menu = game.screen_menu().expect("open chest menu handle");
+        assert_eq!(open_menu.state_id(game), Some(7));
+        game.handle_packet(C::ContainerSetSlot(play::ContainerSetSlot {
+            container: 2,
+            state: 9,
+            slot: 0,
+            item: None,
+        }))
+        .unwrap();
+        assert_eq!(open_menu.state_id(game), Some(9));
 
-        // 3. After closing container 2, throwing/clicking in inventory uses inventory_state_id (42).
+        // 3. After closing container 2, the old handle returns None, the inventory handle reads
+        //    inventory_state_id (42), and throwing/clicking in inventory uses inventory_state_id (42).
         game.handle_packet(C::ContainerClose(play::ContainerClose { container: 2 }))
             .unwrap();
+        assert_eq!(open_menu.state_id(game), None);
+        let inv_menu = game
+            .local_player()
+            .and_then(|p| p.container_menu(game))
+            .expect("inventory menu handle");
+        assert_eq!(inv_menu.state_id(game), Some(42));
         game.throw_click(false, Input::Throw);
         let mut got_click = false;
         for _ in 0..8 {
@@ -6379,7 +6487,10 @@ fn open_screen_replacement_clears_station_and_separates_container_state_ids() {
                 break;
             }
         }
-        assert!(got_click, "expected ContainerClick with inventory state_id 42");
+        assert!(
+            got_click,
+            "expected ContainerClick with inventory state_id 42"
+        );
     });
 }
 

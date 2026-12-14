@@ -83,6 +83,8 @@ horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::slot  
 horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::table  #16831
 horizon_client::game::tnt::Game<'_>::prime_tnt_event_checked  #21954
 horizon_client::entry::horizon_look  #15407
+horizon_client_render::sprites::Sprites::decode_file  kind=method  #20091
+horizon_client_render::sprites::Sprites::decode_file_data  kind=method  #20091
 horizon_client_render::mesher::mod_geometry::Renderer  kind=struct  #19713
 horizon_client::game::native_hooks::Game<'_>::screen_menu  kind=method  #20038
 horizon_client::game::pad::Pads::player_replaced  #21747
@@ -225,5 +227,6 @@ horizon_client::game::remote_camera::CameraEntities<'_>::holds  #23269
 horizon_client::game::lightning::Game<'_>::tick_thunder  #11375
 horizon_client::game::campfire::Game<'_>::campfire_result_enabled  kind=method  #23371
 horizon_client_render::gfx::MeshFacts<'_>::translucent  kind=field  #20493
+horizon_client::game::pick_entity::Game<'_>::entity_pick_result  #22774
 horizon_client::game::recipe_book::CHECK_REFRESHES  #22539
 horizon_client::game::recipe_book::CheckAnswer::refreshes  kind=field  #22539

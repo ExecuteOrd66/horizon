@@ -129,6 +129,11 @@ exposes. Ports to consoles and handhelds need them, and other projects can build
     keys (today `game/pad.rs` calls `gamepad::move_vector` and `Game::look_turn` itself).
   - **Menu focus.** Screens say which widget has focus and take "move focus" and "press" (today the pad's
     cursor drives vanilla's screens through mouse events).
+  - **Glyphs.** Engine widgets, `hud_kit` hints, the settings shell and the on-screen keyboard ask a
+    registered provider (`pad_glyph::GlyphProvider`, through `horizon_hooks::glyphs`) which glyph shows
+    an action and where its picture comes from; with none registered they draw the printed label on a
+    dark key, as a keyboard label shows. Horizon's own provider is registered at startup today and
+    moves to the platform crate with the rest of the controllers.
 
   The last two become a registered input source, a trait in the engine that the platform's pad code implements,
   in M6. Until then the pad code stays in its own modules, so that move is a pure file move.
@@ -470,6 +475,28 @@ pub trait Layer: Sync {
   reads the engine's.
 - Sprites, items and the player's state come with their platform API (M6). They are not in this first
   version.
+
+### Title screen buttons (`horizon_platform::title`)
+
+Full-width buttons a crate above the engine adds to the main title screen below Minecraft Realms, without the
+engine naming the feature itself (the mod host registers the Mods entry here).
+
+```rust
+#[non_exhaustive]
+pub struct Title { pub mods: usize }
+#[non_exhaustive]
+pub enum Opens { Mods }
+pub trait Button: Sync {
+    fn label(&self) -> &'static str;               // translation key
+    fn shown(&self, title: &Title) -> bool { true }
+    fn opens(&self) -> Opens;
+}
+pub fn register(button: &'static dyn Button) -> Result<(), TooLate>;
+```
+
+- Each shown registered button takes a full-width row below Minecraft Realms; the icon row, Options... and Quit
+  Game move down a row per shown button and lift on short screens so they stay clear of the copyright line.
+- With no button shown, the title screen keeps vanilla's exact layout.
 
 ### Look (`horizon_platform::look`)
 

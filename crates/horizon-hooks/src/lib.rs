@@ -15,10 +15,12 @@
 //! The platform registries (docs/layers.md, "Platform registries") have the same shape:
 //! [`settings`] for the settings each crate keeps in its own lines, [`pages`] for its settings
 //! pages, [`hud`] for what it draws on the HUD, [`lang`] for the lang files with its text,
-//! [`input`] for the factory of the game's input source.
+//! [`input`] for the factory of the game's input source, [`glyphs`] for the provider of its
+//! controller glyphs.
 #![forbid(unsafe_code)]
 
 pub mod actions;
+pub mod glyphs;
 pub mod hud;
 pub mod input;
 pub mod lang;
@@ -28,6 +30,7 @@ pub mod perf;
 pub mod players;
 mod registry;
 pub mod settings;
+pub mod title;
 pub mod tunnel;
 
 use registry::Registry;
@@ -273,6 +276,7 @@ pub mod engine {
         crate::pages::engine::all();
         crate::hud::engine::all();
         crate::lang::all();
+        crate::title::engine::all();
     }
 
     /// [`Hooks::started`].

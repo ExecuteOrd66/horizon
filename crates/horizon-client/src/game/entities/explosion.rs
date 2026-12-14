@@ -1580,6 +1580,7 @@ impl Game<'_> {
                         }
                     }
                     // `VehicleEntity.hurtServer`: damage * 10, broken past 40.
+                    // The damage event's source is the blast's cause.
                     EntityHandle::Boat(i) => {
                         let kind = self.boats[i].entity_type();
                         if !blocked_damage!(entity as i32, &kind) {
@@ -2210,7 +2211,10 @@ impl Game<'_> {
         // player (a primed TNT's owner, not a mob's): ores, sculk and spawners
         // sample their experience then, and pop it while blocks drop.
         if drops && self.combat.blast_owner_player {
-            let xp = horizon_world::level::removal::break_experience(&mut self.world.random, &name)
+            let xp = horizon_world::level::removal::break_experience(
+                &mut self.world.random,
+                self.res.core.facts.experience(&name),
+            )
                 .unwrap_or(0);
             if xp > 0
                 && self

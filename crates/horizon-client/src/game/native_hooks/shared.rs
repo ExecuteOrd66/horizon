@@ -887,9 +887,10 @@ impl Game<'_> {
         // joined first): its social properties apply from here too, not only
         // while a title exists to poll them.
         crate::title::apply_fetched_account_properties();
+        let held = self.toasts_held();
         let pending = self.title.as_mut().and_then(|title| {
             title.poll_backup();
-            title.take_pending_toast()
+            (!held).then(|| title.take_pending_toast()).flatten()
         });
         if let Some(toast) = pending.and_then(|toast| self.add_system_toast(toast))
             && let Some(title) = self.title.as_mut()
@@ -2018,6 +2019,44 @@ impl GameLevel<'_> {
     /// authoritative server, for a position that is not loaded or outside the
     /// build height, an invalid state, or an unchanged state. Never loads a
     /// chunk.
+    /// `LevelWriteHost::update_neighbors`: the neighbour updates of a block change at `pos`
+    /// (`Level.updateNeighborsAt` and its kin), run inside this write. False, with nothing
+    /// done, off an authoritative level, unloaded, or for a `source` that is no block state.
+    pub(super) fn write_update_neighbors(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        source: BlockStateId,
+        update: horizon_core::neighbour_update::NeighbourUpdate,
+    ) -> bool {
+        if !self.native_authoritative
+            || !self.world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.registry.state(source).is_none()
+        {
+            return false;
+        }
+        let b = self.behaviours;
+        b.neighbour_update(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source), update);
+        true
+    }
+    /// `LevelWriteHost::neighbor_changed`: `Level.neighborChanged` at `pos` for `source`'s
+    /// block beside it, inside this write. False as for `write_update_neighbors`.
+    pub(super) fn write_neighbor_changed(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        source: BlockStateId,
+    ) -> bool {
+        if !self.native_authoritative
+            || !self.world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.registry.state(source).is_none()
+        {
+            return false;
+        }
+        let b = self.behaviours;
+        b.neighbor_changed_at(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source));
+        true
+    }
     pub(super) fn native_set_block(
         &mut self,
         ticks: &mut Ticks,
@@ -3555,6 +3594,12 @@ impl Game<'_> {
                     value,
                     category: mod_api::__private::setting_category(mod_id, &spec.key)
                         .map(str::to_owned),
+                    show_when: mod_api::__private::setting_visibility(mod_id, &spec.key).map(
+                        |(when_key, value)| NativeSettingVisibility {
+                            key: when_key.to_owned(),
+                            value,
+                        },
+                    ),
                 }
             })
             .collect()

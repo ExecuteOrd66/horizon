@@ -157,6 +157,12 @@ pub trait BlockStatesBackend {
     #[access(Metadata)]
     fn block_state_map_color(&self, state: BlockState) -> Option<u8>;
     /// Side: both.
+    /// `MapColor.getColorFromPackedId`: decode a packed map pixel (upper 6 bits palette ID,
+    /// lower 2 bits shade) to shaded RGBA bytes, matching vanilla map texture rendering.
+    /// Palette ID 0 (`MapColor.NONE`) and undefined IDs decode to `[0, 0, 0, 0]`.
+    #[access(Metadata)]
+    fn block_state_map_color_rgba(&self, packed: u8) -> Option<[u8; 4]>;
+    /// Side: both.
     /// The states of `block` (`StateDefinition.getPossibleStates`) in immutable local ordinal
     /// order, independent of world numeric IDs. None for unavailable metadata or an unknown block.
     #[access(Metadata)]
@@ -212,6 +218,18 @@ pub trait BlockStatesBackend {
     /// 0.989, slime 0.8. None for an unknown state.
     #[access(Metadata)]
     fn block_state_friction(&self, state: BlockState) -> Option<f32>;
+    /// Side: both.
+    /// `Block.getSpeedFactor()`: the horizontal movement multiplier of the state's block
+    /// (1.0 for most, 0.4 for soul sand and honey). Reads the block's declared movement
+    /// table without asking `block_speed_factor` parts. None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_speed_factor(&self, state: BlockState) -> Option<f32>;
+    /// Side: both.
+    /// `Block.getJumpFactor()`: the jump impulse multiplier of the state's block (1.0 for
+    /// most, 0.5 for honey). Reads the block's declared movement table without asking
+    /// `block_jump_factor` parts. None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_jump_factor(&self, state: BlockState) -> Option<f32>;
     /// Side: both.
     /// `BlockState.isSolidRender()`: an opaque full cube that hides the faces beside it (stone
     /// yes; glass, leaves and single slabs no). None for an unknown state.

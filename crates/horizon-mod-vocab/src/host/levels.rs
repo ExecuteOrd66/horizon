@@ -367,6 +367,15 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn level_all_entities(&self, level: LevelRef) -> Option<Vec<EntityRef>>;
     /// Side: server.
+    /// Finds a loaded entity by UUID in this server level (`ServerLevel.getEntity(UUID)`).
+    /// Returns `None` on a remote client, for a stale handle or a parked level, for unloaded
+    /// entities, entities in another level, and dragon parts. It also returns `None` for
+    /// entities held out of lookup, taken from their resident storage, unavailable under a
+    /// scoped item loan, queued for removal, or vehicles undergoing destruction.
+    /// The lookup leaves entity and level state alone.
+    #[access(WorldOnly)]
+    fn level_entity_by_uuid(&self, level: LevelRef, uuid: EntityUuid) -> Option<EntityRef>;
+    /// Side: server.
     /// Every dropped item entity of the level with its complete stack, in the order
     /// `level_all_entities` walks (`Level.getEntitiesOfClass(ItemEntity.class, ...)` over
     /// the whole level, without a box). An item held out while it ticks is left out, and a
@@ -594,6 +603,26 @@ pub trait LevelsBackend {
         face: BlockFace,
         support: SupportType,
     ) -> Option<bool>;
+    /// Side: both.
+    /// `FireBlock.getIgniteOdds` and `getBurnOdds` (NeoForge's
+    /// `IBlockExtension.getFireSpreadSpeed` and `getFlammability`) of `state` at `pos`,
+    /// asked from its side `face`: the `(ignite, burn)` pair the game uses for fire
+    /// spread, burning out and fire placement. Resolved through the same priority chain
+    /// as fire: the block's `fire_odds` parts on an authoritative server, then the
+    /// world's `neoforge:flammable` data map, then vanilla's table; a waterlogged state
+    /// is `(0, 0)`. On a client, predicts from the loaded level without asking
+    /// server-side parts.
+    /// Returns [`LevelReadError::Stale`] for a gone or reopened level, and
+    /// [`LevelReadError::Unavailable`] for an unknown state, an unloaded or
+    /// out-of-height position, a nested query, or a client before login.
+    #[access(WorldOnly)]
+    fn level_fire_odds(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+        face: Direction,
+    ) -> Result<(i32, i32), LevelReadError>;
     /// Side: server.
     /// How strongly the block at `pos` powers the block on its `direction` side, power it
     /// conducts included (`SignalGetter.getSignal(pos, direction)`, as a block reads its
@@ -650,6 +679,22 @@ pub trait LevelsBackend {
     /// The world's seed (`WorldOptions.seed`), as `/seed` shows it.
     #[access(WorldOnly)]
     fn level_seed(&self, level: LevelRef) -> Option<i64>;
+    /// Side: server.
+    /// The chunk generator that built this level, named as `BuiltInRegistries.CHUNK_GENERATOR`
+    /// names its codec: `minecraft:noise`, `minecraft:flat`, `minecraft:debug`, or the id a mod
+    /// registered its generator under.
+    ///
+    /// Matches what the server actually built the level with, following loader precedence:
+    /// a runtime level of layers or air (`RuntimeGenerator::Flat` or `RuntimeGenerator::Void`)
+    /// and a superflat overworld or flat stem report `minecraft:flat`; a saved Debug overworld
+    /// reports `minecraft:debug` even under a data pack's noise stem; a level built by a
+    /// registered mod generator (from a stem or `replace_level_generator`) reports that
+    /// generator's registered id; other vanilla levels report `minecraft:noise`.
+    ///
+    /// Reads active and parked server levels without loading chunks. `None` for a stale handle,
+    /// before a level's generator is recorded, or on a client.
+    #[access(WorldOnly)]
+    fn level_generator_type(&self, level: LevelRef) -> Option<Identifier>;
     /// Side: server.
     /// The difficulty (`Level.getDifficulty`): `peaceful`, `easy`, `normal`
     /// or `hard`, as `/difficulty` names it.
@@ -777,6 +822,12 @@ pub trait LevelsBackend {
     /// a map id nothing ever made.
     #[access(WorldOnly)]
     fn level_map_data(&self, level: LevelRef, id: i32) -> Option<MapState>;
+    /// Side: both.
+    /// Reads the per-map mod data entry stored under `key` on map `id`. On the server this reads
+    /// from memory or `data/minecraft/maps/<id>.dat`; on a client it reads the synced copy for a
+    /// map the client holds or sees framed. None for a missing map, missing key, or stale handle.
+    #[access(WorldOnly)]
+    fn level_map_custom_data(&self, level: LevelRef, id: i32, key: &str) -> Option<Compound>;
     /// Side: server.
     /// `BlockAndTintGetter.canSeeSky`: the sky light at `pos` is full (15), so nothing above
     /// blocks it. None as for `brightness`.
@@ -928,6 +979,14 @@ pub trait LevelsBackend {
         chunk: [i32; 2],
         seed: Option<i64>,
     ) -> Result<Vec<GeneratedSection>, GenerateRefusal>;
+    /// Side: server.
+    /// Snapshot of the End's dragon fight (`EnderDragonFight`): whether the fight is won,
+    /// whether a dragon was killed before, the active respawn stage, and the alive spike
+    /// crystal count. Works whether or not the dragon is alive, and while the End is parked.
+    /// None for a stale handle, a client, a level other than the End, or before the fight's
+    /// first tick.
+    #[access(WorldOnly)]
+    fn level_dragon_fight(&self, level: LevelRef) -> Option<DragonFightState>;
 }
 /// The handles' writes of the `levels` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -1245,6 +1304,18 @@ pub trait LevelsBackendMut {
     /// handle, a client and a map id nothing made.
     #[access(WorldOnly)]
     fn level_set_map_locked(&mut self, level: LevelRef, id: i32, locked: bool) -> bool;
+    /// Side: server.
+    /// Writes or removes (`None`) a per-map mod data compound under `key` on map `id`. The
+    /// entry is persisted in `data/minecraft/maps/<id>.dat` and synced to every player holding or
+    /// framing the map. False for an empty key, a stale handle, a client, or a map id nothing made.
+    #[access(WorldOnly)]
+    fn level_set_map_custom_data(
+        &mut self,
+        level: LevelRef,
+        id: i32,
+        key: &str,
+        data: Option<Compound>,
+    ) -> bool;
     /// Side: server.
     /// `Bukkit.createMap(world)` / `MapItem.create`: a new unlocked map in the level's dimension,
     /// centred on `center` (`[x, z]`, kept as given, not snapped to the map grid as `createFresh`
@@ -2016,6 +2087,21 @@ pub trait LevelsBackendMut {
         max: [i32; 3],
         biome: &str,
     ) -> Result<u32, BiomeFillRefusal>;
+    /// Side: server.
+    /// Attempt to start the Ender Dragon respawn sequence (`EnderDragonFight.tryRespawn`),
+    /// as placing an End crystal on the exit portal does. Loads the fight first if needed.
+    /// Returns true if a new respawn started; false if the fight is not won, a respawn is
+    /// already running, fewer than four crystals sit around the exit portal, or the handle
+    /// is stale, on a client, not the End, or the End is not in place.
+    #[access(WorldOnly)]
+    fn level_dragon_fight_try_respawn(&mut self, level: LevelRef) -> bool;
+    /// Side: server.
+    /// Clear beams and invulnerability from crystals on the End's obsidian pillars
+    /// (`EnderDragonFight.resetSpikeCrystals`). Loads the fight first if needed.
+    /// Returns false for a stale handle, a client, a level other than the End, or when the
+    /// End is not in place.
+    #[access(WorldOnly)]
+    fn level_dragon_fight_reset_spike_crystals(&mut self, level: LevelRef) -> bool;
 }
 /// The handles' client writes of the `levels` area, implemented by the game and reached through [`ClientBackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
