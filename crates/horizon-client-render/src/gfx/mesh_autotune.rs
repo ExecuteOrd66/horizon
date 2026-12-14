@@ -605,11 +605,55 @@ pub struct TuneOutcome {
 /// Measurements collected by [`bench::benchmark_candidates`].
 #[derive(Clone, Debug, Default)]
 pub(in crate::gfx) struct BenchmarkReport {
+    /// Sweep timings across pruned mesh candidates (used to select the winning mesh config).
     pub candidates: Vec<CandidateTiming>,
+    /// Selected mesh candidate and its balanced shootout median, when Mesh ran in the shootout.
+    pub mesh_shootout: Option<CandidateTiming>,
+    /// Whether the balanced 3x3 shootout finished all slots before the calibration deadline.
+    pub shootout_complete: bool,
     pub mdi_baseline_ns: Option<u64>,
     pub flat_baseline_ns: Option<u64>,
     pub hiz_on_ns: Option<u64>,
     pub hiz_off_ns: Option<u64>,
+}
+
+/// Pure decision derived from a [`BenchmarkReport`]: keeps sweep-based mesh config selection
+/// separate from shootout-based backend comparison and cache eligibility.
+struct ReportDecision {
+    selected_mesh_cfg: Option<MeshTuneConfig>,
+    mesh_shootout_ns: Option<u64>,
+    recommended_backend: TerrainBackend,
+    comparison_complete: bool,
+}
+
+fn resolve_report_decision(
+    report: &BenchmarkReport,
+    mesh_enabled: bool,
+    has_mdi: bool,
+    has_flat: bool,
+) -> ReportDecision {
+    let best_sweep = report.candidates.iter().min_by_key(|r| r.median_gpu_ns);
+    let selected_mesh_cfg = report
+        .mesh_shootout
+        .as_ref()
+        .or(best_sweep)
+        .map(|b| b.config);
+    let mesh_shootout_ns = report.mesh_shootout.as_ref().map(|b| b.median_gpu_ns);
+    let recommended_backend = choose_backend(
+        mesh_shootout_ns,
+        report.mdi_baseline_ns,
+        report.flat_baseline_ns,
+    );
+    let comparison_complete = report.shootout_complete
+        && (!mesh_enabled || report.mesh_shootout.is_some())
+        && (!has_mdi || report.mdi_baseline_ns.is_some())
+        && (!has_flat || report.flat_baseline_ns.is_some());
+    ReportDecision {
+        selected_mesh_cfg,
+        mesh_shootout_ns,
+        recommended_backend,
+        comparison_complete,
+    }
 }
 
 /// Resolves the best [`MeshTuneConfig`] and [`TerrainBackend`] for `device`:
@@ -790,14 +834,20 @@ pub(in crate::gfx) fn resolve_mesh_tune(
     });
     let calibration_ms = t0.elapsed().as_millis() as u64;
 
-    let best_mesh = report.candidates.iter().min_by_key(|r| r.median_gpu_ns);
-    let any_measured = best_mesh.is_some()
+    let decision = resolve_report_decision(
+        &report,
+        mesh_enabled,
+        mdi_pipeline.is_some(),
+        flat_pipeline.is_some(),
+    );
+    let any_measured = decision.selected_mesh_cfg.is_some()
         || report.mdi_baseline_ns.is_some()
         || report.flat_baseline_ns.is_some();
     if any_measured {
         let use_hiz = choose_hiz(report.hiz_on_ns, report.hiz_off_ns);
-        let winner = best_mesh
-            .map(|b| b.config.with_hiz(use_hiz))
+        let winner = decision
+            .selected_mesh_cfg
+            .map(|cfg| cfg.with_hiz(use_hiz))
             .unwrap_or_else(|| {
                 if mesh_enabled {
                     analytical_default(&limits, info).unwrap_or_default()
@@ -805,11 +855,7 @@ pub(in crate::gfx) fn resolve_mesh_tune(
                     MeshTuneConfig::default()
                 }
             });
-        let recommended_backend = choose_backend(
-            best_mesh.map(|b| b.median_gpu_ns),
-            report.mdi_baseline_ns,
-            report.flat_baseline_ns,
-        );
+        let recommended_backend = decision.recommended_backend;
         let summary: Vec<String> = report
             .candidates
             .iter()
@@ -839,13 +885,10 @@ pub(in crate::gfx) fn resolve_mesh_tune(
             recommended_backend.as_str(),
             fmt_ns(report.mdi_baseline_ns),
             fmt_ns(report.flat_baseline_ns),
-            fmt_ns(best_mesh.map(|b| b.median_gpu_ns)),
+            fmt_ns(decision.mesh_shootout_ns),
             summary.join(", ")
         );
-        let comparison_complete = (!mesh_enabled || best_mesh.is_some())
-            && (mdi_pipeline.is_none() || report.mdi_baseline_ns.is_some())
-            && (flat_pipeline.is_none() || report.flat_baseline_ns.is_some());
-        if comparison_complete {
+        if decision.comparison_complete {
             let profile = TuneProfile {
                 version: PROFILE_VERSION,
                 device_key: key,
@@ -868,8 +911,9 @@ pub(in crate::gfx) fn resolve_mesh_tune(
         } else {
             log::warn!(
                 "Horizon terrain autotune: skipping cache save because calibration was incomplete \
-                 (mesh_enabled={mesh_enabled}, mesh={}, mdi={}, flat={})",
-                best_mesh.is_some(),
+                 (shootout_complete={}, mesh_enabled={mesh_enabled}, mesh_shootout={}, mdi={}, flat={})",
+                report.shootout_complete,
+                report.mesh_shootout.is_some(),
                 report.mdi_baseline_ns.is_some(),
                 report.flat_baseline_ns.is_some(),
             );
@@ -1658,5 +1702,118 @@ mod tests {
         assert_eq!(bench::median_u64(&mut [42]), Some(42));
         assert_eq!(bench::median_u64(&mut [90, 10, 50, 30, 70]), Some(50));
         assert_eq!(bench::median_u64(&mut [400, 100, 300, 200]), Some(300));
+    }
+
+    #[test]
+    fn candidate0_retry_matches_by_config_and_inserts_when_missing() {
+        let cfg0 = MeshTuneConfig {
+            workgroup_size: 64,
+            ..MeshTuneConfig::default()
+        };
+        let cfg1 = MeshTuneConfig {
+            workgroup_size: 32,
+            ..MeshTuneConfig::default()
+        };
+
+        // Candidate 0 produced no valid sweep timestamps, so candidates[0] belongs to candidate 1.
+        let mut candidates = vec![CandidateTiming {
+            config: cfg1,
+            median_gpu_ns: 150,
+        }];
+        let mut best_idx = Some((1, 150));
+        bench::record_candidate0_retry(&mut candidates, cfg0, 120, &mut best_idx);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].config, cfg0);
+        assert_eq!(candidates[0].median_gpu_ns, 120);
+        assert_eq!(candidates[1].config, cfg1);
+        assert_eq!(candidates[1].median_gpu_ns, 150);
+        assert_eq!(best_idx, Some((0, 120)));
+
+        // Slower retry preserves the lower median for candidate 0.
+        bench::record_candidate0_retry(&mut candidates, cfg0, 140, &mut best_idx);
+        assert_eq!(candidates[0].median_gpu_ns, 120);
+        assert_eq!(best_idx, Some((0, 120)));
+
+        // Faster retry updates candidate 0 in place.
+        bench::record_candidate0_retry(&mut candidates, cfg0, 110, &mut best_idx);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].median_gpu_ns, 110);
+        assert_eq!(best_idx, Some((0, 110)));
+    }
+
+    #[test]
+    fn shootout_decision_keeps_selected_config_and_rejects_incomplete_cache() {
+        let cfg_a = MeshTuneConfig {
+            workgroup_size: 64,
+            ..MeshTuneConfig::default()
+        };
+        let cfg_b = MeshTuneConfig {
+            workgroup_size: 32,
+            ..MeshTuneConfig::default()
+        };
+
+        // Sweep picked A (100ns vs B=105ns); shootout measured A=120ns, Flat=110ns, MDI=130ns.
+        // Auto must keep A as the selected config and pick Flat (not Mesh via B's sweep 105ns).
+        let report = BenchmarkReport {
+            candidates: vec![
+                CandidateTiming {
+                    config: cfg_a,
+                    median_gpu_ns: 100,
+                },
+                CandidateTiming {
+                    config: cfg_b,
+                    median_gpu_ns: 105,
+                },
+            ],
+            mesh_shootout: Some(CandidateTiming {
+                config: cfg_a,
+                median_gpu_ns: 120,
+            }),
+            shootout_complete: true,
+            mdi_baseline_ns: Some(130),
+            flat_baseline_ns: Some(110),
+            hiz_on_ns: Some(90),
+            hiz_off_ns: Some(100),
+        };
+        let decision = resolve_report_decision(&report, true, true, true);
+        assert_eq!(decision.selected_mesh_cfg, Some(cfg_a));
+        assert_eq!(decision.mesh_shootout_ns, Some(120));
+        assert_eq!(decision.recommended_backend, TerrainBackend::Flat);
+        assert!(decision.comparison_complete);
+
+        // Deadline expired after MDI + Flat slots before Mesh ran: sweep config stays available,
+        // but comparison is incomplete so the backend decision must not be cached.
+        let incomplete = BenchmarkReport {
+            candidates: vec![CandidateTiming {
+                config: cfg_a,
+                median_gpu_ns: 100,
+            }],
+            mesh_shootout: None,
+            shootout_complete: false,
+            mdi_baseline_ns: Some(130),
+            flat_baseline_ns: Some(110),
+            hiz_on_ns: None,
+            hiz_off_ns: None,
+        };
+        let inc_decision = resolve_report_decision(&incomplete, true, true, true);
+        assert_eq!(inc_decision.selected_mesh_cfg, Some(cfg_a));
+        assert_eq!(inc_decision.mesh_shootout_ns, None);
+        assert_eq!(inc_decision.recommended_backend, TerrainBackend::Flat);
+        assert!(!inc_decision.comparison_complete);
+
+        // Non-mesh GPU: requires only MDI + Flat and completed shootout.
+        let non_mesh = BenchmarkReport {
+            candidates: Vec::new(),
+            mesh_shootout: None,
+            shootout_complete: true,
+            mdi_baseline_ns: Some(130),
+            flat_baseline_ns: Some(110),
+            hiz_on_ns: None,
+            hiz_off_ns: None,
+        };
+        let nm_decision = resolve_report_decision(&non_mesh, false, true, true);
+        assert_eq!(nm_decision.selected_mesh_cfg, None);
+        assert_eq!(nm_decision.recommended_backend, TerrainBackend::Flat);
+        assert!(nm_decision.comparison_complete);
     }
 }

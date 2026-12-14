@@ -4,10 +4,10 @@
 //! 1. **Pre-compilation & steady-clock warmup:** All pruned mesh-shader candidate pipelines are
 //!    compiled up front before any GPU clock warmup or timing begins, preventing CPU compilation
 //!    gaps from letting GPU boost clocks drop between candidates.
-//! 2. **Far-render-distance scaling & mirrored A/B/A shootout:** Measures `{MDI, Flat, Mesh}`
+//! 2. **Far-render-distance scaling & 3x3 Latin-square shootout:** Measures `{MDI, Flat, Mesh}`
 //!    on a shared 256-section, variable-density (~246k quads / 3,840 meshlets) multi-distance
-//!    scene spanning near/mid/far terrain bands at up to 1080p, using two mirrored interleaved
-//!    rounds (`MDI -> Flat -> Mesh`, then `Mesh -> Flat -> MDI`) at steady boost clocks.
+//!    scene spanning near/mid/far terrain bands at up to 1080p, using a balanced 3x3 Latin-square
+//!    order so every backend runs 1st, 2nd, and 3rd exactly once at steady boost clocks.
 
 use std::time::Instant;
 
@@ -97,6 +97,39 @@ pub(super) fn median_u64(samples: &mut [u64]) -> Option<u64> {
     }
     samples.sort_unstable();
     Some(samples[samples.len() / 2])
+}
+
+/// Records candidate 0's post-sweep retry timing against its own config, inserting an entry if
+/// candidate 0 produced no valid timestamps during the sweep and keeping the lower median when
+/// both attempts measured it.
+pub(super) fn record_candidate0_retry(
+    candidates: &mut Vec<CandidateTiming>,
+    cand0_cfg: MeshTuneConfig,
+    warm_ns: u64,
+    best_idx: &mut Option<(usize, u64)>,
+) {
+    let updated_ns = if let Some(entry0) = candidates.iter_mut().find(|c| c.config == cand0_cfg) {
+        if warm_ns < entry0.median_gpu_ns {
+            entry0.median_gpu_ns = warm_ns;
+            Some(warm_ns)
+        } else {
+            None
+        }
+    } else {
+        candidates.insert(
+            0,
+            CandidateTiming {
+                config: cand0_cfg,
+                median_gpu_ns: warm_ns,
+            },
+        );
+        Some(warm_ns)
+    };
+    if let Some(ns) = updated_ns
+        && best_idx.is_none_or(|(_, best_ns)| ns < best_ns)
+    {
+        *best_idx = Some((0, ns));
+    }
 }
 
 /// Polls `device` until `submission` completes or `deadline` expires.
@@ -991,13 +1024,8 @@ pub(super) fn benchmark_candidates(req: BenchRequest<'_>) -> BenchmarkReport {
             |enc, ts| draw_mesh_pass(enc, &scene, cand0, ts),
         )
         && let Some(warm_ns) = median_u64(&mut samples)
-        && let Some(entry0) = report.candidates.first_mut()
-        && warm_ns < entry0.median_gpu_ns
     {
-        entry0.median_gpu_ns = warm_ns;
-        if best_idx.is_none_or(|(_, best_ns)| warm_ns < best_ns) {
-            best_idx = Some((0, warm_ns));
-        }
+        record_candidate0_retry(&mut report.candidates, cand0.cfg, warm_ns, &mut best_idx);
     }
 
     // 3. Balanced 3x3 Latin-square backend shootout on the exact same 256-section far-RD scene
@@ -1006,6 +1034,7 @@ pub(super) fn benchmark_candidates(req: BenchRequest<'_>) -> BenchmarkReport {
     let mut mdi_samples: Vec<u64> = Vec::with_capacity(TIMED_ITERS * 3);
     let mut flat_samples: Vec<u64> = Vec::with_capacity(TIMED_ITERS * 3);
     let mut mesh_samples: Vec<u64> = Vec::with_capacity(TIMED_ITERS * 3);
+    let mut shootout_complete = true;
 
     let order = [
         ShootoutSlot::Mdi,
@@ -1020,6 +1049,7 @@ pub(super) fn benchmark_candidates(req: BenchRequest<'_>) -> BenchmarkReport {
     ];
     for slot in order {
         if Instant::now() >= deadline {
+            shootout_complete = false;
             break;
         }
         match slot {
@@ -1068,13 +1098,15 @@ pub(super) fn benchmark_candidates(req: BenchRequest<'_>) -> BenchmarkReport {
         }
     }
 
+    report.shootout_complete = shootout_complete;
     report.mdi_baseline_ns = median_u64(&mut mdi_samples);
     report.flat_baseline_ns = median_u64(&mut flat_samples);
-    if let (Some(cand), Some(mesh_med)) = (best_cand, median_u64(&mut mesh_samples))
-        && let Some(entry) = report.candidates.iter_mut().find(|c| c.config == cand.cfg)
-    {
-        entry.median_gpu_ns = mesh_med;
-    }
+    report.mesh_shootout = best_cand.and_then(|cand| {
+        median_u64(&mut mesh_samples).map(|median_gpu_ns| CandidateTiming {
+            config: cand.cfg,
+            median_gpu_ns,
+        })
+    });
 
     // 4. Optional Mesh Hi-Z A/B benchmark on an RD-32-scale occluded fixture comparing single-pass
     //    mesh rendering vs steady-state two-phase Mesh+Hi-Z occlusion.
