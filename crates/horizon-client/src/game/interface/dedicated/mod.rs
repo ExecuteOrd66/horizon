@@ -18,7 +18,7 @@ use horizon_client::{
         properties::{GAME_MODES, ServerProperties, SystemEntropy},
         user_cache::UserCache,
         user_lists::{
-            BanEntry, BanList, Change, IpBanList, NameAndId, OpList, WhiteList, format_date,
+            BanEntry, BanList, Change, IpBanList, NameAndId, OpList, WhiteList, format_ban_date,
         },
     },
     text::Text,
@@ -520,6 +520,55 @@ pub(super) fn request_restart(supervised: bool, stop: &mut bool) -> Text {
     Text::translate("horizon.commands.restart.restarting", &[])
 }
 
+/// `DedicatedServer.convertOldUsers`: each of OldUsersConverter's conversions
+/// in vanilla's order (user bans, IP bans, ops, whitelist, the world's old
+/// player files), each tried up to three times with `waitForRetry`'s five
+/// seconds between tries. True when any of them ended converted (one with
+/// nothing to convert counts), as vanilla's `||` of the five.
+fn convert_old_users(props: &ServerProperties, world_dir: &Path) -> bool {
+    use horizon_server_files::old_users;
+    let online = props.online_mode;
+    let retried = |what: &str, convert: &mut dyn FnMut() -> bool| {
+        for tries in 0..3 {
+            if tries > 0 {
+                log(
+                    "WARN",
+                    &format!(
+                        "Encountered a problem while converting the {what}, retrying in a few seconds"
+                    ),
+                );
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            if convert() {
+                return true;
+            }
+        }
+        false
+    };
+    let users = retried("user banlist", &mut || {
+        old_users::convert_user_banlist(online)
+    });
+    let ips = retried("ip banlist", &mut || {
+        old_users::convert_ip_banlist_in(Path::new("."))
+    });
+    let ops = retried("op list", &mut || {
+        old_users::convert_ops_list(online, props.op_permission_level)
+    });
+    let white = retried("whitelist", &mut || old_users::convert_white_list(online));
+    let players = retried("player save files", &mut || {
+        let mut resolved = Vec::new();
+        let converted = old_users::convert_players_in(world_dir, online, &mut resolved);
+        // The callback's `nameToIdCache().add` for each profile found.
+        if let Some(cache) = USER_CACHE.lock().unwrap().as_mut() {
+            for user in resolved {
+                cache.add(user);
+            }
+        }
+        converted
+    });
+    users || ips || ops || white || players
+}
+
 static SETUP: OnceLock<Mutex<Option<Setup>>> = OnceLock::new();
 /// usercache.json (Services.nameToIdCache): used by the server thread only.
 static USER_CACHE: Mutex<Option<UserCache>> = Mutex::new(None);
@@ -532,6 +581,29 @@ pub(super) fn player_joined(id: u128, name: &str) {
             name: name.to_owned(),
         });
     }
+}
+
+/// `Services.create` for an integrated server: its `nameToIdCache` is the
+/// `usercache.json` of the game directory the client was created with, and
+/// the integrated server's joins fill it as a dedicated server's do.
+pub(super) fn install_user_cache(cache: UserCache) {
+    *USER_CACHE.lock().unwrap() = Some(cache);
+}
+
+/// `Services.create`'s load for an integrated server: the game directory's
+/// `usercache.json`, with the warnings Main logs.
+pub(super) fn load_integrated_user_cache(dir: &std::path::Path) {
+    let (cache, warnings) = UserCache::load(dir.join("usercache.json"));
+    for warning in warnings {
+        log_from("main", "WARN", &warning);
+    }
+    install_user_cache(cache);
+}
+
+/// The integrated server stopped: its cache goes with it, so the next
+/// world's load (or a dedicated one's) is the only one speaking.
+pub(super) fn clear_user_cache() {
+    *USER_CACHE.lock().unwrap() = None;
 }
 
 /// A player in the user cache by id, on a dedicated server.
@@ -1366,7 +1438,9 @@ impl Lists {
                     &mut reason,
                     translatable_tag(
                         "multiplayer.disconnect.banned_ip.expiration",
-                        vec![Tag::String(JavaString::from(ban_date(expires).as_str()))],
+                        vec![Tag::String(JavaString::from(
+                            format_ban_date(expires).as_str(),
+                        ))],
                     ),
                 );
             }
@@ -1492,11 +1566,6 @@ impl Game<'_> {
     }
 }
 
-/// PlayerList.BAN_DATE_FORMAT ("yyyy-MM-dd 'at' HH:mm:ss z"), in UTC.
-fn ban_date(millis: i64) -> String {
-    let s = format_date(millis);
-    format!("{} at {} UTC", &s[..10], &s[11..19])
-}
 /// What a banned player is told: `multiplayer.disconnect.banned.reason` and, for a ban that ends,
 /// `multiplayer.disconnect.banned.expiration` (PlayerList.canPlayerLogin).
 pub(super) fn ban_message(ban: &BanEntry<NameAndId>) -> Tag {
@@ -1509,7 +1578,9 @@ pub(super) fn ban_message(ban: &BanEntry<NameAndId>) -> Tag {
             &mut reason,
             translatable_tag(
                 "multiplayer.disconnect.banned.expiration",
-                vec![Tag::String(JavaString::from(ban_date(expires).as_str()))],
+                vec![Tag::String(JavaString::from(
+                    format_ban_date(expires).as_str(),
+                ))],
             ),
         );
     }
@@ -1645,7 +1716,6 @@ impl Drop for Finished {
         self.0.finished.store(true, Ordering::Release);
     }
 }
-
 
 /// `BanIpCommands.banIp`'s `commands.banip.info`: the count of affected players and
 /// `EntitySelector.joinNames` of them (their `Player.getDisplayName`, a gray ", " between
@@ -1804,6 +1874,9 @@ impl Game<'_> {
         // Main's WorldLoader: a new world's dimensions come from
         // server.properties before the server starts.
         let world_dir = std::env::current_dir()?.join(&universe).join(&level_name);
+        // Main.main's `validateAndCreateAccess`, before anything reads or writes the world: a
+        // world holding a symbolic link is refused, so no write goes through one.
+        horizon_client::title::world_management::validate_world_folder(&world_dir)?;
         let new_world = !world_dir.join("level.dat").exists();
         if new_world {
             self.write_world_gen(&world_dir, &props, bonus_chest)?;
@@ -1908,22 +1981,27 @@ impl Game<'_> {
                 "To change this, set \"online-mode\" to \"true\" in the server.properties file.",
             );
         }
-        // DedicatedServer.initServer's OldUsersConverter.convertOldUsers, in
-        // its order: user ban list, IP ban list, op list, whitelist. A failure
-        // leaves the old file for the next start, as vanilla's retries do
-        // (Horizon tries once).
-        use horizon_server_files::old_users;
-        if !old_users::convert_user_banlist(props.online_mode) {
-            log("WARN", "Could not convert banned-players.txt");
+        // DedicatedServer.initServer: convertOldUsers, then the name cache saved
+        // when it says so, then areOldUserlistsRemoved, which stops the start.
+        if convert_old_users(&props, &world_dir)
+            && let Some(cache) = USER_CACHE.lock().unwrap().as_ref()
+        {
+            cache.save();
         }
-        if !old_users::convert_ip_banlist() {
-            log("WARN", "Could not convert banned-ips.txt");
-        }
-        if !old_users::convert_ops_list(props.online_mode, props.op_permission_level) {
-            log("WARN", "Could not convert ops.txt");
-        }
-        if !old_users::convert_white_list(props.online_mode) {
-            log("WARN", "Could not convert white-list.txt");
+        let left = horizon_server_files::old_users::old_userlists_left_in(Path::new("."));
+        if !left.is_empty() {
+            log(
+                "WARN",
+                "**** FAILED TO START THE SERVER AFTER ACCOUNT CONVERSION!",
+            );
+            log(
+                "WARN",
+                "** please remove the following files and restart the server:",
+            );
+            for name in left {
+                log("WARN", &format!("* {name}"));
+            }
+            return Ok(());
         }
         let mut lists = Lists::load();
         lists.use_whitelist = props.white_list;
@@ -2392,6 +2470,11 @@ impl Game<'_> {
             // `MinecraftServer.runServer` catches what the tick throws, writes the crash
             // report and still stops the server (saves). A panic here does the same.
             let prelude_span = stretch.span("server_prelude");
+            // What Parallel Tick's Auto measures: the server tick alone. The readings start here,
+            // after the console, the control socket and the pause/autosave bookkeeping above, and
+            // not at `tick_start` (the top of the turn), which covers all of that for /tick query.
+            let began = Instant::now();
+            let tick_cpu = horizon_client::spans::thread_cpu();
             let slow_ms = state.perf.slow_threshold_ms();
             let capturing = state.perf.capturing();
             let mut tick_detail = None;
@@ -2424,6 +2507,17 @@ impl Game<'_> {
                     crashed = Some(panic_message(payload.as_ref()));
                     break;
                 }
+            }
+            if !paused {
+                // Parallel Tick's Auto decides here, between ticks, how the next one runs, as it
+                // does on the integrated server. A paused tick does no work to measure, so it feeds
+                // nothing.
+                horizon_client::parallel::after_tick(
+                    began.elapsed().as_secs_f32() * 1000.0,
+                    horizon_client::spans::thread_cpu()
+                        .zip(tick_cpu)
+                        .map(|(end, start)| (end - start).as_secs_f32() * 1000.0),
+                );
             }
             let after = horizon_client::server_perf::spans::Stretch::start();
             if let Some(host) = self.lan.as_mut() {
@@ -2844,6 +2938,14 @@ impl Game<'_> {
             match self.as_console_in_overworld(|g| g.state_digest_sync(&rest)) {
                 Ok(()) => log("INFO", "digest-sync done"),
                 Err(e) => log("WARN", &format!("digest-sync: {e}")),
+            }
+            return;
+        }
+        #[cfg(feature = "state-digest")]
+        if command == "rng-tape-load" {
+            match self.as_console_in_overworld(|g| g.state_digest_tape_load()) {
+                Ok(()) => log("INFO", "rng-tape done"),
+                Err(e) => log("WARN", &format!("rng-tape: {e}")),
             }
             return;
         }

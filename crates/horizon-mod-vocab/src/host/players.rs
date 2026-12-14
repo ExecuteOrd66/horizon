@@ -384,6 +384,15 @@ pub trait PlayersClientHost {
     /// from `player_tick_pre`). A spectator or no local player is left alone.
     #[access(WorldOnly)]
     fn set_local_player_on_ground(&mut self, on_ground: bool);
+    /// Side: client.
+    /// For a client mod: sets the local player's raw glide flag
+    /// (`LivingEntity.startFallFlying`), typically from `player_tick_pre` so the tick's own
+    /// glide detection sends `START_FALL_FLYING` as a jump-started glide does. Does not run
+    /// `Player.tryToStartFallFlying` eligibility checks (glider item, ground, flight,
+    /// levitation, fluid or vehicle); this is a client prediction that the server may clear.
+    /// True when the client has a local player; false otherwise.
+    #[access(WorldOnly)]
+    fn start_local_player_gliding(&mut self) -> bool;
 }
 /// The handles' reads of the `players` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -563,6 +572,14 @@ pub trait PlayersBackend {
     /// None for a stale or unavailable player.
     #[access(WorldOnly)]
     fn player_permission_level(&self, player: PlayerRef) -> Option<u8>;
+    /// Side: server.
+    /// `MinecraftServer.isSingleplayerOwner`: whether `player` is the integrated
+    /// server's owner, comparing the connected player's name with the launch
+    /// profile's name ignoring case (UUIDs are not compared, and permission
+    /// level does not affect the answer). `false` on a dedicated server, on a
+    /// client, or for a stale or unavailable handle.
+    #[access(WorldOnly)]
+    fn player_is_singleplayer_owner(&self, player: PlayerRef) -> bool;
     /// Side: server.
     /// `Player.hasInfiniteMaterials`: the `instabuild` ability, which
     /// creative mode gives.
@@ -893,6 +910,19 @@ pub trait PlayersClientBackendMut {
         book: &RecipeBookTypeKey,
         settings: RecipeBookSettings,
     ) -> bool;
+    /// Side: client.
+    /// Runs every mod's `anvil_update` listeners for the local client player at `pos` with
+    /// `update`'s inputs, vanilla result and starting edits (`CommonHooks.onAnvilUpdate`).
+    /// Returns `Some(updated)` with the listeners' edits, or `None` when a listener cancelled,
+    /// when called re-entrantly from inside an `anvil_update` listener, when `player` is not
+    /// the logged-in local player, or when an input stack is refused.
+    #[access(WorldOnly)]
+    fn anvil_update_client(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        update: &AnvilUpdateInputs,
+    ) -> Option<AnvilUpdateEdits>;
 }
 /// The handles' writes of the `players` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -1349,10 +1379,8 @@ pub trait PlayersBackendMut {
     fn player_set_exp_cooldown(&mut self, player: PlayerRef, ticks: u32) -> bool;
     /// Side: server.
     /// Sets the player's `WardenSpawnTracker.cooldownTicks`: sculk shriekers
-    /// they set off don't warn for `ticks` ticks. The level's players share
-    /// one tracker here, the integrated server owner's (the shriekers read it
-    /// for whoever sets them off), so this is every player's.
-    /// False, changing nothing, for anyone but the tracker's owner until each player has their own.
+    /// they set off, or set off near them, don't warn for `ticks` ticks. Each
+    /// player has a tracker of their own; the others' are unchanged.
     #[access(WorldOnly)]
     fn player_set_warden_warning_cooldown(&mut self, player: PlayerRef, ticks: u32) -> bool;
     /// Side: server.
@@ -1941,4 +1969,33 @@ pub trait PlayersBackendMut {
     /// stale, unavailable or fake player and a client.
     #[access(WorldOnly)]
     fn player_select_entities(&mut self, player: PlayerRef, token: &str) -> Option<Vec<EntityRef>>;
+    /// Side: server.
+    /// Runs every mod's `anvil_update` listeners for `player` at `pos` with `update`'s inputs,
+    /// vanilla result and starting edits, in that player's turn (`CommonHooks.onAnvilUpdate`).
+    /// Returns `Some(updated)` with the listeners' edits, or `None` when a listener cancelled,
+    /// when called re-entrantly from inside an `anvil_update` listener, when `player` is stale
+    /// or unavailable, or when an input stack is refused.
+    #[access(WorldOnly)]
+    fn anvil_update_server(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        update: &AnvilUpdateInputs,
+    ) -> Option<AnvilUpdateEdits>;
+    /// `BlockState.getCloneItemStack(level, pos, include_data)`: the stack Pick Block gives
+    /// this player for the block at `pos`, before `addBlockDataToItem`. Returns the block's
+    /// own clone item (such as a crop's seed or a piston head's piston) unless a block part's
+    /// `clone_item_stack` answers in its place (run with this player as the acting player).
+    /// Block-entity data is not copied onto the stack; reach and game mode are not checked,
+    /// and nothing is given to the player. None for air (an empty stack), a stale or
+    /// unavailable player, a dead player, a level other than the one in place, an unloaded
+    /// position, or a client.
+    #[access(WorldOnly)]
+    fn player_clone_item_stack(
+        &mut self,
+        player: PlayerRef,
+        level: LevelRef,
+        pos: [i32; 3],
+        include_data: bool,
+    ) -> Option<ItemStack>;
 }

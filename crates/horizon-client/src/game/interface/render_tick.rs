@@ -600,8 +600,10 @@ impl Game<'_> {
         self.hold_fullbright();
         if running || !self.clock.still() {
             self.fog.tick_flicker();
-            if let Some(e) = self.eye_position() {
-                // Gui.tick eases the HUD vignette every client tick, including under /tick freeze.
+            if let Some(e) = self.camera_eye_position() {
+                // Gui.tick eases the HUD vignette every client tick, including under /tick freeze,
+                // from the camera entity's eye (Hud.updateVignetteBrightness reads
+                // `getCameraEntity()`'s `getEyeY`), so spectating eases from the viewed entity.
                 // HORIZON_STILL holds it with the frozen world, like the fog flicker.
                 let brightness = self.eye_brightness(e);
                 self.screen_fx.tick_vignette(brightness);
@@ -696,6 +698,23 @@ impl Game<'_> {
             self.particles.camera = e;
         }
         let (rain, _) = self.weather_levels(1.0);
+        // `tick_weather_effects`: asked once per client tick before vanilla's
+        // rain splashes and ambient rain sound, even when dry or Horizon Weather
+        // is off, so a mod can drive its own weather effects.
+        let mut weather_effects_canceled = false;
+        if let Some(e) = eye
+            && mod_api::__private::listened(mod_api::HookId::TickWeatherEffects)
+        {
+            let dimension = self.remote.as_ref().and_then(|r| r.heard_level.clone());
+            let dimension = dimension.as_deref().unwrap_or_else(|| self.dim.id());
+            self.native_tick_weather_effects(
+                dimension,
+                self.world.game_time,
+                e,
+                rain,
+                &mut weather_effects_canceled,
+            );
+        }
         let marker = marker_particle_target(self.mode, self.stack_in(self.selected));
         let marker_options = |state| {
             // BlockMarker: the particle sprite, untinted.
@@ -773,7 +792,7 @@ impl Game<'_> {
             );
             laps.lap("tp_animate");
             // The Horizon Weather option off means no rain visuals or sounds at all.
-            if rain > 0.0 && self.settings.horizon.weather {
+            if !weather_effects_canceled && rain > 0.0 && self.settings.horizon.weather {
                 // ClientLevel.tickWeatherEffects: rain splashes within the weather
                 // radius, and the rain sound.
                 let mut random = LegacyRandom::new(self.world.game_time.wrapping_mul(312_987_231));

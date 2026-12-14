@@ -45,7 +45,7 @@ impl Game<'_> {
                 &C::PlayerCombatEnd(play::PlayerCombatEnd { duration }),
             );
         }
-        self.guest_drop_carried(i);
+        self.guest_body_removed(i);
         // AbstractContainerScreen.tick / ServerPlayer.closeContainer: the dead
         // player's open container goes with it, so a chest's lid (its opener
         // count) falls instead of staying up for a player who is gone.
@@ -462,7 +462,16 @@ impl Game<'_> {
                         crate::game::chat::PLAYER_NAME,
                     )
                 {
-                    self.system_message(text);
+                    // A guest's `/kill` runs this death inside its command
+                    // capture: the broadcast above already told the guests,
+                    // so the host-window copy must bypass the capture or
+                    // the feedback would echo it to the issuing guest a
+                    // second time (#20506).
+                    if self.chat_capture.is_some() {
+                        self.system_message_local(text);
+                    } else {
+                        self.system_message(text);
+                    }
                 }
                 message
             } else {

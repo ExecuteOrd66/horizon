@@ -86,9 +86,37 @@ horizon-prepare --prepare --server-jar /path/to/server.jar
 Add `--minecraft-dir PATH` if your launcher keeps the game elsewhere. The prepared files go to
 `game-files`, which updates keep.
 
-**On a headless machine** (a VPS, a home server), prepare on your own computer instead, with the launcher or
-`horizon-prepare`, and copy the prepared `26.3` folder to the server with `horizon-server import-resources DIR` (it checks the
-folder and its version first), or by hand: into
+**On a headless machine** (a VPS, a home server), `horizon-launcher` can do the whole job on the host itself —
+no official-launcher install played once, and no `server.jar` to fetch by hand. Section 1's installer puts only
+`horizon-server` and `horizon-prepare` on the host, so download the launcher for this OS and architecture from
+[playhorizon.dev/download](https://playhorizon.dev/download) first (Linux: the `.tar.gz` or the AppImage; macOS
+and Windows: the zip, Windows also `horizon-launcher-setup.exe`), put `horizon-launcher` on the PATH, and then:
+
+```sh
+horizon-launcher install latest
+horizon-launcher account sign-in
+horizon-launcher prepare --download
+horizon-launcher servers set-up
+horizon-launcher servers create --name "My server" --player Alex --accept-eula
+horizon-launcher servers run "My server" -- start
+```
+
+`account sign-in` prints a link and a code to enter in a browser (a device-code flow), so the host needs no
+display; use a Microsoft account that owns Minecraft: Java Edition. `prepare --download` checks that ownership
+again and, for an owner, downloads the pinned 26.3 files from Mojang itself — the version file, client jar,
+libraries and assets, each checked against Mojang's size and SHA-1. It downloads the server jar too (the
+`downloads.server` entry of that same version file, SHA-1 checked), and it runs on a Java 25 it finds on the
+host or on Mojang's own runtime, which it downloads when none is installed; on Linux x86-64 that Java download
+needs the glibc loader (`/lib64/ld-linux-x86-64.so.2`), so without it prepare needs a Java 25 already
+installed — and the Linux launcher itself needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and
+newer), so a host without that is better off with the copy route below. `servers set-up` copies
+the installed, prepared version's programs and game files into the launcher's server runtime, `servers create`
+writes the server folder (a new survival world, normal difficulty, 10 players, whitelist on, `--player` the
+first player and operator — say a name of your own for `Alex`), and `servers run … -- start` starts it in the
+background, as `horizon-server start` does in section 3.
+
+If you would rather prepare on your own computer instead, copy the prepared `26.3` folder to the server with
+`horizon-server import-resources DIR` (it checks the folder and its version first), or by hand: into
 `~/.local/share/horizon/game-files/horizon-client/26.3`, or into `resources/` in the server folder, or anywhere
 `[engine] resources` in `server.toml` names. A folder copied this way needs release v2026.10.17.07 or
 newer: older ones don't keep `registries.json` and `commands.json` with the prepared files, and the
@@ -197,7 +225,7 @@ path = ""                    # the game program; empty: the one beside horizon-s
 resources = ""               # the prepared game files; empty: resources/ here, else the usual places
 restart_on_crash = true
 low_memory = false           # true: less memory, slightly slower ticks (see below)
-parallel_tick = false        # true: the tick shares its work among helper threads (see below)
+parallel_tick = false        # true: the tick shares its work among helper threads; "auto": it decides (see below)
 
 [backups]
 every = "6h"                 # 30m, 6h, 1d...; "0" turns automatic backups off
@@ -295,6 +323,12 @@ Already have a vanilla server? Run `horizon-server init` in its folder, or `hori
 server.properties` to write `server.toml` from it. The world, `ops.json`, `whitelist.json` and the ban lists
 keep vanilla's names and formats, so going back to vanilla works too.
 
+### Item dupes: `[antidupe]`
+
+Off by default. `enabled = true` under `[antidupe]` gives the items the server tracks an identity, follows them,
+and tells operators when one is copied, with `/antidupe` to look them up. Its settings, commands and files, and what
+to know before going back to an older engine: [antidupe.md](antidupe.md).
+
 ## Native server export
 
 A native-mods build exports a standalone engine
@@ -309,6 +343,46 @@ Use the absolute engine path printed by the build. Build on the same OS and arch
 export folder, set `engine.path` to it, restart, and keep the old folder for manual rollback. The supervisor does
 not auto-update or rebuild a pinned engine path, and there is no compatibility handshake yet (follow-up #6304).
 Native mods run unsandboxed: only build code you have read and trust.
+
+On Linux, the host's C library (glibc) must be at least as new as the one the engine was built against: an engine
+built on a newer distribution than the host's stops at once with `GLIBC_2.xx not found`. Build on the host's
+distribution release or an older one.
+
+### Server mods
+
+[horizon-mods](https://github.com/horizon-rust/horizon-mods) has these server mods under `native/`. Each README
+lists its commands, permission nodes and files; settings go in `config/` beside `server.properties`, data in
+`horizon-mod-data/<mod>/` (smp's in the world, `world/horizon-smp/`).
+
+| Mod | Does |
+|---|---|
+| `smp` | economy, market, auction house, trades, casino, spawn, homes, warps, teleport requests, claims ([smp.md](smp.md)) |
+| `staff_tools` | vanish, invsee, reports, freeze, staff chat, social spy, staff mode and a staff log |
+| `chat_guard` | filters chat, messages, signs, books and names: slurs, spam, advertising ([mutes.md](mutes.md)) |
+| `punishments` | bans, temporary bans, mutes, warnings and kicks with IDs, history and templates ([mutes.md](mutes.md)) |
+| `permissions` | roles, tracks, wildcards, temporary grants and prefixes (`/perm`) |
+| `anti_xray` | hides enclosed ores in the terrain the server sends |
+| `anti_bot` | turns bot floods away: throttles, join checks, chat limits |
+| `alts` | IP history and alt detection (`/alts`, `/iphistory`) |
+| `blocklog` | who placed, broke and took what, with lookups and rollbacks (`/co`) |
+
+Two need a step after installing:
+
+- **`permissions`** answers permission checks only once `server.toml` selects it:
+
+  ```toml
+  [properties]
+  permission-handler = "permissions"
+  ```
+
+  Until then the server's own handler answers from operator levels. With it, operator levels still grant what they
+  did; roles add to them. The first start writes the default roles (admin, mod, helper) to
+  `horizon-mod-data/permissions/permissions.toml`; nobody has one until you give it with `/perm`.
+- **`anti_bot`** does nothing until `config/anti_bot.toml` says `enabled = true`; copy the mod's
+  `examples/anti_bot.toml.example` there.
+
+`alts` and `anti_bot` go by players' addresses. Behind a proxy that doesn't forward them, every player has the
+proxy's: see each README.
 
 ### Behind a Velocity proxy
 
@@ -410,15 +484,23 @@ with it: players looking at the same land cost one sample, even when they ask wh
 `horizon-lod-memory-mb` under `[properties]` sets the 32. A full pass of one player's 256 chunks is about 3,500
 tiles and 46 MB, so a player who joins after another has finished finds the memory holding only the far end of it;
 a server that wants the next player served from memory raises it past that (64 holds a pass: the CPU it
-saves is about a second a player, since a tile the memory has dropped is cheap, below). A tile in memory shows the
-saved chunks as they were when it was sampled, until the memory pushes it out.
+saves is about a second a player, since a tile the memory has dropped is cheap, below). A chunk saved again drops the tiles made from it, so a build shows in far terrain once its chunk is saved: a
+changed chunk that stays loaded is saved about 10 seconds after its last save (vanilla's eager chunk saving), so
+far terrain lags the world by about that much; it reads saves, not the live chunks the ticks are changing.
 Most of what a tile costs is the world generator, whose samples the server keeps on disk in each level's
 folder (`dimensions/<namespace>/<level>/horizon_lod/`, the folder single player keeps its far terrain in too): a
 restarted server answers from there, and so does a tile the memory has dropped, at a seventh of the CPU of a new
 sample, and one tile takes about 3 KB (10 MB for a pass of 256 chunks). The folder is emptied when the world's seed, its
 generator settings or data packs, or this build of Horizon change, and held to 512 MiB a level: past it the file
 written longest ago goes first (`horizon-lod-disk-mb` under `[properties]` sets the 512; 0 keeps nothing). Saved chunks are not in it: they are laid over a
-sample as the tile is made, so builds show as before, and a damaged file only costs a new sample. Vanilla clients never hear of it. Start the server with
+sample as the tile is made, so builds show as before, and a damaged file only costs a new sample. The first time far terrain reads
+a saved chunk for a tile coarser than a block a column, it also writes the chunk's far summary in
+`data/horizon_far_summaries/` of the level's folder (vanilla never reads it): the chunk's columns as the tiles of
+2, 4, 8 and 16 blocks a column draw them, so the next read is one small record instead of a whole chunk to
+decode. A summary is written again when its chunk was saved since, and ignored when the game's version or the
+world's block states (its mods) changed. Summaries take about 4.3 MB on disk per 1,000 chunks, half of what the
+chunks themselves take (about 9 MB); deleting the folder only makes them be written again, and frees the space
+older summaries kept (a world that had them from an earlier Horizon keeps their files' size until then). Vanilla clients never hear of it. Start the server with
 `HORIZON_FAR_TIMING=1` and it logs a `[far]` line every 10 seconds while tiles are served: tiles sent, how long
 they waited in the queue, took to sample, and waited to be sent (a player's connection with a backlog waits, as does one
 that just changed level), how busy each thread was and how many may work now. The console also says when that number changes.
@@ -906,12 +988,23 @@ effect from the environment variable `MIMALLOC_ALLOW_THP=0`. On macOS and Window
 
 ### Parallel tick: `parallel_tick`
 
-Off by default. Under `[engine]`, `parallel_tick = true` starts the game with its parallel tick on: the
+Off by default, and the server ticks on one thread as vanilla does until you turn it on. Under `[engine]`,
+`parallel_tick = true` starts the game with its parallel tick on: the
 phases of the server tick that give the same result in any order share their work among helper threads (at
 most 8, as many as the machine has cores). It applies at the next start. It is the same switch as the
 environment variable `HORIZON_PARALLEL_TICK=1`, for a host that gives you no way to set one (a game panel
 with a fixed startup command). With the setting off, a `HORIZON_PARALLEL_TICK` already in the server's
 environment still applies.
+
+`parallel_tick = "auto"` lets the server decide between ticks: the tick stays on one thread until it is heavy,
+then shares only the ticks that need it, and goes back to one thread when they are light again. `true` keeps
+sharing every tick and `false` never shares, as before; with `false` a `HORIZON_PARALLEL_TICK` already in the
+server's environment still applies, as above, while `true` and `"auto"` set that variable for the game
+themselves. `HORIZON_PARALLEL_TICK=auto` is the same as the setting, for a host without a `server.toml` to
+edit. The log says which way it went, which is the proof it works: `Horizon: the tick takes 31.4 ms, sharing
+it among threads` when it starts sharing, `Horizon: the tick takes 8.2 ms, back on one thread` when it stops.
+A server whose ticks stay light never shares them, and the status says `watching`. The thresholds Auto watches
+and when it tries again: [graphics.md](graphics.md).
 
 Natural mob spawning is one of those phases: the spawn attempts of the chunks around your players run on the helper
 threads, and the server thread then takes what they found, in order, if the mob caps still allow it. It has vanilla's odds

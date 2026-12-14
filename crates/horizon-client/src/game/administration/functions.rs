@@ -576,6 +576,10 @@ impl Game<'_> {
         // `ServerFunctionLibrary` compiles its functions: an item or block
         // argument's `#tag` resolves against them.
         self.sync_pack_tag_ids();
+        // `RegistryDataLoader` loaded the world's damage types before the
+        // functions compile; on a world's first open they joined the catalog
+        // only after the commands' registries were built.
+        self.sync_damage_type_registry();
         // The same candidate the prepare step checked: on a world's first open its item tags
         // are not in the live tables yet.
         let mut registries = match self.candidate_slot_source_registries(&store) {
@@ -792,7 +796,7 @@ impl Game<'_> {
         self.world_root.join("data/minecraft/scheduled_events.dat")
     }
     fn load_schedule(&mut self) {
-        let Some(root) = save::read_dat(&self.schedule_path()) else {
+        let Some(root) = save::read_saved_dat(&self.schedule_path()) else {
             return;
         };
         let Some(Tag::List(events)) = root.get("data").and_then(|d| d.get("events")) else {

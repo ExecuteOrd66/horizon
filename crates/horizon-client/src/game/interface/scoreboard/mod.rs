@@ -120,9 +120,9 @@ impl Game<'_> {
     /// The border `dim`'s level saved. The Overworld also reads the root file older Horizon
     /// builds wrote for their one shared border; the other levels start from the default.
     pub(super) fn load_border(&self, dim: super::Dim) -> horizon_client::worldborder::WorldBorder {
-        let mut root = save::read_dat(&self.border_path(dim));
+        let mut root = save::read_saved_dat(&self.border_path(dim));
         if root.is_none() && dim == super::Dim::Overworld {
-            root = save::read_dat(&self.world_root.join("data/minecraft/world_border.dat"));
+            root = save::read_saved_dat(&self.world_root.join("data/minecraft/world_border.dat"));
         }
         let border = root
             .as_ref()
@@ -166,7 +166,7 @@ impl Game<'_> {
             return;
         }
         self.score.loaded = true;
-        if let Some(root) = save::read_dat(&self.scoreboard_path())
+        if let Some(root) = save::read_saved_dat(&self.scoreboard_path())
             && let Some(data) = root.get("data")
         {
             self.score.board = Scoreboard::unpack(data);
@@ -288,9 +288,10 @@ impl Game<'_> {
         let uuid = uuid_from_text(name).filter(|_| name.len() == 36)?;
         self.target_with_uuid(uuid)
     }
-    /// `Entity.getTags` (the `Tags` list of the saved entity).
-    pub(super) fn tags_of(&self, t: Target) -> Vec<String> {
-        let raw = match t {
+    /// The saved compound an entity's components and command tags are read
+    /// from (`Entity.saveWithoutId`); `None` without one.
+    fn saved_entity(&self, t: Target) -> Option<&Tag> {
+        match t {
             Target::Mob(id)
             | Target::Item(id)
             | Target::Stand(id)
@@ -325,9 +326,13 @@ impl Game<'_> {
                 .iter()
                 .find(|f| f.id == id)
                 .and_then(|f| f.saved.as_ref().map(|s| &s.1)),
-            // A natural knot keeps no saved compound: it has no tags.
+            // A natural knot keeps no saved compound.
             Target::Knot(_) => None,
-        };
+        }
+    }
+    /// `Entity.getTags` (the `Tags` list of the saved entity).
+    pub(super) fn tags_of(&self, t: Target) -> Vec<String> {
+        let raw = self.saved_entity(t);
         match raw.and_then(|r| r.get("Tags")) {
             Some(Tag::List(l)) => l
                 .iter()
@@ -338,6 +343,16 @@ impl Game<'_> {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+    /// `Entity.get(CUSTOM_DATA)`: the `data` compound of the saved entity.
+    /// An entity with no saved compound, or no `data` key, still has the empty
+    /// component (`CustomData.EMPTY`), so that is what it answers.
+    pub(super) fn custom_data_of(&self, t: Target) -> Option<Tag> {
+        let data = self.saved_entity(t).and_then(|raw| match raw.get("data") {
+            Some(Tag::Compound(data)) => Some(data.clone()),
+            _ => None,
+        });
+        Some(Tag::Compound(data.unwrap_or_default()))
     }
     /// The selector options that need the scoreboard or entity data: which
     /// of `candidates` pass `scores=`, `team=` and `tag=`.

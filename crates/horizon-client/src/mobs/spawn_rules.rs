@@ -110,7 +110,7 @@ pub fn lets_the_sky_through(facts: &BlockFacts, state: BlockStateId) -> bool {
     f.dampening == 0 || liquid_block(&f.name)
 }
 /// `BlockState.liquid()`: the three blocks whose property is set.
-fn liquid_block(name: &str) -> bool {
+pub fn liquid_block(name: &str) -> bool {
     matches!(
         name,
         "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column"
@@ -944,6 +944,7 @@ mod mod_spawn_rule_tests {
                 air: AIR,
                 woods: Default::default(),
                 sign_texts: Default::default(),
+                experience: Default::default(),
             };
             let mut data = data::MobData::fallback(&facts);
             for (id, rule) in rules {

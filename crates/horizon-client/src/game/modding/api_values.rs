@@ -416,6 +416,18 @@ where
         .map_err(|error| error.into_write_error().into())
 }
 
+/// Convert a successful block-state write answer through its original error channel.
+pub(in crate::game) fn call_state_write<W>(
+    call: impl FnOnce() -> W,
+) -> Result<<W::Value as TryIntoApi>::Api, W::Error>
+where
+    W: IntoWriteResult,
+    W::Value: TryIntoApi<Error = mod_api::BlockStateError>,
+    W::Error: From<mod_api::BlockStateError>,
+{
+    call_write(call)?.try_into_api().map_err(Into::into)
+}
+
 impl TryIntoApi for super::spill::BlockItemDrop {
     type Api = mod_api::ItemDrop;
     type Error = StackReadError;
@@ -1918,6 +1930,17 @@ mod gui_draw_boundary_tests {
             },
             D::Push(vec![PoseOp::Translate(61., 62.), PoseOp::Scale(0.5, 1.5)]),
             D::Pop,
+            D::Texture {
+                id: mod_api::Identifier::parse("test:textures/gui/panel.png").unwrap(),
+                x: 71,
+                y: -72,
+                w: 73,
+                h: 74,
+                uv: [1.5, 2.5],
+                src: [75, -76],
+                tex: [128, 64],
+                color: 0xAABBCCDD,
+            },
         ];
         let api = commands.try_into_api().unwrap();
         let actual: Result<Vec<D>, mod_api::text::TextFormError> = api.try_into_engine(&());

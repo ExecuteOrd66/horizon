@@ -408,7 +408,7 @@ impl Game<'_> {
             .flatten()
     }
 
-    fn resync_quarantine_click(&mut self, conn: u32, gi: usize, window: i32) {
+    pub(super) fn resync_quarantine_click(&mut self, conn: u32, gi: usize, window: i32) {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -659,6 +659,7 @@ mod quarantine_tests {
                 .open_menu_window(
                     12,
                     "minecraft:generic_9x3",
+                    None,
                     horizon_core::nbt::Tag::String("test".into()),
                     Some(key),
                     horizon_client::lan::menu::Slots::Block(key),

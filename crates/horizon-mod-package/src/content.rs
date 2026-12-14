@@ -308,13 +308,11 @@ impl BlockShapes {
     fn check(&self) -> Result<(), String> {
         self.check_selection("shapes")?;
         for boxes in self.values.values().chain(self.default.iter()) {
-            if boxes.len() > 16
-                || boxes.iter().any(|bounds| {
-                    bounds.iter().any(|value| !value.is_finite())
-                        || (0..3).any(|axis| bounds[axis] > bounds[axis + 3])
-                })
-            {
-                return Err("shape needs at most 16 finite boxes with ordered bounds".into());
+            if boxes.iter().any(|bounds| {
+                bounds.iter().any(|value| !value.is_finite())
+                    || (0..3).any(|axis| bounds[axis] > bounds[axis + 3])
+            }) {
+                return Err("shape needs finite boxes with ordered bounds".into());
             }
         }
         Ok(())
@@ -864,10 +862,12 @@ pub const DYE_COLORS: [&str; 16] = [
 /// the vanilla entity types a mod's type may copy: thrown item
 /// projectiles (`ThrowableItemProjectile`), then living mobs
 /// ([`LIVING_TEMPLATES`]).
-pub const ENTITY_TEMPLATES: [&str; 7] = [
+pub const ENTITY_TEMPLATES: [&str; 9] = [
     "minecraft:snowball",
     "minecraft:cat",
+    "minecraft:drowned",
     "minecraft:parrot",
+    "minecraft:skeleton",
     "minecraft:villager",
     "minecraft:wandering_trader",
     "minecraft:wolf",
@@ -881,9 +881,11 @@ pub const ENTITY_TEMPLATES: [&str; 7] = [
 /// which a native mod can replace (`register_goals`); a villager's is its
 /// brain. The cat, the parrot and the wolf are the tameable ones
 /// (`TamableAnimal`): a type copying one tames, sits and follows its owner.
-pub const LIVING_TEMPLATES: [&str; 6] = [
+pub const LIVING_TEMPLATES: [&str; 8] = [
     "minecraft:cat",
+    "minecraft:drowned",
     "minecraft:parrot",
+    "minecraft:skeleton",
     "minecraft:villager",
     "minecraft:wandering_trader",
     "minecraft:wolf",
@@ -892,6 +894,7 @@ pub const LIVING_TEMPLATES: [&str; 6] = [
 
 pub mod entity_sounds;
 mod entity_type;
+pub mod references;
 pub use entity_type::EntityType;
 
 /// A block entity type declared in code, with the blocks it supports.
@@ -993,6 +996,9 @@ pub struct Content {
     /// Every content file (`assets/...`, `data/...`), sorted.
     pub files: Vec<String>,
     pub blocks: Vec<Block>,
+    /// Package-relative declaration file path (`data/<ns>/horizon/block/<path>.json`)
+    /// for each file-declared block, keyed by block id. Code-declared blocks have none.
+    pub block_files: BTreeMap<String, String>,
     pub items: Vec<Item>,
     pub effects: Vec<MobEffect>,
     /// Its creative inventory tabs, by id.
@@ -1128,6 +1134,7 @@ impl Content {
             source,
             files,
             blocks: Vec::new(),
+            block_files: BTreeMap::new(),
             items: Vec::new(),
             effects: Vec::new(),
             creative_tabs: Vec::new(),
@@ -1149,6 +1156,7 @@ impl Content {
             source: Source::Code,
             files: Vec::new(),
             blocks: Vec::new(),
+            block_files: BTreeMap::new(),
             items: Vec::new(),
             effects: Vec::new(),
             creative_tabs: Vec::new(),
@@ -1286,6 +1294,11 @@ impl Content {
         ))
     }
 
+    /// Package-relative declaration file path for a file-declared block, if any.
+    pub fn block_file(&self, id: &str) -> Option<&str> {
+        self.block_files.get(id).map(String::as_str)
+    }
+
     /// One content file's bytes.
     pub fn file(&self, name: &str) -> Result<Vec<u8>, String> {
         self.reader()?.read(name)
@@ -1417,6 +1430,7 @@ impl Content {
             if block.item {
                 ids.insert(block.id.clone());
             }
+            self.block_files.insert(block.id.clone(), name);
             self.blocks.push(block);
         }
         check_growing_plant_pairs(&self.blocks.iter().collect::<Vec<_>>(), &self.namespaces)?;
@@ -1761,6 +1775,9 @@ fn check_block(file: &Block) -> Result<(), String> {
             return Err(format!(
                 "state property {name:?} is lower case letters, digits and underscores"
             ));
+        }
+        if name == "waterlogged" && !matches!(property, StateProperty::Boolean) {
+            return Err("state property \"waterlogged\" must be boolean".into());
         }
         let values = property.values();
         if values.is_empty() {
@@ -2183,7 +2200,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    const MANIFEST_TEXT: &str = r#"
+    pub(super) const MANIFEST_TEXT: &str = r#"
 id = "ruby"
 name = "Ruby"
 version = "0.1.0"
@@ -2245,16 +2262,6 @@ capabilities = ["registries"]
                 "{value}"
             );
         }
-        let oversized = BlockShapes(StateValues {
-            property: String::new(),
-            properties: vec![],
-            values: BTreeMap::new(),
-            default: Some(vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]; 17]),
-        });
-        assert!(oversized.check().is_err());
-        let mut nonfinite = oversized;
-        nonfinite.default = Some(vec![[f64::NAN; 6]]);
-        assert!(nonfinite.check().is_err());
     }
 
     #[test]
@@ -2333,7 +2340,11 @@ capabilities = ["registries"]
         assert!(collision.values["x"].is_empty());
     }
 
-    fn hmod(name: &str, manifest: &str, files: &[(&str, &[u8])]) -> Result<Content, String> {
+    pub(super) fn hmod(
+        name: &str,
+        manifest: &str,
+        files: &[(&str, &[u8])],
+    ) -> Result<Content, String> {
         let dir = scratch(name);
         let path = dir.join("m.hmod");
         std::fs::write(&path, Package::write_files(manifest, files)?).unwrap();
@@ -2988,6 +2999,16 @@ capabilities = ["registries"]
                      "attributes": {"minecraft:max_health": 40, "minecraft:movement_speed": 0.3}}"#,
             ),
             (
+                "data/ruby/horizon/entity_type/archer.json",
+                br#"{"template": "minecraft:skeleton",
+                     "attributes": {"minecraft:max_health": 30}}"#,
+            ),
+            (
+                "data/ruby/horizon/entity_type/kelpie.json",
+                br#"{"template": "minecraft:drowned",
+                     "attributes": {"minecraft:max_health": 26}}"#,
+            ),
+            (
                 "data/ruby/horizon/entity_type/settler.json",
                 br#"{"template": "minecraft:villager"}"#,
             ),
@@ -3028,6 +3049,12 @@ capabilities = ["registries"]
             types,
             [
                 (
+                    "ruby:archer",
+                    "minecraft:skeleton",
+                    true,
+                    vec![("minecraft:max_health", 30.0)]
+                ),
+                (
                     "ruby:ghoul",
                     "minecraft:zombie",
                     true,
@@ -3041,6 +3068,12 @@ capabilities = ["registries"]
                     "minecraft:wolf",
                     true,
                     vec![("minecraft:max_health", 20.0)]
+                ),
+                (
+                    "ruby:kelpie",
+                    "minecraft:drowned",
+                    true,
+                    vec![("minecraft:max_health", 26.0)]
                 ),
                 ("ruby:macaw", "minecraft:parrot", true, vec![]),
                 ("ruby:merchant", "minecraft:wandering_trader", true, vec![]),
@@ -4350,6 +4383,9 @@ capabilities = ["registries"]
         }
     }
 }
+
+#[cfg(test)]
+mod waterlogged_tests;
 
 #[cfg(test)]
 mod context_shape_tests {

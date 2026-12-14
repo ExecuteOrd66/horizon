@@ -591,6 +591,36 @@ impl LevelAccess for GameLevel<'_> {
             }
         }
     }
+    fn before_on_place(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        state: &mut BlockStateId,
+        old: BlockStateId,
+        moved: bool,
+        handled: &mut bool,
+    ) {
+        if self.native_authoritative
+            && api_values::block_state::block_listens(mod_api::HookId::OnPlace, *state)
+        {
+            // Any block the hook writes moves the world's revision on.
+            let revision = self.world.revision;
+            self.native_on_place(
+                ticks,
+                native_hooks::OnPlaceCall {
+                    dimension: self.dimension,
+                    pos,
+                    state: *state,
+                    old,
+                    moved,
+                    handled,
+                },
+            );
+            if !*handled && self.world.revision != revision {
+                *state = self.block_state(pos);
+            }
+        }
+    }
     fn before_tick_block(
         &mut self,
         ticks: &mut Ticks,
@@ -887,6 +917,9 @@ impl LevelAccess for GameLevel<'_> {
     }
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.world.block(pos.x, pos.y, pos.z)
+    }
+    fn cardinal_blocks(&self, pos: BlockPos) -> [BlockStateId; 6] {
+        self.world.cardinal_blocks(pos.x, pos.y, pos.z)
     }
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
         // `Level.setBlock`: a server level of the Debug preset never changes.
@@ -1236,11 +1269,7 @@ mod command_harness_tick_range_tests {
         }));
         let tickets = manager.levels();
 
-        assert!(scheduled_tick_in_range(
-            &tickets,
-            true,
-            ChunkPos::new(2, 0)
-        ));
+        assert!(scheduled_tick_in_range(&tickets, true, ChunkPos::new(2, 0)));
         assert!(!scheduled_tick_in_range(
             &tickets,
             true,

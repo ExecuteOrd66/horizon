@@ -238,6 +238,9 @@ pub struct EntityMemory {
     /// increasing order), type, and whether the last leave sweep saw it.
     /// Only filled while a mod is loaded.
     pub(super) live: Vec<(u32, String, bool)>,
+    /// The game tick of the last full leave sweep (`leaves_now`): a blast's quick check of the removal log is
+    /// trusted only after one full sweep this tick.
+    pub(super) leaves_full_at: Option<i64>,
     /// Entities a native mod removed (`entity_discard`): gone for every
     /// lookup from the call on, taken out of their lists at the next sweep of
     /// departed entities. Mobs go at once and never wait here.
@@ -266,6 +269,21 @@ impl EntityMemory {
     }
 }
 
+/// How restoring a player's saved `RootVehicle` ended
+/// (`ServerPlayer.loadAndSpawnParentVehicle`).
+#[derive(Debug)]
+pub(super) enum SavedVehicle {
+    /// The `Attach` entity is in the world: the player rides it.
+    Restored(u32),
+    /// Not yet decided: no wrapper, an uncreatable tree, or an Attach that
+    /// may still load with a tree that was already in the world. Kept for
+    /// the next retry.
+    Retry,
+    /// The tree this restore spawned holds no `Attach`: the vehicle and
+    /// its indirect passengers were discarded, as vanilla discards them.
+    Discarded,
+}
+
 /// Runtime ownership paired with serialized nodes by one object walk. UUIDs
 /// are admission identities, never keys for matching distinct object states.
 #[derive(Debug)]
@@ -273,7 +291,7 @@ pub(super) struct TransferredVehicleTree {
     source_id: u32,
     kind: VehicleTreeKind,
     name: String,
-    state: super::entity_initialization::TransferredEntityState,
+    pub(super) state: super::entity_initialization::TransferredEntityState,
     /// `None` is an unspawned saved slot, at exactly the same NBT child index.
     passengers: Vec<Option<TransferredVehicleTree>>,
 }
@@ -416,6 +434,9 @@ pub(super) fn with_raw(mut modelled: Tag, raw: Option<&Tag>) -> Tag {
     let on_ground = entity_nbt::flag(&modelled, "OnGround");
     let no_gravity = entity_nbt::flag(&modelled, "NoGravity");
     entity_nbt::write_saved_flags(&mut modelled, on_ground, no_gravity);
+    // The overlay above restores the loaded compound's legacy keys; a 26.3
+    // save carries only the current fields (see `strip_legacy_entity_keys`).
+    entity_nbt::strip_legacy_entity_keys(&mut modelled);
     modelled
 }
 
@@ -1091,9 +1112,8 @@ impl Game<'_> {
         uuid: Option<[i32; 4]>,
         transferred: Option<super::entity_initialization::TransferredEntityState>,
     ) {
-        let drawn = self.world.random.next_int_bound(100_000).unwrap_or(0);
-        if let Some(mut c) = super::dragon::Crystal::from_nbt(&tag, drawn) {
-            c.time = super::dragon::Crystal::start_time(c.position, drawn, self.clock.still());
+        if let Some(mut c) = super::dragon::Crystal::from_nbt(&tag, 0) {
+            c.time = super::dragon::Crystal::initial_time(c.position, self.clock.still());
             // EndCrystal's constructor takes an id from the
             // entity counter.
             self.next_entity += 1;
@@ -1500,22 +1520,26 @@ impl Game<'_> {
         let attach = self.uuid_for(vehicle);
         Some((root_vehicle_tag(attach, entity), root, attach))
     }
-    /// `PlayerList.remove`: the root vehicle and its passengers leave the
-    /// world with the player (`setRemoved(UNLOADED_WITH_PLAYER)`).
-    pub(super) fn remove_vehicle_tree(&mut self, root: u32) {
-        // The mobs `put_mob_passengers` saves under each vehicle of the tree.
+    /// Every entity of the vehicle tree at `root`: the mobs `put_mob_passengers`
+    /// saves under each vehicle, and the riders of other kinds the slots name.
+    fn vehicle_tree_ids(&self, root: u32) -> Vec<u32> {
         let mounts: Vec<(u32, Option<u32>)> = self
             .mob_objects()
             .filter(|m| !m.removed)
             .map(|m| (m.id, m.extra.mount))
             .collect();
         let mut gone = vehicle_tree(root, &mounts);
-        // And the riders of other kinds that the slots name.
         for id in self.passenger_tree(root) {
             if !gone.contains(&id) {
                 gone.push(id);
             }
         }
+        gone
+    }
+    /// `PlayerList.remove`: the root vehicle and its passengers leave the
+    /// world with the player (`setRemoved(UNLOADED_WITH_PLAYER)`).
+    pub(super) fn remove_vehicle_tree(&mut self, root: u32) {
+        let gone = self.vehicle_tree_ids(root);
         self.mobs.retain(|m| !gone.contains(&m.id));
         self.persist.off_level.retain(|id, _| !gone.contains(id));
         for &id in &gone {
@@ -1566,7 +1590,7 @@ impl Game<'_> {
         &mut self,
         uuid: [i32; 4],
         raw: Option<&Tag>,
-    ) -> Option<u32> {
+    ) -> SavedVehicle {
         self.restore_saved_vehicle_from(uuid, raw, None)
     }
 
@@ -1575,18 +1599,29 @@ impl Game<'_> {
         uuid: [i32; 4],
         raw: Option<&Tag>,
         player: Option<u128>,
-    ) -> Option<u32> {
+    ) -> SavedVehicle {
         if let Some(id) = self.vehicle_by_uuid(uuid) {
-            return Some(id);
+            return SavedVehicle::Restored(id);
         }
-        let mut tag = raw?.get("RootVehicle")?.get("Entity")?.clone();
-        let root_uuid = entity_nbt::uuid(&tag)?;
+        let Some(mut tag) = raw
+            .and_then(|raw| raw.get("RootVehicle"))
+            .and_then(|vehicle| vehicle.get("Entity"))
+            .cloned()
+        else {
+            return SavedVehicle::Retry;
+        };
+        let Some(root_uuid) = entity_nbt::uuid(&tag) else {
+            return SavedVehicle::Retry;
+        };
         self.load_entity_types();
         if !self.passenger_creatable(&tag) {
-            return None;
+            return SavedVehicle::Retry;
         }
+        let mut spawned = false;
         if self.vehicle_by_uuid(root_uuid).is_none() {
-            let at = entity_nbt::position(&tag)?;
+            let Some(at) = entity_nbt::position(&tag) else {
+                return SavedVehicle::Retry;
+            };
             let key = (
                 (at.x.floor() as i32).div_euclid(16),
                 (at.z.floor() as i32).div_euclid(16),
@@ -1610,9 +1645,34 @@ impl Game<'_> {
                     imported: held,
                 }
             }));
+            spawned = true;
         }
         self.persist.restored.insert(uuid);
-        self.vehicle_by_uuid(uuid)
+        match self.vehicle_by_uuid(uuid) {
+            Some(id) => SavedVehicle::Restored(id),
+            // `ServerPlayer.loadAndSpawnParentVehicle`: the Attach UUID is in
+            // neither the root vehicle nor its indirect passengers (its type
+            // failed to spawn), so the tree this restore spawned is discarded
+            // and the player does not ride. A tree that was already in the
+            // world is not this restore's to discard: it may yet gain its
+            // Attach when its passengers load, so it is retried instead.
+            None if spawned => match self.vehicle_by_uuid(root_uuid) {
+                Some(root_id) => {
+                    // Vanilla's `discard()` destroys the tree: its scores and
+                    // teams leave with it. Notify before `remove_vehicle_tree`
+                    // forgets the UUIDs, or the destruction sweep (which only
+                    // sees retained UUIDs) can no longer clear them. Logout
+                    // unloading keeps the unload semantics and retains them.
+                    for id in self.vehicle_tree_ids(root_id) {
+                        self.score_destroyed_vehicle_once(id);
+                    }
+                    self.remove_vehicle_tree(root_id);
+                    SavedVehicle::Discarded
+                }
+                None => SavedVehicle::Retry,
+            },
+            None => SavedVehicle::Retry,
+        }
     }
     /// `ServerPlayer.loadAndSpawnParentVehicle`: the ride the player's file
     /// names, once the vehicle is in the world.
@@ -1628,14 +1688,18 @@ impl Game<'_> {
             return;
         };
         let raw = self.level.player_extra.clone();
-        let Some(id) = self.restore_saved_vehicle(uuid, raw.as_ref()) else {
-            return;
+        let id = match self.restore_saved_vehicle(uuid, raw.as_ref()) {
+            SavedVehicle::Restored(id) => Some(id),
+            // The spawned tree was discarded for want of its Attach: the
+            // file's ride is gone, not pending a retry that respawns it.
+            SavedVehicle::Discarded => None,
+            SavedVehicle::Retry => return,
         };
         if let Some(Tag::Compound(p)) = &mut self.level.player_extra {
             p.remove(&"RootVehicle".into());
         }
         self.pending_vehicle = None;
-        self.riding = Some(id);
+        self.riding = id;
     }
     /// A mob's entity tag with the mobs riding it under `Passengers`.
     pub(super) fn mob_tree_nbt(&mut self, i: usize) -> Tag {
@@ -2370,7 +2434,7 @@ impl Game<'_> {
     }
 
     /// A loaded projectile's `Owner`: living hit credit and vehicle collision identity.
-    fn claim_owner(&self, p: &mut horizon_client::projectiles::Projectile) {
+    pub(in crate::game) fn claim_owner(&self, p: &mut horizon_client::projectiles::Projectile) {
         let Some(uuid) = p.owner_uuid else {
             return;
         };
@@ -2581,8 +2645,9 @@ impl Game<'_> {
         let (id, at) = (self.rockets[i].id, self.rockets[i].position);
         keys.contains(&chunk_of(at)).then(|| {
             let uuid = self.uuid_for(id);
-            let tag =
+            let mut tag =
                 self.rockets[i].to_nbt(uuid, self.level.player_uuid, self.persist.raw.get(&id));
+            self.save_portal_cooldown(id, &mut tag);
             (chunk_of(at), tag)
         })
     }
@@ -2594,7 +2659,8 @@ impl Game<'_> {
         let (id, at) = (self.tridents[i].id, self.tridents[i].position);
         keys.contains(&chunk_of(at)).then(|| {
             let (uuid, reg) = (self.uuid_for(id), self.pack.assets.registry);
-            let tag = self.tridents[i].to_nbt(uuid, reg, self.persist.raw.get(&id));
+            let mut tag = self.tridents[i].to_nbt(uuid, reg, self.persist.raw.get(&id));
+            self.save_portal_cooldown(id, &mut tag);
             (chunk_of(at), tag)
         })
     }
@@ -5431,7 +5497,11 @@ mod restored_vehicle_transfer_tests {
                     "RootVehicle",
                     Tag::compound([("Entity", destination_tag.clone())]),
                 )]);
-                let destination = game.restore_saved_vehicle(uuid, Some(&wrapper)).unwrap();
+                let SavedVehicle::Restored(destination) =
+                    game.restore_saved_vehicle(uuid, Some(&wrapper))
+                else {
+                    panic!("the saved vehicle restores onto its root");
+                };
                 assert_eq!(game.restored_vehicle(uuid), Some(destination));
                 let destination_child = game.mob_passenger_ids(destination)[0];
                 let original_rider = game.mob_object(destination).unwrap().extra.rider;

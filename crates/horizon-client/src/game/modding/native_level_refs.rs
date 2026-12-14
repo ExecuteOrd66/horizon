@@ -48,6 +48,162 @@ pub(super) fn world_brightness(world: &World, layer: LightLayer, pos: [i32; 3]) 
     })
 }
 
+/// Read-only view of one level for `Behaviours::fire_odds_read_only` and the
+/// `fire_odds` block-part hook.
+struct FireOddsView<'g, 'a> {
+    game: &'g Game<'a>,
+    world: &'g World,
+    level: LevelRef,
+    dimension: horizon_core::dimension::Dimension,
+    authoritative: bool,
+    random: horizon_core::random::LegacyRandom,
+}
+
+super::native_tags::impl_tags!(FireOddsView<'_, '_>, view, view.game.native_tag_items());
+
+impl horizon_world::level::BlockEntityNeighbors for FireOddsView<'_, '_> {}
+
+impl horizon_world::level::LevelAccess for FireOddsView<'_, '_> {
+    fn block_state(&self, pos: BlockPos) -> BlockStateId {
+        self.world.block(pos.x, pos.y, pos.z)
+    }
+    fn set_raw(&mut self, _pos: BlockPos, _state: BlockStateId) -> Option<BlockStateId> {
+        None
+    }
+    fn is_loaded(&self, pos: BlockPos) -> bool {
+        self.world.loaded(pos.x, pos.z)
+    }
+    fn random(&mut self) -> &mut horizon_core::random::LegacyRandom {
+        &mut self.random
+    }
+    fn game_time(&self) -> i64 {
+        self.world.game_time
+    }
+    fn min_y(&self) -> i32 {
+        self.world.shape.min_y
+    }
+    fn max_y(&self) -> i32 {
+        self.world.shape.max_y()
+    }
+    fn dimension(&self) -> horizon_core::dimension::Dimension {
+        self.dimension
+    }
+    fn is_client_side(&self) -> bool {
+        !self.authoritative
+    }
+    fn before_fire_odds(
+        &self,
+        state: BlockStateId,
+        pos: BlockPos,
+        face: Direction,
+        odds: &mut Option<(i32, i32)>,
+    ) {
+        if !self.authoritative
+            || !super::api_values::block_state::block_listens(mod_api::HookId::FireOdds, state)
+        {
+            return;
+        }
+        use super::api_values::TryIntoApi;
+        let Ok(state) = state.try_into_api() else {
+            return;
+        };
+        mod_api::dispatch_fire_odds(self, self.dimension, state, pos, face, odds);
+    }
+}
+
+impl mod_api::LevelHost for FireOddsView<'_, '_> {
+    fn block_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::BlockState> {
+        use super::api_values::TryIntoApi;
+        self.world.block(x, y, z).try_into_api().ok()
+    }
+    fn state_block(&self, state: mod_api::BlockState) -> Option<&str> {
+        use super::api_values::TryIntoEngine;
+        self.game
+            .pack
+            .assets
+            .registry
+            .state(state.try_into_engine(&()).ok()?)
+            .map(|s| &*s.name)
+    }
+    fn block_state_id(&self, name: &str) -> Option<mod_api::BlockState> {
+        use super::api_values::TryIntoApi;
+        self.game.block_state_id(name)?.try_into_api().ok()
+    }
+    fn block_state_default(&self, block: mod_api::BlockKey) -> Option<mod_api::BlockState> {
+        use super::api_values::TryIntoApi;
+        self.game.block_state_default(block)?.try_into_api().ok()
+    }
+    fn state_string(&self, state: mod_api::BlockState) -> Option<String> {
+        use super::api_values::TryIntoEngine;
+        self.game
+            .block_state_string(state.try_into_engine(&()).ok()?)
+    }
+    fn min_y(&self) -> i32 {
+        self.world.shape.min_y
+    }
+    fn height(&self) -> i32 {
+        self.world.shape.height
+    }
+    fn block_in_tag(&self, block: mod_api::BlockKey, tag: &str) -> Option<bool> {
+        super::native_world_read::block_in_tag(block, tag)
+    }
+    fn tags(&self) -> &dyn mod_api::Tags {
+        self
+    }
+    fn fluid_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::FluidState> {
+        self.world
+            .is_loaded_at(x, y, z)
+            .then(|| self.world.block(x, y, z))
+            .and_then(|state| self.game.state_fluid_state(state))
+    }
+    fn state_fluid_state(&self, state: mod_api::BlockState) -> Option<mod_api::FluidState> {
+        use super::api_values::TryIntoEngine;
+        self.game
+            .state_fluid_state(state.try_into_engine(&()).ok()?)
+    }
+    fn fluid_in_tag(&self, fluid: &str, tag: &str) -> Option<bool> {
+        Some(super::native_world_read::fluid_in_tag(
+            self.game.items(),
+            fluid,
+            tag,
+        ))
+    }
+    fn state_with_property(
+        &self,
+        state: mod_api::BlockState,
+        key: &str,
+        value: &str,
+    ) -> Option<mod_api::BlockState> {
+        use super::api_values::{TryIntoApi, TryIntoEngine};
+        super::native_hooks::with_property(
+            self.game.pack.assets.registry,
+            state.try_into_engine(&()).ok()?,
+            key,
+            value,
+        )?
+        .try_into_api()
+        .ok()
+    }
+    fn brightness(&self, layer: LightLayer, pos: [i32; 3]) -> i32 {
+        world_brightness(self.world, layer, pos)
+    }
+    fn raw_brightness(&self, pos: [i32; 3], sky_darken: i32) -> i32 {
+        self.brightness(LightLayer::Block, pos)
+            .max(self.brightness(LightLayer::Sky, pos) - sky_darken)
+    }
+    fn is_loaded(&self, [x, y, z]: [i32; 3]) -> bool {
+        self.world.is_loaded_at(x, y, z)
+    }
+    fn is_raining_at(&self, pos: [i32; 3]) -> bool {
+        self.game
+            .level_is_raining_at(self.level, pos)
+            .unwrap_or(false)
+    }
+    fn enabled_features(&self) -> mod_api::FeatureFlags {
+        mod_api::FeatureFlags::new(self.game.enabled_feature_ids().clone())
+    }
+}
+
 /// A mod's registry id or `#tag`, namespaced as a command argument is.
 fn normalized_selector(id: &str) -> String {
     use horizon_client::command::args::normalized;
@@ -911,6 +1067,83 @@ impl Game<'_> {
         let state = self.level_block_state(level, pos)?;
         self.native_level_signals(level, |s| s.is_redstone_conductor(state, block_pos(pos)))
     }
+    /// Validate `level`, `pos` and `state` for a read-only block query on either side,
+    /// guarding against nested queries.
+    fn native_level_block_query<R>(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockStateId,
+        f: impl FnOnce(&World, bool) -> R,
+    ) -> Result<R, mod_api::LevelReadError> {
+        use std::cell::Cell;
+        thread_local! {
+            static IN_BLOCK_QUERY: Cell<bool> = const { Cell::new(false) };
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                IN_BLOCK_QUERY.with(|busy| busy.set(false));
+            }
+        }
+        let entered = IN_BLOCK_QUERY.with(|busy| {
+            if busy.get() {
+                false
+            } else {
+                busy.set(true);
+                true
+            }
+        });
+        if !entered {
+            return Err(mod_api::LevelReadError::Unavailable);
+        }
+        let _reset = Reset;
+
+        let (world, authoritative) = if self.is_logical_server() {
+            (self.native_level_world_result(level)?, true)
+        } else {
+            if !self.remote.as_ref().is_some_and(|r| r.logged_in) {
+                return Err(mod_api::LevelReadError::Unavailable);
+            }
+            if !self.level_handle_current(level) {
+                return Err(mod_api::LevelReadError::Stale);
+            }
+            let world = self
+                .client_view_world(level)
+                .ok_or(mod_api::LevelReadError::Unavailable)?;
+            (world, false)
+        };
+        if !world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.pack.assets.registry.state(state).is_none()
+        {
+            return Err(mod_api::LevelReadError::Unavailable);
+        }
+        Ok(f(world, authoritative))
+    }
+    /// `FireBlock.getIgniteOdds` and `getBurnOdds` for `state` at `pos` from `face`,
+    /// through the same block-part -> `neoforge:flammable` data-map -> vanilla-table
+    /// priority chain as fire spread.
+    pub(super) fn level_fire_odds(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockStateId,
+        face: Direction,
+    ) -> Result<(i32, i32), mod_api::LevelReadError> {
+        self.native_level_block_query(level, pos, state, |world, authoritative| {
+            let view = FireOddsView {
+                game: self,
+                world,
+                level,
+                dimension: super::Dim::from_id(level.dimension_id()).level(),
+                authoritative,
+                random: horizon_core::random::LegacyRandom::new(0),
+            };
+            self.res
+                .behaviours()
+                .fire_odds_read_only(&view, state, block_pos(pos), face)
+        })
+    }
     /// Whether `pos` is inside the world's height and its chunk is loaded
     /// (`Level.isLoaded`, which is false outside `isInValidBounds`): a block
     /// read or write there finds the world. False on a client or for a stale
@@ -919,6 +1152,28 @@ impl Game<'_> {
     pub(super) fn level_is_loaded(&self, level: LevelRef, pos: [i32; 3]) -> bool {
         self.native_level_read_world(level)
             .is_some_and(|w| w.is_loaded_at(pos[0], pos[1], pos[2]))
+    }
+    /// Whether `pos` is inside a village (`ServerLevel.isVillage`: within one section of an
+    /// occupied village POI section, using the same occupied POI sections as raid logic).
+    /// Reads already-loaded chunks only, without loading chunks or adding tickets.
+    pub(super) fn level_is_village(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Result<bool, mod_api::LevelReadError> {
+        let world = self.native_level_world_result(level)?;
+        if !world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return Err(mod_api::LevelReadError::Unavailable);
+        }
+        let mobs: &[horizon_client::mobs::Mob] = if level.dimension() == self.dim.key() {
+            &self.mobs
+        } else {
+            self.levels
+                .parked_mobs_of(level.dimension_id())
+                .ok_or(mod_api::LevelReadError::Stale)?
+        };
+        let centers = self.village_centers_for(world, mobs);
+        Ok(horizon_gameplay::village_siege::is_village(&centers, pos))
     }
     /// The stored light of one layer at `pos` (`BlockAndLightGetter.getBrightness`), 0 to 15.
     /// None as for `block_state`: a position that isn't loaded has no light to read.
@@ -1088,6 +1343,26 @@ impl Game<'_> {
             .and_then(|map| map.paint(colors))
             .unwrap_or(false)
     }
+    /// Reads the per-map mod data entry stored under `key` on map `id`.
+    pub(super) fn level_map_custom_data(
+        &self,
+        level: LevelRef,
+        id: i32,
+        key: &str,
+    ) -> Option<horizon_core::nbt::Compound> {
+        if key.is_empty() || !self.level_handle_current(level) {
+            return None;
+        }
+        if self.is_logical_server() {
+            self.with_map(id, |map| map.custom_data.get(key).cloned())
+                .flatten()
+        } else {
+            self.maps
+                .data
+                .get(&id)
+                .and_then(|map| map.custom_data.get(key).cloned())
+        }
+    }
     /// `MapItemSavedData.setLocked` for a mod's call (`set_locked`). False on a client, for a
     /// stale handle and a map nothing made; true otherwise, the flag set as given.
     pub(super) fn level_set_map_locked(&mut self, level: LevelRef, id: i32, locked: bool) -> bool {
@@ -1099,6 +1374,22 @@ impl Game<'_> {
                 map.set_locked(locked);
                 true
             }
+            None => false,
+        }
+    }
+    /// Writes or removes a per-map mod data entry under `key` on map `id`.
+    pub(super) fn level_set_map_custom_data(
+        &mut self,
+        level: LevelRef,
+        id: i32,
+        key: &str,
+        data: Option<horizon_core::nbt::Compound>,
+    ) -> bool {
+        if key.is_empty() || !self.native_world_data_allowed(level) {
+            return false;
+        }
+        match self.map(id) {
+            Some(map) => map.set_custom_data(key, data),
             None => false,
         }
     }
@@ -2094,7 +2385,7 @@ mod tests {
             // update to save and unload, including their entity data.
             let old = std::sync::Arc::new(horizon_client::chunk::Chunk::empty(-40, 40));
             game.world.chunks.insert((-40, 40), old.clone());
-            game.world.modified.insert((-40, 40));
+            game.world.mark_dirty((-40, 40));
             assert!(!game.chunk_loaded(far));
             assert!(game.chunk_set_forced(far, true));
             assert!(game.chunk_loaded(far), "loaded before returning");
@@ -2371,7 +2662,11 @@ mod tests {
             assert!(game.streaming.mod_tickets().holds((51, 51)));
             drop(guard);
             let _other = in_mod("other");
-            assert_eq!(game.chunk_request_ticket_state(held), None, "not the owner's");
+            assert_eq!(
+                game.chunk_request_ticket_state(held),
+                None,
+                "not the owner's"
+            );
             assert!(!game.chunk_request_ticket_release(held));
             drop(_other);
             let _guard = in_mod("machines");
@@ -4057,7 +4352,8 @@ mod environment_read_tests {
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;
         }
-        let mut game = crate::game::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         game.world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
@@ -4085,5 +4381,97 @@ mod environment_read_tests {
             Some(Vec::new())
         );
         assert_eq!(unloaded.sections_with_block(&game, ore_key), None);
+    }
+
+    #[test]
+    fn level_is_village_reads_occupied_poi_sections_without_loading_chunks() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        for x in 0..=2 {
+            for z in 0..=2 {
+                game.world
+                    .chunks
+                    .insert((x, z), Arc::new(Chunk::empty(x, z)));
+            }
+        }
+        let registry = game.pack.assets.registry;
+        let air = registry.default_state("minecraft:air").unwrap();
+        let foot = registry.default_state("minecraft:white_bed").unwrap();
+        let mut head_state = registry.state(foot).unwrap().clone();
+        head_state.properties.insert("part".into(), "head".into());
+        let head = registry.id(&head_state).unwrap();
+        game.world.set(2, 64, 2, foot).unwrap();
+        game.world.set(2, 64, 1, head).unwrap();
+
+        let level = <dyn mod_api::Host>::level(&game, "minecraft:overworld").unwrap();
+        let chunks_before = (game.world.chunks.len(), game.streaming.pending());
+
+        // An unclaimed bed is not an occupied village POI.
+        assert_eq!(level.is_village(&game, [2, 64, 1]), Ok(false));
+
+        // Claim the bed with a living villager.
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:villager")
+            .unwrap()
+            .clone();
+        let mut villager = horizon_client::mobs::Mob::new(
+            1,
+            kind,
+            horizon_core::geometry::Vec3::new(3.5, 64.0, 2.5),
+            0.0,
+        );
+        villager.extra.bed = Some([2, 64, 1]);
+        game.mobs.push(villager);
+
+        // Same section and neighboring sections (Chebyshev distance <= 1) answer true.
+        assert_eq!(level.is_village(&game, [2, 64, 1]), Ok(true));
+        assert_eq!(level.is_village(&game, [16, 64, 1]), Ok(true));
+        assert_eq!(level.is_village(&game, [16, 80, 16]), Ok(true));
+        // Two sections away answers false.
+        assert_eq!(level.is_village(&game, [32, 64, 1]), Ok(false));
+
+        // Querying an unloaded chunk or out-of-bounds y returns Unavailable without loading chunks.
+        assert_eq!(
+            level.is_village(&game, [80, 64, 80]),
+            Err(mod_api::LevelReadError::Unavailable)
+        );
+        assert_eq!(
+            level.is_village(&game, [2, 400, 1]),
+            Err(mod_api::LevelReadError::Unavailable)
+        );
+        assert_eq!(
+            (game.world.chunks.len(), game.streaming.pending()),
+            chunks_before,
+            "is_village must not load or queue chunks"
+        );
+
+        // Removing the claimed bed head ends the village claim immediately.
+        game.world.set(2, 64, 1, air).unwrap();
+        assert_eq!(level.is_village(&game, [2, 64, 1]), Ok(false));
+
+        // Stale epoch, unopened dimension, and client execution role return typed errors.
+        let stale = LevelRef::new(
+            mod_api::WorldEpoch::new(level.epoch().get() + 1),
+            mod_api::DimensionKey::OVERWORLD,
+        );
+        assert_eq!(
+            stale.is_village(&game, [2, 64, 1]),
+            Err(mod_api::LevelReadError::Stale)
+        );
+        let unopened = LevelRef::new(level.epoch(), mod_api::DimensionKey::NETHER);
+        assert_eq!(
+            unopened.is_village(&game, [2, 64, 1]),
+            Err(mod_api::LevelReadError::Stale)
+        );
+        game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
+        assert_eq!(
+            level.is_village(&game, [2, 64, 1]),
+            Err(mod_api::LevelReadError::Unavailable)
+        );
     }
 }

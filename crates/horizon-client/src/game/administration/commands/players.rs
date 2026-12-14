@@ -192,7 +192,7 @@ impl Game<'_> {
         let limited = s.distance.is_some()
             || s.pos.iter().any(Option::is_some)
             || s.delta.iter().any(Option::is_some);
-        let alive = matches!(s.kind, 'e' | 'n');
+        let alive = matches!(s.kind, 'e' | 'n') && s.token.is_none();
         let here = self.dim.id();
         let in_place = self.lan_acting.filter(|_| self.player.is_some());
         self.lan
@@ -591,6 +591,36 @@ mod game_tests {
             assert!(
                 !ok && said.contains("permissions.requires.player"),
                 "{said}"
+            );
+        });
+    }
+
+    /// #20506: `LivingEntity.kill` runs `die` inside the command, so the
+    /// death is applied (and its message sent) before `/kill` reports its
+    /// feedback, not on the guest's next tick.
+    #[test]
+    #[ignore = "daily"]
+    fn killing_a_guest_applies_its_death_inside_the_command() {
+        use crate::game::native_player_death::tests::add_guest;
+        with_game(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            add_guest(game);
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.loaded = true);
+            let (ok, said) = run(game, "kill guest");
+            assert!(ok, "{said}");
+            assert!(
+                game.lan.as_ref().unwrap().hub.guests[0].dead,
+                "the death applied inside the command"
+            );
+            assert!(
+                said.contains("commands.kill.success.single"),
+                "the kill feedback: {said}"
             );
         });
     }

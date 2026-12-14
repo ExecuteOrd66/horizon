@@ -62,6 +62,7 @@ fn quick_play_server(saves: &std::path::Path, address: &str, name: String) -> Pe
     horizon_client::multiplayer::remember_direct_join(saves, address);
     PendingWorldEntry::Server {
         address: address.to_owned(),
+        server_name: None,
         name,
         cookies: None,
         lan: false,
@@ -85,7 +86,7 @@ impl StartupMenu {
                 .map(|folder| PendingWorldEntry::Local {
                     folder: folder.clone(),
                     name: None,
-                    seed: Some(options.seed),
+                    seed: options.seed,
                     creative: options.creative,
                     create: None,
                     existing_only: false,
@@ -269,8 +270,10 @@ impl StartupMenu {
                 address,
                 lan,
                 realm,
+                server_name,
             } => PendingWorldEntry::Server {
                 address,
+                server_name,
                 name: player_name,
                 cookies: None,
                 lan,
@@ -1425,6 +1428,7 @@ impl Loading {
                 .options
                 .draw_overlays(batch, &gui.atlas, self.menu.cursor);
         } else if let Some(title) = &mut self.menu.title {
+            title.mods = self.settings.mods.installed.len();
             title.poll_backup();
             if std::mem::take(&mut title.onboarding_finished) {
                 // Options.onboardingAccessibilityFinished.
@@ -1441,6 +1445,7 @@ impl Loading {
                 Some(Ok(loaded)) => Some(&*loaded.pack.item_renderer),
                 _ => None,
             };
+            title.set_title_banner_parallax(self.settings.extras.title_banner_parallax);
             title.draw_with_items(
                 &gui.atlas,
                 items,
@@ -1504,7 +1509,7 @@ impl Loading {
 
 /// The Mods screen before a game exists lists the installed packages as `Game::start_mods`
 /// does, without what loading finds out (refusals, the native mods built in).
-fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
+pub(super) fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
     use horizon_client::mod_list::{DIR, Installed, ModInfo};
     mods.installed.clear();
     mods.info.clear();
@@ -2059,12 +2064,13 @@ mod tests {
                 address: "localhost:25565".into(),
                 lan: true,
                 realm: false,
+                server_name: Some("Hub".into()),
             },
             "Guest".into(),
         );
         assert!(
-            matches!(menu.pending.take(), Some(PendingWorldEntry::Server { address, name, lan: true, .. })
-            if address == "localhost:25565" && name == "Guest")
+            matches!(menu.pending.take(), Some(PendingWorldEntry::Server { address, server_name, name, lan: true, .. })
+            if address == "localhost:25565" && name == "Guest" && server_name.as_deref() == Some("Hub"))
         );
         assert!(menu.pending.take().is_none(), "an entry is consumed once");
     }
