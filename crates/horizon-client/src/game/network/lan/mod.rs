@@ -2346,7 +2346,7 @@ impl Game<'_> {
             let idle = idle_at(d.position);
             let place = super::lan_idle::Place {
                 position: [d.position.x, d.position.y, d.position.z],
-                rotation: (0.0, 0.0, 0.0),
+                rotation: (d.rotation[0], d.rotation[1], d.rotation[0]),
                 on_ground: d.on_ground,
                 velocity: [d.velocity.x, d.velocity.y, d.velocity.z],
             };
@@ -2356,6 +2356,7 @@ impl Game<'_> {
                 && !d.needs_sync;
             let e = out.add(d.id as i32, entity_uuid(d.id), "minecraft:item");
             e.position = place.position;
+            (e.yaw, e.pitch, e.head_yaw) = place.rotation;
             e.on_ground = place.on_ground;
             e.velocity = place.velocity;
             (e.idle, e.bare) = (idle, bare);
@@ -2377,6 +2378,12 @@ impl Game<'_> {
             if self.tracked_entity_glowing(d.id) {
                 e.meta.push((0, serializer::BYTE, Value::Byte(0x40)));
             }
+            // Entity.DATA_NO_GRAVITY.
+            if d.no_gravity {
+                e.meta.push((5, serializer::BOOLEAN, Value::Bool(true)));
+            }
+            e.defaults
+                .push((5, serializer::BOOLEAN, Value::Bool(false)));
             e.meta.push((8, serializer::ITEM_STACK, Value::Item(stack)));
         }
         for o in self.orbs.iter().filter(|o| o.id > after) {
@@ -4705,6 +4712,62 @@ mod tests {
             .unwrap();
         assert_eq!(packet.entries[id as usize].id, "demo:world_heat");
         assert!(packet.entries[id as usize].data.is_some());
+    }
+
+    /// `TagLoader` binds a world's biome tags against that world's biome
+    /// registry: a tag naming a biome its pack adds loads on the first lazy
+    /// wire load, rather than failing against the built-in biomes alone.
+    #[test]
+    #[ignore = "daily"]
+    fn pack_biome_tags_bind_against_the_worlds_biomes() {
+        use super::sync::{SyncCache, cached_sync_data, initialize_world_sync_data};
+        use horizon_client::lan::data::BIOME_REGISTRY;
+        use horizon_world::{damage_source::Catalog, loot::PackOverlay};
+        use std::{path::Path, sync::Arc};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        let item_data = sync_test_items(&root);
+        let damage = Catalog::load(&root, &PackOverlay::NONE).unwrap();
+        let oasis = serde_json::json!({
+            "has_precipitation": true, "temperature": 0.8, "downfall": 0.4,
+            "effects": {"water_color": 4159204}, "spawners": {}, "spawn_costs": {},
+            "carvers": [], "features": []
+        });
+        let files = vec![
+            (
+                "worldgen/biome/demo:oasis".into(),
+                vec![oasis.to_string().into_bytes()],
+            ),
+            (
+                "tags/demo:worldgen/biome/wet".into(),
+                vec![br#"{"values":["demo:oasis","minecraft:plains"]}"#.to_vec()],
+            ),
+        ];
+        let overlay = PackOverlay::new(&files);
+        let builtin = horizon_client::biome::Biomes::load(
+            &horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+        )
+        .unwrap();
+        let world = Arc::new(builtin.with_packs([("demo:oasis", &oasis)]));
+        let mut cache = SyncCache {
+            biomes: Some(world.clone()),
+            ..Default::default()
+        };
+        initialize_world_sync_data(&mut cache, &root, &overlay, &damage, &item_data).unwrap();
+        let sync = cached_sync_data(&mut cache, &root, &overlay, &item_data).unwrap();
+        let biome_tags = sync
+            .tags
+            .registries
+            .iter()
+            .find(|r| r.registry == BIOME_REGISTRY)
+            .expect("biome tags are synced");
+        let wet = biome_tags
+            .tags
+            .iter()
+            .find(|t| t.name == "demo:wet")
+            .expect("the pack's tag naming its own biome loads");
+        assert_eq!(wet.ids.len(), 2);
     }
 
     #[test]

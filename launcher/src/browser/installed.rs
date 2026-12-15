@@ -467,7 +467,10 @@ pub(super) fn put(
     for step in steps {
         let p = &step.project;
         let old = installed.find(p.source, &p.id).cloned();
-        if old.as_ref().is_some_and(|o| o.version == step.version.id) {
+        if old
+            .as_ref()
+            .is_some_and(|o| o.version == step.version.id && still_there(home, o))
+        {
             done.push(old.expect("checked"));
             continue;
         }
@@ -575,6 +578,13 @@ pub fn remove(home: &Path, name: &str) -> Result<Entry, String> {
     Ok(entry)
 }
 
+/// Whether `entry`'s file is still where the list says: an entry whose file
+/// was deleted (or trashed) must be installed again, not reported as done. A
+/// turned-off Java mod keeps its file under `.disabled`.
+fn still_there(home: &Path, entry: &Entry) -> bool {
+    !super::java_instance::is_on(home, entry) || !file_missing(home, entry)
+}
+
 /// Whether `entry`'s file is not found. Any other error reading it is not this.
 pub fn file_missing(home: &Path, entry: &Entry) -> bool {
     entry.path(home).is_some_and(|path| {
@@ -678,7 +688,16 @@ pub fn install_datapack(
                     }
                 )
             })?;
-            let file = version.file().expect("pick keeps versions with a file");
+            // A combined version may list the mod jar first (primary) with
+            // the data-pack zip beside it: only the zip installs as a data
+            // pack. A version with no zip keeps the old pick (and its error).
+            let file = version
+                .files
+                .iter()
+                .find(|f| f.primary && f.name.ends_with(".zip"))
+                .or_else(|| version.files.iter().find(|f| f.name.ends_with(".zip")))
+                .or_else(|| version.file())
+                .expect("pick keeps versions with a file");
             source
                 .fetch(file, folder, progress)
                 .map(|zip| (zip, version.number.clone()))

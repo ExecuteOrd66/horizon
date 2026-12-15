@@ -2964,6 +2964,13 @@ fn item_entity_to_nbt_saved(e: &ItemEntity, uuid: [i32; 4], raw: Option<&Tag>, i
     } else if let Tag::Compound(map) = &mut tag {
         map.remove(&"Owner".into());
     }
+    // Entity.saveWithoutId writes NoGravity from the live flag, only when set: a
+    // loaded raw copy must not outlive a flag cleared since.
+    if e.no_gravity {
+        put(&mut tag, "NoGravity", Tag::Byte(1));
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove(&"NoGravity".into());
+    }
     tag
 }
 /// `PrimedTnt.readAdditionalSaveData`: `explosion_power`, 4 by default and
@@ -3925,8 +3932,8 @@ pub fn cushion_to_nbt(c: &Cushion, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
         id: "minecraft:cushion",
         uuid,
         position: c.position,
-        motion: Vec3::ZERO,
-        // The cushion never turns: its saved pitch is the one it was loaded with.
+        // `BlockAttachedEntity.tick` leaves the loaded motion and pitch alone.
+        motion: raw.map_or(Vec3::ZERO, loaded_motion),
         rotation: [c.yaw, raw.map_or(0.0, |t| loaded_rotation(t)[1])],
         on_ground,
         fall_distance,

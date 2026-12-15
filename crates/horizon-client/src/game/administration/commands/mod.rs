@@ -918,7 +918,7 @@ impl Game<'_> {
         ordered
     }
 
-    /// The entities of the level in place a selector can find: one walk over
+    /// `EntitySelector.addEntities`: candidates in the level in place. One walk over
     /// the entity lists (a kind added there joins `@e` once it names its
     /// `Target`), then the kinds that are not on the walk. An
     /// unsorted selector lists them in that order.
@@ -945,6 +945,13 @@ impl Game<'_> {
                 .iter()
                 .filter(|c| c.id != 0)
                 .map(|c| Target::Cloud(c.id)),
+        );
+        // Cast hooks live with their players. The acting player's slot survives
+        // a level switch, so only include its hook in its resident level.
+        candidates.extend(
+            self.fishing_hooks_here()
+                .map(|(hook, _)| Target::Hook(hook.id()))
+                .filter(|&target| self.level_holds(target)),
         );
         candidates.extend(self.natural_knot_ids().into_iter().map(Target::Knot));
         // `isRemoved` from a mod's call on, though the sweep has not taken it out.
@@ -4358,6 +4365,32 @@ impl Game<'_> {
         ));
         Ok(count as i32)
     }
+    /// The player UUID for `chat_recipient` on a command source's broadcast:
+    /// the executing player's UUID when the source is a player (guest or host),
+    /// or `0` (nil) when the source is not a player (console, command block, function).
+    fn source_chat_sender(&mut self) -> u128 {
+        match self.command_source {
+            Some(source) => match source.entity {
+                Some(Target::Guest(conn)) => {
+                    self.command_guest(conn).map_or(0, |guest| guest.uuid)
+                }
+                Some(Target::Player) => self.acting_chat_sender(),
+                _ => 0,
+            },
+            None => self.acting_chat_sender(),
+        }
+    }
+
+    fn acting_chat_sender(&mut self) -> u128 {
+        if let Some(uuid) = self.lan_acting_uuid {
+            uuid
+        } else if self.player.is_some() {
+            horizon_client::lan::playerdata::ints_uuid(self.level.ensure_player_uuid())
+        } else {
+            0
+        }
+    }
+
     /// `SayCommand.register`: resolve the source name and broadcast unsigned announcements.
     /// `/me` and `/msg` go through it too; `say.rs` has the lines they send.
     fn cmd_say(&mut self, id: &str, ctx: &Context) -> R<i32> {
@@ -4515,6 +4548,8 @@ mod untranslated_item_name_tests;
 mod air_filter_tests;
 #[cfg(test)]
 mod enchant_player_tests;
+#[cfg(test)]
+mod fishing_bobber_selector_tests;
 #[cfg(test)]
 mod teleport_pitch_tests {
     #[test]

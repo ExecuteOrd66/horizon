@@ -1073,6 +1073,24 @@ impl ClientSession {
         {
             return Ok(None);
         }
+        // A <=1.20.2 client's resource-pack answer is its action alone, with no pack UUID (the
+        // legacy single-pack slot): the pinned packet wants the legacy pack id (0, the id the
+        // push that reached it was given) before the action.
+        if v.at_most(ServerVersion::V1_20_2)
+            && ((state == State::Configuration
+                && pinned == packet_ids::configuration::serverbound::RESOURCE_PACK)
+                || (state == State::Play && pinned == sb::RESOURCE_PACK))
+        {
+            let mut r = Reader::new(&payload);
+            let action = r.varint()?;
+            if r.remaining() != 0 || !(0..=3).contains(&action) {
+                return Err(crate::Error::new("invalid legacy resource-pack response"));
+            }
+            let mut w = Writer::new();
+            w.uuid(0);
+            w.varint(action);
+            payload = w.data;
+        }
         // A <=1.20.3 client's container_button_click carries its container and button ids as
         // signed bytes (the mirror of `translate::v1_20_3::container_button`): widen both.
         if v.at_most(ServerVersion::V1_20_3)
@@ -1482,16 +1500,21 @@ fn update_recipes(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
     for _ in 0..n {
         let mut input = HolderSet::read(&mut r)?;
         let result = SlotDisplay::read(&mut r)?;
-        let mut input_gone = false;
         if let HolderSet::Items(items) = &mut input {
             items.retain(|&id| ids.item.down(id).is_some());
-            input_gone = items.is_empty();
+            // Not sent: the client refuses an ingredient with no item (`Ingredients can't be empty`) and drops
+            // the connection. The positions stay aligned: the menu's button index counts the entries that
+            // accept the stack in the slot (`StonecutterMenu.recipesForInput`, `SingleInputSet.selectByInput`),
+            // and an entry none of whose input items the client has accepts no stack it can hold.
+            if items.is_empty() {
+                continue;
+            }
         }
-        // The entry keeps its place (the server picks by position); a recipe whose input
+        // The entry keeps its place (the server picks by position); a recipe whose result
         // the client has nothing to show for stays, with an empty result.
         let has = |id| down_or_substitute(ids.item, ids.substitutes.item, id).is_some();
         let mut result = result;
-        if input_gone || result.lacks_item(&has) {
+        if result.lacks_item(&has) {
             result = SlotDisplay::Empty;
         } else {
             result.retain_available(&has);
@@ -1805,6 +1828,36 @@ mod tests {
     use crate::buf::Codec;
 
     #[test]
+    fn a_1_20_2_resource_pack_answer_gains_the_legacy_pack_id() {
+        use packet_ids::{configuration::serverbound as cfg_sb, play::serverbound as sb};
+        let find = |state, pinned| {
+            (0..512)
+                .find(|&id| ServerVersion::V1_20_2.serverbound_id_up(state, id) == Some(pinned))
+                .unwrap()
+        };
+        for (state, pinned) in [
+            (State::Configuration, cfg_sb::RESOURCE_PACK),
+            (State::Play, sb::RESOURCE_PACK),
+        ] {
+            let s = ClientSession::new(ServerVersion::V1_20_2);
+            s.reading.store(to_u8(state), Ordering::Release);
+            let (id, body) = s
+                .serverbound(find(state, pinned), vec![3])
+                .unwrap()
+                .unwrap();
+            assert_eq!(id, pinned, "{state:?}");
+            let p =
+                crate::packets::configuration::ResourcePackResponse::read(&mut Reader::new(&body))
+                    .unwrap();
+            assert_eq!((p.id, p.action), (0, 3), "{state:?}");
+            assert!(
+                s.serverbound(find(state, pinned), vec![9]).is_err(),
+                "an action a 1.20.2 client cannot send refuses: {state:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_1_20_3_container_button_click_ids_widen_to_varints() {
         use packet_ids::play::serverbound as sb;
         let s = ClientSession::new(ServerVersion::V1_20_3);
@@ -1917,14 +1970,13 @@ mod tests {
         let mut expected = vec![1, 23];
         expected.extend(b"minecraft:furnace_input");
         expected.extend([1, 0xc4, 0x06]);
-        expected.push(4); // stonecutter recipes (the input-less one kept in place)
+        expected.push(3); // stonecutter recipes (the input-less one is not sent)
         expected.extend([2, 0xc4, 0x06]); // input: the diamond
         expected.extend([3, 2, 0xc4, 0x06, 0, 0]); // item_stack display (1.21.4's type 3): two diamonds
         expected.push(0);
         expected.push(16);
         expected.extend(b"minecraft:planks");
         expected.extend([2, 38]); // item display (1.21.4's type 2): pinned 72's stand-in
-        expected.extend([1, 0]); // input: nothing left, kept in place with an empty result
         expected.extend([2, 0xc4, 0x06]); // input: the diamond again
         expected.push(0); // empty display: its result has no item here
         assert_eq!(r.rest(), &expected[..]);
@@ -2642,6 +2694,24 @@ mod tests {
         s.clientbound(&body(3, &[])).unwrap();
         s.serverbound(3, Vec::new()).unwrap();
         assert_eq!((s.reading(), s.writing()), (State::Play, State::Play));
+    }
+
+    #[test]
+    fn a_1_21_11_client_gets_pinned_game_event_reasons() {
+        let s = ClientSession::new(ServerVersion::V1_21_11);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        // Reasons 9, 10 (elder guardian) and 11 (immediate respawn) are enum ids, not
+        // registry ids: they reach the older client unchanged.
+        for event in [9u8, 10, 11] {
+            let packet = play::Clientbound::GameEvent(play::GameEvent { event, param: 1.5 });
+            let sent = s.clientbound(&packet.encode()).unwrap().unwrap();
+            let mut r = Reader::new(&sent);
+            r.varint().unwrap(); // the packet id, in 1.21.11's numbering
+            let e = play::GameEvent::read(&mut r).unwrap();
+            assert_eq!(e.event, event);
+            assert_eq!(e.param, 1.5);
+        }
     }
 
     #[test]

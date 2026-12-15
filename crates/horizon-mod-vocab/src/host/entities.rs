@@ -628,15 +628,21 @@ pub trait EntitiesBackend {
     fn entity_glowing(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
     /// Returns the entity's no-gravity flag (`Entity.isNoGravity`).
+    /// Dropped items (`ItemEntity.noGravity`) answer too, from the stored flag.
+    /// None for a stale handle.
     #[access(WorldOnly)]
     fn entity_no_gravity(&self, entity: EntityRef) -> Option<bool>;
-    /// Side: server.
-    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`).
+    /// Side: both.
+    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`): players and mobs;
+    /// `None` for other kinds or stale handles. On a client, reads the client's current
+    /// value (the local player and tracked mobs, as synced and, for the local player,
+    /// locally ticked between packets), so the answer can lag or differ from the
+    /// server's authoritative count.
     #[access(WorldOnly)]
     fn entity_ticks_frozen(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
-    /// Ticks the entity has lived (`Entity.tickCount`): mobs, item entities,
-    /// experience orbs and minecarts. Wraps as vanilla's `int` does.
+    /// Ticks the entity has lived (`Entity.tickCount`): players, mobs, item
+    /// entities, experience orbs and minecarts. Wraps as vanilla's `int` does.
     #[access(WorldOnly)]
     fn entity_tick_count(&self, entity: EntityRef) -> Option<i32>;
     /// Side: server.
@@ -1008,6 +1014,23 @@ pub trait EntitiesBackendMut {
         level: PermissionLevel,
     ) -> CommandResult;
     /// Side: server.
+    /// Runs the command `line` (a leading slash allowed) as `EntityRef::run_command`
+    /// does, at the supplied `level`, with its source silenced
+    /// (`CommandSourceStack.withSuppressedOutput`). A player's command still runs
+    /// from their position and rotation with `@s` selecting them and mod-registered
+    /// commands still hear `CommandSource::Player` at `level`, but neither the player
+    /// nor operators receive command feedback or failures. Explicit command effects
+    /// (such as `/say` broadcasts) are not suppressed. Non-player entities already
+    /// use a silent source. Returns whether the command ran; false for a line that
+    /// fails to parse or to run, a stale, removed or unavailable entity, or on a client.
+    #[access(WorldOnly)]
+    fn entity_run_command_silent(
+        &mut self,
+        entity: EntityRef,
+        line: &str,
+        level: PermissionLevel,
+    ) -> bool;
+    /// Side: server.
     /// Turns the entity to `yaw` and `pitch` in degrees (`Entity.setYRot`,
     /// `setXRot`): the pitch wraps and is clamped to -90..90. False for kinds
     /// whose rotation Horizon does not fully store, or an unavailable player.
@@ -1261,7 +1284,9 @@ pub trait EntitiesBackendMut {
     #[access(WorldOnly)]
     fn entity_set_item_frame_rotation(&mut self, entity: EntityRef, rotation: u8) -> bool;
     /// Side: server.
-    /// Sets the mob's no-gravity flag (`Entity.setNoGravity`). Returns false for players and guests.
+    /// Sets the entity's no-gravity flag (`Entity.setNoGravity`).
+    /// Dropped items answer too, and mark themselves for syncing so clients
+    /// receive both the set and the clear. False for a stale handle.
     #[access(WorldOnly)]
     fn entity_set_no_gravity(&mut self, entity: EntityRef, no_gravity: bool) -> bool;
     /// Side: server.

@@ -966,9 +966,13 @@ fn generic(m: &mut Mob) {
             g.add(2, Breed::new(1.0));
             g.add(3, Tempt::new(1.25, m.kind.food.clone(), false));
             g.add(4, FollowParent::new(1.25));
+            // `SetWalkTargetFromLookTarget.create(1.0, 3)` shares the idle
+            // movement RunOne with the stroll; ahead of it here.
+            g.add(5, super::goat::WalkToLookTarget { target_block: None });
             g.add(5, Stroll::avoiding_water(1.0));
             g.add(6, LookAtPlayer::new(6.0));
-            g.add(7, RandomLookAround::default());
+            // No RandomLookAround: GoatAi's idle list has none (its only
+            // look is the sometimes-look at a player, above).
             return;
         }
         g.add(0, Float);

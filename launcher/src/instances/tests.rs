@@ -320,6 +320,47 @@ fn icons_are_a_texture_name_or_a_colour() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// A failure after the folder was made (here: the store cannot be saved into
+/// a read-only data folder) removes it again, instead of leaving an instance
+/// the listing picks up as real.
+#[cfg(unix)]
+#[test]
+fn a_failed_create_removes_the_folder_it_made() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root ignores the read-only mode below, so the save would succeed and
+    // this case would test nothing (pattern as in data_location tests).
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    if unsafe { geteuid() } == 0 {
+        eprintln!(
+            "SKIP a_failed_create_removes_the_folder_it_made: root bypasses chmod;              run as an unprivileged user"
+        );
+        return;
+    }
+    let root = scratch("create-cleanup");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    fs::create_dir_all(&data).unwrap();
+    let writable = data.clone();
+    let result = create_checked_in(&home, &data, "Copy", None, None, |_| {
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o555))
+            .expect("data folder made read-only");
+        Ok(())
+    });
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err(), "the store save fails: {result:?}");
+    assert!(
+        !home.join("instances/copy").exists(),
+        "the folder made for the failed instance is gone"
+    );
+    assert!(
+        !list_in(&home, &data).iter().any(|i| i.id == "copy"),
+        "and no instance is listed for it"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn an_instance_keeps_its_own_version_until_it_follows_updates_again() {
     let root = scratch("version");
@@ -868,6 +909,75 @@ fn groups_sort_case_insensitively_with_their_names() {
         .filter_map(|i| i.group)
         .collect();
     assert_eq!(groups, ["Alpha", "alpha", "beta", "Beta"]);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Accented names fold Unicode case for duplicates and lookup, as they do
+/// in the lists' ordering: `CAFÉ` cannot be created beside `Café`, finds
+/// it, and cannot be renamed onto it.
+#[test]
+fn accented_names_match_case_insensitively_for_duplicates_and_lookup() {
+    let root = scratch("accent-name");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    create_in(&home, &data, "Café", None, None).unwrap();
+    assert!(
+        create_in(&home, &data, "CAFÉ", None, None).is_err(),
+        "the accented duplicate is refused"
+    );
+    assert_eq!(
+        find_in(&list_in(&home, &data), "CAFÉ").unwrap().name,
+        "Café"
+    );
+    create_in(&home, &data, "Other", None, None).unwrap();
+    assert!(
+        edit_in(&home, &data, "Other", |m| m.name = Some("CAFÉ".into())).is_err(),
+        "renaming onto the folded name is refused"
+    );
+    let mut store = Store::load(&data).unwrap();
+    let other = store
+        .instances
+        .iter()
+        .find(|(_, meta)| meta.name.as_deref() == Some("Other"))
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    // A case-only rename of `Café` onto `café`, held by another instance in
+    // the store, still validates: the check runs on exact inequality.
+    store.instances.entry(other.clone()).or_default().name = Some("café".into());
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Café", |m| m.name = Some("café".into())).is_err(),
+        "a case-only rename onto an existing folded name is refused"
+    );
+    // Without the collision the same case-only rename succeeds.
+    store.instances.entry(other.clone()).or_default().name = Some("Else".into());
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Café", |m| m.name = Some("café".into())).is_ok(),
+        "a case-only rename without a collision works"
+    );
+    // An ASCII case-only rename has the same hazard: the old predicate
+    // (`eq_ignore_ascii_case`) treated `Cafe` -> `cafe` as no rename at all
+    // and skipped validation, letting it collide with another `cafe`.
+    create_in(&home, &data, "Cafe", None, None).unwrap();
+    let mut store = Store::load(&data).unwrap();
+    store.instances.entry(other).or_default().name = Some("cafe".into());
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Cafe", |m| m.name = Some("cafe".into())).is_err(),
+        "an ASCII case-only rename onto an existing name is refused"
+    );
+    let mut store = Store::load(&data).unwrap();
+    store
+        .instances
+        .iter_mut()
+        .filter(|(_, meta)| meta.name.as_deref() == Some("cafe"))
+        .for_each(|(_, meta)| meta.name = Some("Else".into()));
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Cafe", |m| m.name = Some("cafe".into())).is_ok(),
+        "an ASCII case-only rename without a collision works"
+    );
     fs::remove_dir_all(&root).unwrap();
 }
 

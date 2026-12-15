@@ -74,12 +74,15 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
             None => return Ok(None),
         },
         // A packet this step can't read goes on as it is, as a chat line does (see PLAYER_CHAT).
-        cb::BOSS_EVENT | cb::PLAYER_INFO_UPDATE | cb::SET_SCORE | cb::RESOURCE_PACK_PUSH => {
-            match text_packet_down(id, payload).ok().flatten() {
-                Some(p) => p,
-                None => return Ok(None),
-            }
-        }
+        cb::BOSS_EVENT
+        | cb::PLAYER_INFO_UPDATE
+        | cb::SET_SCORE
+        | cb::RESOURCE_PACK_PUSH
+        | cb::TAG_QUERY
+        | cb::SERVER_DATA => match text_packet_down(id, payload).ok().flatten() {
+            Some(p) => p,
+            None => return Ok(None),
+        },
         cb::SET_PLAYER_TEAM => team_down(payload)?,
         // The show flag is the last field; 1.21.4 has none. (The display text was
         // already converted by `layout_26_2::advancements`, which rewrites this packet
@@ -163,6 +166,21 @@ fn text_packet_down(id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
                 down(prompt);
             }
         }
+        P::TagQuery(q) => {
+            text::block_entity_text_down(&mut q.tag);
+            // A converted reply the writer cannot serialize (a JSON expansion past the
+            // NBT string limit) goes as it was instead of losing the whole tag to `End`.
+            if horizon_core::nbt::write_network_into(
+                &q.tag,
+                horizon_core::nbt::Limits::default(),
+                &mut Vec::new(),
+            )
+            .is_err()
+            {
+                return Ok(None);
+            }
+        }
+        P::ServerData(d) => down(&mut d.motd),
         _ => return Ok(None),
     }
     let encoded = p.encode();
@@ -963,6 +981,83 @@ mod tests {
         };
         assert_eq!(inline.chat.style, click_old());
         assert_eq!(inline.narration.style, click_old());
+    }
+
+    #[test]
+    fn a_tag_query_answer_takes_the_old_text_form() {
+        let packet = play::Clientbound::TagQuery(play::TagQuery {
+            transaction: 7,
+            tag: Tag::compound([(
+                "front_text",
+                Tag::compound([("messages", Tag::List(vec![click_new()]))]),
+            )]),
+        })
+        .encode();
+        let mut r = Reader::new(&packet);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Play, id, r.rest()).unwrap().unwrap();
+        let Ok(play::Clientbound::TagQuery(q)) = play::Clientbound::decode(id, &down) else {
+            panic!("tag query");
+        };
+        assert_eq!(q.transaction, 7);
+        let line = q.tag.get("front_text").unwrap().get("messages").unwrap();
+        let Tag::List(lines) = line else {
+            panic!("messages")
+        };
+        let Tag::String(json) = &lines[0] else {
+            panic!("a JSON string line: {:?}", lines[0]);
+        };
+        assert!(json.to_string_lossy().contains("clickEvent"), "{json:?}");
+    }
+
+    /// A CustomName whose JSON form would pass the NBT string limit leaves the whole
+    /// tag_query reply untouched instead of replacing the tag with `End`.
+    #[test]
+    fn an_oversized_tag_query_custom_name_leaves_the_reply_untouched() {
+        // {"CustomName":{"text":"<40000 quotes>"}} by hand: writing it through
+        // `Writer::nbt` would already refuse the string.
+        let mut payload = Writer::new();
+        payload.varint(7);
+        payload.u8(10);
+        payload.u8(10);
+        payload.u16(10);
+        payload.bytes(b"CustomName");
+        payload.u8(8);
+        payload.u16(4);
+        payload.bytes(b"text");
+        payload.u16(40000);
+        payload.bytes(&vec![b'"'; 40000]);
+        payload.u8(0);
+        payload.u8(0);
+        let id = packet_ids::play::clientbound::TAG_QUERY;
+        // The input really is the oversized reply (not a decode failure):
+        let decoded = play::TagQuery::read(&mut Reader::new(&payload.data)).unwrap();
+        let Tag::String(text) = decoded.tag.get("CustomName").unwrap().get("text").unwrap() else {
+            panic!("decoded CustomName text");
+        };
+        assert_eq!(text.to_string_lossy().len(), 40000);
+        assert_eq!(
+            clientbound(State::Play, id, &payload.data).unwrap(),
+            None,
+            "the reply passes as it was"
+        );
+    }
+
+    #[test]
+    fn a_server_data_motd_takes_the_old_event_spelling() {
+        let packet = play::Clientbound::ServerData(play::ServerData {
+            motd: click_new(),
+            icon: Some(vec![1, 2, 3, 4]),
+        })
+        .encode();
+        let mut r = Reader::new(&packet);
+        let id = r.varint().unwrap();
+        let down = clientbound(State::Play, id, r.rest()).unwrap().unwrap();
+        let Ok(play::Clientbound::ServerData(d)) = play::Clientbound::decode(id, &down) else {
+            panic!("server data");
+        };
+        assert_eq!(d.motd, click_old());
+        assert_eq!(d.icon.as_deref(), Some(&[1, 2, 3, 4][..]));
     }
 
     #[test]

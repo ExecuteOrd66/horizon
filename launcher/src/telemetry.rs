@@ -469,11 +469,15 @@ fn delete_my_data_in(
 /// Hides the player's account names and UUIDs and their worlds' folder names, besides what
 /// `Scrubber` finds on its own.
 pub fn scrubber() -> Scrubber {
+    scrubber_for_home(&home())
+}
+
+pub fn scrubber_for_home(game_home: &Path) -> Scrubber {
     let mut s = Scrubber::new();
     for account in Accounts::load().accounts {
         s = s.term(account.name).term(account.uuid);
     }
-    let saves = std::fs::read_dir(home().join("saves"))
+    let saves = std::fs::read_dir(game_home.join("saves"))
         .into_iter()
         .flatten()
         .flatten();
@@ -487,7 +491,7 @@ pub fn scrubber() -> Scrubber {
 const SERVER: &str = "<server>";
 
 /// The text around server addresses in game logs. An empty suffix hides through the end of the line.
-const ADDRESS_LINES: [(&str, &str); 7] = [
+const ADDRESS_LINES: [(&str, &str); 10] = [
     ("Connecting to ", ", "),
     ("Joining ", " as a "),
     ("reconnecting to ", " in "),
@@ -498,6 +502,18 @@ const ADDRESS_LINES: [(&str, &str); 7] = [
     // A resource-pack URL can carry access credentials, and the HTTP error can repeat the URL.
     ("Horizon: failed to download ", ""),
     ("Horizon: failed to log download of ", ""),
+    // The structured field written in a crash report's System Details.
+    ("\tServer: ", ""),
+    // The older-server adaptation's status ping names the typed address on failure.
+    ("older_server ping failed for ", ": "),
+    ("older_server ping for ", " returned"),
+];
+
+/// The older-server ping lines name the address too: harvested like
+/// [`ADDRESS_LINES`], though the lines themselves are hidden by the term.
+const PING_LINES: [(&str, &str); 2] = [
+    ("older_server ping failed for ", ": "),
+    ("older_server ping for ", " returned"),
 ];
 
 /// `text` with the server addresses of [`ADDRESS_LINES`] replaced; the lines stay.
@@ -529,6 +545,12 @@ fn hide_server_addresses(text: &str) -> String {
 /// lines are not theirs to leak by one copy click).
 pub fn scrub_crash_report(text: &str) -> String {
     scrub_crash_report_with(text, &scrubber())
+}
+
+/// [`scrub_crash_report`] with the crashed run's own home: a non-default
+/// instance's world names are hidden too, not only the default home's.
+pub fn scrub_crash_report_for_home(text: &str, game_home: &Path) -> String {
+    scrub_crash_report_with(text, &scrubber_for_home(game_home))
 }
 
 fn scrub_crash_report_with(text: &str, scrubber: &Scrubber) -> String {
@@ -637,6 +659,21 @@ fn named_hosts_scrubber(text: &str, scrubber: &Scrubber) -> Scrubber {
         if after.is_empty() {
             continue;
         }
+        let mut from = 0;
+        while let Some(at) = text[from..].find(before) {
+            let start = from + at + before.len();
+            let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+            let end = text[start..line_end]
+                .find(after)
+                .map_or(line_end, |i| start + i);
+            let host = bare_host(text[start..end].trim());
+            if !host.is_empty() {
+                scrubber = with_host(scrubber, host);
+            }
+            from = end;
+        }
+    }
+    for (before, after) in PING_LINES {
         let mut from = 0;
         while let Some(at) = text[from..].find(before) {
             let start = from + at + before.len();
@@ -872,6 +909,48 @@ mod tests {
     }
 
     #[test]
+    fn a_copied_crash_report_keeps_diagnostics_and_hides_private_details() {
+        let report = "---- Horizon Crash Report ----\n\
+            Description: Render thread failed\n\
+            -- System Details --\n\
+            Details:\n\tServer: private.example.invalid:25565\n\tGraphics: Fixture GPU\n\tPlayer: FixturePlayer\n\
+            -- Last 2 log lines --\n\
+            [Render/INFO]: [CHAT] FixturePlayer wrote a message\n\
+            [Render/INFO]: Joining private.example.invalid:25565 as a 26.3 server";
+
+        assert_eq!(
+            report_log(report, &Scrubber::bare().term("FixturePlayer")),
+            "---- Horizon Crash Report ----\n\
+             Description: Render thread failed\n\
+             -- System Details --\n\
+             Details:\n\tServer: <server>\n\tGraphics: Fixture GPU\n\tPlayer: <private>\n\
+             -- Last 2 log lines --\n\
+             [Render/INFO]: Joining <server> as a 26.3 server"
+        );
+    }
+
+    #[test]
+    fn a_copied_report_hides_worlds_from_the_crashed_instance() {
+        let root = tempfile::tempdir().unwrap();
+        let default = root.path().join("default");
+        let crashed = root.path().join("crashed");
+        std::fs::create_dir_all(default.join("saves/DefaultWorld")).unwrap();
+        std::fs::create_dir_all(crashed.join("saves/FixtureCastle")).unwrap();
+        let report = "Failed to load datapacks for FixtureCastle";
+
+        assert_eq!(report_log(report, &scrubber_for_home(&default)), report);
+        assert_eq!(
+            report_log(report, &scrubber_for_home(&crashed)),
+            "Failed to load datapacks for <private>"
+        );
+        assert_eq!(scrub_crash_report_for_home(report, &default), report);
+        assert_eq!(
+            scrub_crash_report_for_home(report, &crashed),
+            "Failed to load datapacks for <private>"
+        );
+    }
+
+    #[test]
     fn a_report_log_hides_resource_pack_download_details() {
         let log = "[10:00:00] [Download/ERROR]: Horizon: failed to download https://pack.example.invalid/pack.zip?fixture=one: request failed\n\
             [10:00:01] [Download/ERROR]: Horizon: failed to log download of https://pack.example.invalid/pack.zip?fixture=two: disk full\n\
@@ -968,7 +1047,9 @@ mod tests {
             [10:00:04] [Render thread/INFO]: [CHAT] <Ana> my-private-smp.example.com\n\
             [10:00:05] [Render thread/INFO]: Horizon: disconnected: Invalid server address: my-private-smp.example.com:99999\n\
             [10:00:06] [Render thread/INFO]: Horizon: disconnected: Connection to my-private-smp.example.com:25565 timed out\n\
-            [10:00:07] [Render thread/INFO]: Reloading resource packs\n";
+            [10:00:07] [Render thread/INFO]: Horizon: older_server ping failed for my-private-smp.example.com: timed out\n\
+            [10:00:08] [Render thread/INFO]: Horizon: older_server ping for my-private-smp.example.com returned no valid protocol number\n\
+            [10:00:09] [Render thread/INFO]: Reloading resource packs\n";
         let kept = report_log(log, &Scrubber::bare());
         assert!(!kept.contains("example.com"), "{kept}");
         assert!(!kept.contains("CHAT"), "{kept}");
@@ -979,6 +1060,8 @@ mod tests {
             "reconnecting to <server> in 5 s",
             "disconnected: Invalid server address: <server>",
             "disconnected: Connection to <private>:25565 timed out",
+            "older_server ping failed for <server>: timed out",
+            "older_server ping for <server> returned no valid protocol number",
             "Reloading resource packs",
         ] {
             assert!(kept.contains(line), "{line} missing from {kept}");

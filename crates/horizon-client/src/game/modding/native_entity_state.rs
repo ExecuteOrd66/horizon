@@ -5,7 +5,7 @@
 //! keeps for them (an armor stand's fire and invisibility, an item's fire),
 //! and `None` for the rest, as for a stale handle. Secondary use also reads
 //! the local client's live semantic sneak state; the other flags are server-only.
-//! Ticks lived (`Entity.tickCount`) are read for mobs, items, orbs and minecarts.
+//! Ticks lived (`Entity.tickCount`) are read for players, mobs, items, orbs and minecarts.
 use super::{Game, commands::Target};
 use horizon_client::mobs::{Mob, Species, sync};
 use horizon_client::motion::PlayerMotion;
@@ -442,18 +442,37 @@ impl Game<'_> {
         let target = self.native_entity_target(entity)?;
         Some(self.read_entity_base(target)?.state.no_gravity)
     }
-    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`).
+    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`): players and mobs;
+    /// `None` for other kinds or stale handles. On a client, reads the client's current
+    /// value for the local player and tracked mobs (as synced and, for the local player,
+    /// locally ticked between packets), which can lag or differ from the server's
+    /// authoritative count.
     pub(super) fn entity_ticks_frozen(&self, entity: EntityRef) -> Option<i32> {
-        match self.native_entity_body(entity)? {
+        match self.native_target_body(self.native_entity_read_target(entity)?)? {
             Body::Player(p) => Some(p.ticks_frozen),
             Body::Mob(m) => Some(m.ticks_frozen),
             _ => None,
         }
     }
-    /// Ticks the entity has lived (`Entity.tickCount`): mobs, item entities,
-    /// experience orbs and minecarts. Wraps as vanilla's `int` does.
+    /// Ticks the entity has lived (`Entity.tickCount`): players, mobs, item
+    /// entities, experience orbs and minecarts. Wraps as vanilla's `int` does.
     pub(super) fn entity_tick_count(&self, entity: EntityRef) -> Option<i32> {
         Some(match self.native_entity_target(entity)? {
+            Target::Player => self.player.as_ref()?.health.tick_count,
+            Target::Guest(conn) => {
+                let guest = self.command_guest(conn)?;
+                // The next body's count, in `guest_body::initialize`'s order: the
+                // loaded body first, then a carried count overwriting it. A guest
+                // with none of these gets its fresh body's 0 (`new_body(false)`
+                // clears the carried count, so a respawned body starts at 0 too).
+                guest
+                    .motion
+                    .as_deref()
+                    .map(|m| m.health.tick_count)
+                    .or(guest.carried_ticks)
+                    .or_else(|| guest.loaded_body.map(|b| b.tick_count))
+                    .unwrap_or(0)
+            }
             Target::Mob(id) => self.mobs.iter().find(|m| m.id == id)?.age as i32,
             Target::Item(id) => self.dropped.iter().find(|i| i.id == id)?.ticks as i32,
             Target::Orb(id) => self.orbs.iter().find(|o| o.id == id)?.ticks as i32,
@@ -519,7 +538,17 @@ impl Game<'_> {
         let Some(target) = self.native_entity_target(entity) else {
             return false;
         };
-        self.update_entity_base(target, |state| state.no_gravity = no_gravity)
+        let updated = self.update_entity_base(target, |state| state.no_gravity = no_gravity);
+        // A dropped item's synced data is sent again only while it needs
+        // syncing, so the new flag reaches clients (both ways) instead of
+        // waiting for the item to move or be picked up.
+        if updated
+            && let Target::Item(id) = target
+            && let Some(item) = self.dropped.iter_mut().find(|i| i.id == id)
+        {
+            item.needs_sync = true;
+        }
+        updated
     }
     /// Sets the entity's shared invisibility flag (`Entity.setInvisible`) for mobs, armor stands,
     /// item frames and glow item frames. Returns false for players, guests and other kinds.
@@ -745,13 +774,78 @@ mod tests {
     #[ignore = "daily"]
     fn tick_count_reads_supported_entities_and_refuses_others() {
         use super::super::minecarts::{CartKind, Minecart};
+        use super::super::native_guest_turn_tests::with_guests;
         use horizon_client::entities::ExperienceOrb;
         use horizon_client::items::ItemStack;
+        use horizon_client::lan::guest::SavedBody;
         use horizon_core::geometry::Vec3;
         use mod_api::WorldEpoch;
 
-        with_player(|game, player| {
-            assert_eq!(player.tick_count(game), None);
+        with_guests(|game| {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            crate::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
+            let player = game.entity(20).unwrap();
+            game.player.as_mut().unwrap().health.tick_count = 314;
+            assert_eq!(player.tick_count(game), Some(314));
+
+            let (acting, parked) = (game.entity(12).unwrap(), game.entity(13).unwrap());
+            // Acting guest reads its live body's tick_count during its turn and after leaving.
+            game.as_guest(12, |game| {
+                game.player.as_mut().unwrap().health.tick_count = 88;
+                assert_eq!(acting.tick_count(game), Some(88));
+            })
+            .unwrap();
+            assert_eq!(acting.tick_count(game), Some(88));
+            assert_eq!(player.tick_count(game), Some(314));
+
+            // Parking a guest into SavedBody preserves tick_count while parked and after swap-in.
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| {
+                    let mut motion = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+                    motion.health.tick_count = 512;
+                    g.loaded_body = Some(SavedBody::of(&motion));
+                    g.motion = None;
+                })
+                .unwrap();
+            assert_eq!(parked.tick_count(game), Some(512));
+            game.as_guest(13, |game| {
+                assert_eq!(parked.tick_count(game), Some(512));
+                game.player.as_mut().unwrap().health.tick_count = 513;
+                assert_eq!(parked.tick_count(game), Some(513));
+            })
+            .unwrap();
+            assert_eq!(parked.tick_count(game), Some(513));
+
+            // With no live body, a carried count wins over the loaded body (the
+            // order `guest_body::initialize` applies them in), and a guest with
+            // neither reads its fresh body's 0.
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| {
+                    let mut motion = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+                    motion.health.tick_count = 512;
+                    g.loaded_body = Some(SavedBody::of(&motion));
+                    g.carried_ticks = Some(600);
+                    g.motion = None;
+                })
+                .unwrap();
+            assert_eq!(parked.tick_count(game), Some(600));
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| {
+                    g.loaded_body = None;
+                    g.carried_ticks = None;
+                    g.motion = None;
+                })
+                .unwrap();
+            assert_eq!(parked.tick_count(game), Some(0));
 
             let kind = game
                 .res
@@ -1287,6 +1381,59 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn dropped_item_no_gravity_reads_writes_and_stops_falling() {
+        use horizon_client::items::ItemStack;
+        use mod_api::WorldEpoch;
+
+        with_player(|game, _player| {
+            let start_y = 10.0;
+            game.spawn_item(
+                ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
+                    item: "minecraft:stone".into(),
+                    count: 1,
+                    damage: 0,
+                    extra: None,
+                },
+                [0.5, start_y, 0.5],
+                [0.0; 3],
+                40,
+            );
+            let item = game.entity(game.dropped[0].id).unwrap();
+            assert_eq!(item.no_gravity(game), Some(false));
+
+            game.dropped[0].needs_sync = false;
+            assert!(item.set_no_gravity(game, true));
+            assert!(game.dropped[0].no_gravity);
+            assert!(game.dropped[0].needs_sync);
+            assert_eq!(item.no_gravity(game), Some(true));
+
+            for _ in 0..5 {
+                game.tick_items();
+            }
+            assert_eq!(game.dropped[0].position.y, start_y);
+            assert_eq!(game.dropped[0].velocity.y, 0.0);
+
+            game.dropped[0].needs_sync = false;
+            assert!(item.set_no_gravity(game, false));
+            assert!(!game.dropped[0].no_gravity);
+            assert!(game.dropped[0].needs_sync);
+            assert_eq!(item.no_gravity(game), Some(false));
+
+            for _ in 0..5 {
+                game.tick_items();
+            }
+            assert!(game.dropped[0].position.y < start_y);
+
+            // A stale handle still answers nothing and writes nothing.
+            let stale = EntityRef::new(WorldEpoch::new(item.epoch().get() + 1), item.id());
+            assert_eq!(stale.no_gravity(game), None);
+            assert!(!stale.set_no_gravity(game, true));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn player_frozen_write_updates_server_state() {
         with_player(|game, player| {
             assert!(player.set_ticks_frozen(game, 53));
@@ -1430,6 +1577,80 @@ mod tests {
                 None
             );
             assert_eq!(local.eye_fluid(&*game as &dyn mod_api::ClientHost), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn ticks_frozen_reads_synced_client_values_and_keeps_server_values() {
+        use super::super::{
+            native_client_session::tests::logged_client,
+            native_entity_refs::tests::with_client_game,
+        };
+        use horizon_core::geometry::Vec3;
+        use horizon_protocol::entity_data::Value;
+        use horizon_protocol::packets::play;
+
+        with_client_game(|game| {
+            let _server = logged_client(game);
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            let local = game.entity(7).unwrap();
+            game.spawn_entity(15, 15, "minecraft:zombie", [2.0, 0.0, 0.0], [0.0; 3]);
+            let zombie = game.entity(15).unwrap();
+            game.spawn_entity(16, 16, "minecraft:armor_stand", [2.0, 0.0, 0.0], [0.0; 3]);
+            let stand = game.entity(16).unwrap();
+
+            game.handle_packet(play::Clientbound::SetEntityData(play::SetEntityData {
+                id: 7,
+                values: vec![(7, 1, Value::Int(45))],
+            }))
+            .unwrap();
+            game.handle_packet(play::Clientbound::SetEntityData(play::SetEntityData {
+                id: 15,
+                values: vec![(7, 1, Value::Int(90))],
+            }))
+            .unwrap();
+
+            let host = &*game as &dyn mod_api::ClientHost;
+            assert_eq!(local.ticks_frozen(host), Some(45));
+            assert_eq!(zombie.ticks_frozen(host), Some(90));
+            assert_eq!(stand.ticks_frozen(host), None);
+            let stale = EntityRef::new(mod_api::WorldEpoch::new(0), 15);
+            assert_eq!(stale.ticks_frozen(host), None);
+
+            // Local prediction thaws the local player between packets (the
+            // passenger/on-foot motion tick), and the client read follows that
+            // current value rather than a synced-only snapshot.
+            game.player.as_mut().unwrap().ticks_frozen = 43;
+            let host = &*game as &dyn mod_api::ClientHost;
+            assert_eq!(local.ticks_frozen(host), Some(43));
+
+            game.handle_packet(play::Clientbound::RemoveEntities(play::RemoveEntities {
+                ids: vec![15],
+            }))
+            .unwrap();
+            assert_eq!(
+                zombie.ticks_frozen(&*game as &dyn mod_api::ClientHost),
+                None
+            );
+            game.remote.as_mut().unwrap().logged_in = false;
+            assert_eq!(local.ticks_frozen(&*game as &dyn mod_api::ClientHost), None);
+        });
+
+        with_player(|game, player| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            game.mobs.push(Mob::new(42, kind, Vec3::ZERO, 0.0));
+            let zombie = game.entity(42).unwrap();
+            assert!(player.set_ticks_frozen(game, 53));
+            assert!(zombie.set_ticks_frozen(game, 110));
+            let host = &*game as &dyn mod_api::ServerHost;
+            assert_eq!(player.ticks_frozen(host), Some(53));
+            assert_eq!(zombie.ticks_frozen(host), Some(110));
         });
     }
 

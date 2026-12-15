@@ -608,13 +608,13 @@ pub trait PlayersBackend {
     #[access(WorldOnly)]
     fn player_is_singleplayer_owner(&self, player: PlayerRef) -> bool;
     /// Side: server.
-    /// `Player.hasInfiniteMaterials`: the `instabuild` ability, which
-    /// creative mode gives.
+    /// `Player.hasInfiniteMaterials`: the `abilities.instabuild` ability.
     #[access(WorldOnly)]
     fn player_has_infinite_materials(&self, player: PlayerRef) -> Option<bool>;
     /// Side: server.
-    /// `Player.canUseGameMasterBlocks`: creative and a permission level of
-    /// at least 2, as command blocks, structure blocks and jigsaws ask.
+    /// `Player.canUseGameMasterBlocks`: `abilities.instabuild` and a
+    /// permission level of at least 2, as command blocks, structure blocks
+    /// and jigsaws ask.
     #[access(WorldOnly)]
     fn player_can_use_game_master_blocks(&self, player: PlayerRef) -> Option<bool>;
     /// Side: server.
@@ -1909,6 +1909,21 @@ pub trait PlayersBackendMut {
     /// a client.
     #[access(WorldOnly)]
     fn player_set_advancements(&mut self, player: PlayerRef, json: &str) -> bool;
+    /// Side: server.
+    /// The player's live progress on one loaded advancement
+    /// (`PlayerAdvancements.getOrStartProgress`), returning the same
+    /// [`AdvancementProgress`] snapshot captured by `player_advancement_progress` events:
+    /// all criteria in definition order with their stored grant dates (or `None`),
+    /// requirement groups, satisfied group count, and `done`. An untouched loaded
+    /// advancement returns every criterion with `obtained_at: None`,
+    /// `completed_requirements == 0`, and `done == false`. `None` for an unknown
+    /// advancement id, a stale or unavailable player, or on a client.
+    #[access(WorldOnly)]
+    fn player_advancement_progress(
+        &mut self,
+        player: PlayerRef,
+        id: &Identifier,
+    ) -> Option<AdvancementProgress>;
     /// Side: server.
     /// Sets property `name` of the player's game profile (`textures` for
     /// a skin: Mojang's base64 value and its signature, which the client
