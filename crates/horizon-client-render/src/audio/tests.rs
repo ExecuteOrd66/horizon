@@ -1162,7 +1162,10 @@ fn output_devices_are_looked_at_again_only_when_the_cards_change() {
 }
 
 /// The mixer live without an output device, and the button click's event: a sound
-/// holds a channel, and a stopped channel is let go at the next update.
+/// holds a channel, and a stopped channel is let go at the next update. The click
+/// is decoded already, so a play attaches on the spot: unseeded, the decoder
+/// thread's failed attach (there is no such file) stops the channel and races the
+/// test thread's ticks, reaping it before its asserts under load.
 fn live_audio() -> Audio {
     let mut audio = Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
         (Path::new("/nonexistent/horizon-test-assets")).to_path_buf(),
@@ -1174,6 +1177,7 @@ fn live_audio() -> Audio {
     );
     audio.engine.loaded = true;
     audio.backend.live = true;
+    audio.insert_cached_sound("minecraft:gui/button", vec![0.0; 4800], 48_000, 1);
     audio
 }
 
@@ -1353,13 +1357,16 @@ fn a_paused_source_stays_paused_through_the_games_pause_and_holds_new_sounds() {
     audio.engine.registry.add_file(
         "minecraft",
         br#"{"music.game": {"sounds": [{"name": "music/game/calm1", "stream": true}]},
-             "music.menu": {"sounds": [{"name": "music/menu/menu1", "stream": true}]},
+             "music.menu": {"sounds": ["music/menu/menu1"]},
              "block.stone.break": {"sounds": ["dig/stone1"]}}"#,
         &|_, _| true,
     );
-    // Decoded already, so it starts at once. The music is streamed, as vanilla's, and its
-    // files never load here: `arrive` stands in for a stream arriving.
+    // Decoded already, so they start at once: the stone and the track already
+    // playing. The game music is streamed, as vanilla's, and its files never
+    // load here: `arrive` stands in for a stream arriving. The playing track is
+    // not streamed, or its worker thread's failed attach would race `arrive`.
     audio.insert_cached_sound("minecraft:dig/stone1", vec![0.1; 4800], 48_000, 1);
+    audio.insert_cached_sound("minecraft:music/menu/menu1", vec![0.1; 4800], 48_000, 1);
     let state = |audio: &Audio, id: InstanceId| -> Option<State> {
         let channel = audio.engine.channel(id)?;
         let mixer = audio.backend.mixer.lock().unwrap();
@@ -1374,8 +1381,7 @@ fn a_paused_source_stays_paused_through_the_games_pause_and_holds_new_sounds() {
         let instance = SoundInstance::for_music(event, LegacyRandom::new(1));
         audio.play_instance(instance, true).0
     };
-    let track = music(&mut audio, "minecraft:music.game");
-    arrive(&audio, track);
+    let track = music(&mut audio, "minecraft:music.menu");
     let stone = mod_api::SoundPlay::at(
         "minecraft:block.stone.break",
         mod_api::SoundSource::Blocks,
@@ -1403,7 +1409,7 @@ fn a_paused_source_stays_paused_through_the_games_pause_and_holds_new_sounds() {
 
     // Tracks started meanwhile start paused, once their stream arrives.
     let arrives = music(&mut audio, "minecraft:music.game");
-    let late = music(&mut audio, "minecraft:music.menu");
+    let late = music(&mut audio, "minecraft:music.game");
     assert_eq!(state(&audio, arrives), Some(State::Held));
     assert_eq!(state(&audio, late), Some(State::Held));
     arrive(&audio, arrives);

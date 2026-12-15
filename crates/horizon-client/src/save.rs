@@ -334,7 +334,13 @@ impl SessionLock {
 /// the same data, and region records, player files, saved data, statistics and
 /// advancements still older in a world whose level.dat is current are upgraded as
 /// they are read (`upgrade_record`, [`read_player_dat`], [`read_saved_dat`],
-/// `horizon_world::datafix::files::upgrade_stats_json`).
+/// `horizon_world::datafix::files::upgrade_stats_json`). A level.dat at the
+/// current version also does not prove the non-region files were converted,
+/// because optimizing a world stamps level.dat when the run opens (before an
+/// upgrader that converts region files only, and a cancelled run converts
+/// none); so a current level.dat with a non-region file still below the
+/// current DataVersion ([`data_files_need_upgrade`]) runs the same upgrade
+/// here, before any of those files is read.
 pub fn upgrade_older_world(world: &Path) -> Result<()> {
     upgrade_older_world_with(
         world,
@@ -349,7 +355,9 @@ pub fn upgrade_older_world_with(
     let Some(version) = saved_data_version(world) else {
         return Ok(());
     };
-    if version >= i64::from(DATA_VERSION) {
+    if version >= i64::from(DATA_VERSION)
+        && !horizon_world::datafix::files::data_files_need_upgrade(world)
+    {
         return Ok(());
     }
     if version < i64::from(horizon_world::datafix::OLDEST_SUPPORTED) {
@@ -367,8 +375,13 @@ pub fn upgrade_older_world_with(
 }
 /// Whether opening the world needs the data-fixer upgrade path. Saves of 1.8 and before have no
 /// DataVersion, which counts as an upgrade that currently fails with the supported-version error.
+/// A current level.dat whose non-region files were never converted (see
+/// [`upgrade_older_world`]) needs it too.
 pub fn needs_world_upgrade(world: &Path) -> bool {
-    saved_data_version(world).is_some_and(|version| version < i64::from(DATA_VERSION))
+    saved_data_version(world).is_some_and(|version| {
+        version < i64::from(DATA_VERSION)
+            || horizon_world::datafix::files::data_files_need_upgrade(world)
+    })
 }
 fn saved_data_version(world: &Path) -> Option<i64> {
     let root = read_dat(&world.join("level.dat"))?;
@@ -574,6 +587,71 @@ fn datapack_dimensions(world: &Path) -> Vec<(String, Tag)> {
         .into_iter()
         .map(|(id, json)| (id, json_tag(&json)))
         .collect()
+}
+/// `OptimizeWorldScreen.create`'s pack repository and stem load: the world's
+/// enabled packs (the world's folder packs and the resources' feature packs,
+/// per its saved selection) and the topmost pack's dimension stem per id
+/// (`data/<namespace>/dimension/<path>.json`), as the stem load parses them.
+/// A stem that does not parse as a JSON object is the broken data pack the
+/// load throws on; a disabled pack's stems never load, and a good file in a
+/// higher pack stands in for a broken one below it. The error names the pack
+/// and file.
+pub fn optimize_datapack_load(world: &Path, resources: &Path) -> std::result::Result<(), String> {
+    let packs = crate::datapack::discover_with_features(world, resources);
+    let enabled_features = Level::read(world)
+        .map(|l| l.enabled_features)
+        .unwrap_or_default();
+    let saved = data_pack_selection(world);
+    let enabled = crate::datapack::enabled_ids(saved.as_ref(), &packs, &enabled_features);
+    // The topmost enabled pack's file per stem id, as the registry load sees it: packs in
+    // selection order (`enabled_ids`, lowest priority first, as `datapack_dimensions`
+    // walks them), so a later-selected pack's stem stands in for an earlier one's. A
+    // pack's `filter.block` hides the matching files of every pack below it
+    // (`MultiPackResourceManager` pushes it into each namespace's manager), so a
+    // hidden broken stem never loads and cannot refuse the optimize; the pack's
+    // own files are not hidden by its own filter.
+    let mut stems: std::collections::BTreeMap<String, (&crate::datapack::DataPack, String)> =
+        std::collections::BTreeMap::new();
+    for pack in enabled
+        .iter()
+        .filter_map(|id| packs.iter().find(|p| &p.id == id))
+    {
+        if let Some(filter) = pack.filter() {
+            stems.retain(|_, (_, file)| !filter.hides_file(file));
+        }
+        for file in pack.list_kinds(&["dimension"]) {
+            let Some(rest) = file.strip_prefix("data/") else {
+                continue;
+            };
+            let Some((namespace, rest)) = rest.split_once('/') else {
+                continue;
+            };
+            let Some(path) = rest
+                .strip_prefix("dimension/")
+                .and_then(|p| p.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let id = format!("{namespace}:{path}");
+            if !horizon_core::level_id::valid_level_id(&id) {
+                continue;
+            }
+            stems.insert(id, (pack, file));
+        }
+    }
+    for (id, (pack, file)) in stems {
+        let parses = pack
+            .read(&file)
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v.is_object());
+        if !parses {
+            return Err(format!(
+                "{}: {file} is not a readable dimension stem for {id}",
+                pack.id
+            ));
+        }
+    }
+    Ok(())
 }
 /// `data.worldGenSettingsLifecycle() != Lifecycle.stable()` (`WorldDimensions.bake`): the known
 /// dimensions (the saved ones and the enabled data packs', a pack's replacing the saved one of
@@ -3231,6 +3309,9 @@ pub struct SaveDir {
     entity_regions: Arc<RegionCache>,
     poi_regions: Arc<RegionCache>,
     pending: Arc<PendingWrites>,
+    /// Regions generate overlapping borders. Remember finished columns even
+    /// after their writes drain, one bit per column in a 32 by 32 region.
+    finished_columns: Mutex<HashMap<(i32, i32), [u64; 16]>>,
     sequence: AtomicU64,
     writer: Mutex<Option<Writer>>,
     outstanding: Arc<Outstanding>,
@@ -3418,6 +3499,7 @@ impl SaveDir {
             entity_regions: Default::default(),
             poi_regions: Default::default(),
             pending: Default::default(),
+            finished_columns: Default::default(),
             sequence: AtomicU64::new(0),
             writer: Mutex::new(None),
             outstanding: Default::default(),
@@ -4694,6 +4776,91 @@ pub(crate) fn uuid_from_tag(tag: Option<&Tag>) -> Option<[i32; 4]> {
         Tag::IntArray(v) if v.len() == 4 => Some([v[0], v[1], v[2], v[3]]),
         Tag::String(s) => uuid_from_text(&s.to_string_lossy()),
         _ => None,
+    }
+}
+/// The players this process has seen join, by name as the user cache
+/// compares them (lower-cased): `PlayerList.placeNewPlayer`'s cache add, kept
+/// for the process. Vanilla checks its name-to-id cache before every other
+/// branch of `convertMobOwnerIfNecessary`, single player included; this is
+/// that cache where no usercache.json is loaded (single player loads none
+/// here, so a name known only from an earlier session's file still misses
+/// and converts offline). A dedicated server answers from its own cache
+/// instead (see `LEGACY_OWNER_RESOLVER`).
+static KNOWN_PLAYERS: Mutex<Vec<(String, u128)>> = Mutex::new(Vec::new());
+
+/// `PlayerList.placeNewPlayer`'s cache add for a joined player, remembered
+/// by name: a renamed player keeps their old name's entry too, as vanilla's
+/// cache keeps it, until this process ends.
+pub fn note_known_player(name: &str, uuid: u128) {
+    let key = name.to_lowercase();
+    let mut known = KNOWN_PLAYERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match known.iter_mut().find(|(n, _)| *n == key) {
+        Some(entry) => entry.1 = uuid,
+        None => known.push((key, uuid)),
+    }
+}
+fn known_player_uuid(name: &str) -> Option<u128> {
+    let key = name.to_lowercase();
+    KNOWN_PLAYERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(n, _)| *n == key)
+        .map(|(_, uuid)| *uuid)
+}
+/// How a legacy owner name becomes its player's UUID when nothing installed
+/// knows better: the known player's UUID if one joined under this name,
+/// else the offline player — vanilla's cache-first order (this session's
+/// joins), then its singleplayer branch. The integrated server's
+/// usercache.json load and the profile-service lookup vanilla's cache
+/// makes are not consulted here (gaps: `rest-019`). A dedicated server
+/// installs its resolver at startup
+/// (`OldUsersConverter.convertMobOwnerIfNecessary` over its user cache and
+/// the profile service).
+static LEGACY_OWNER_RESOLVER: Mutex<Option<fn(&str) -> Option<u128>>> = Mutex::new(None);
+
+/// `DedicatedServer.initServer`'s installation of the legacy-owner resolver.
+pub fn install_legacy_owner_resolver(resolver: fn(&str) -> Option<u128>) {
+    *LEGACY_OWNER_RESOLVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolver);
+}
+fn legacy_owner_uuid(name: &str) -> Option<u128> {
+    // The resolver is copied out and called without the guard held: it may
+    // ask the profile service, and another thread's install or read must
+    // not wait out that lookup.
+    let resolver = *LEGACY_OWNER_RESOLVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match resolver {
+        Some(resolve) => resolve(name),
+        None => Some(
+            known_player_uuid(name).unwrap_or_else(|| horizon_protocol::crypto::offline_uuid(name)),
+        ),
+    }
+}
+/// `EntityReference.readWithOldOwnerConversion` for a `TamableAnimal` or
+/// `AbstractHorse` `Owner`: the UUID in int-array or UUID-text form, as
+/// vanilla's codec read takes it; failing that, a legacy owner name of at
+/// most 16 UTF-16 units (an empty one takes the UUID spelling's failure,
+/// never a player), turned into its player's UUID as the server there
+/// resolves it. A longer non-UUID string is nobody, as vanilla's
+/// `UUID.fromString` failure leaves it.
+pub(crate) fn owner_uuid_from_tag(tag: Option<&Tag>) -> Option<[i32; 4]> {
+    match tag {
+        Some(Tag::String(s)) => {
+            let name = s.to_string_lossy();
+            if let Some(uuid) = uuid_from_text(&name) {
+                return Some(uuid);
+            }
+            if name.is_empty() || name.encode_utf16().count() > 16 {
+                return None;
+            }
+            legacy_owner_uuid(&name).map(crate::lan::playerdata::uuid_ints)
+        }
+        _ => uuid_from_tag(tag),
     }
 }
 // `DoubleTag.valueOf` / `FloatTag.valueOf` store -0.0 as the shared +0.0

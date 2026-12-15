@@ -246,6 +246,13 @@ that other item instead, an item of the mod or a vanilla one, such as `"minecraf
 `Block.asItem` both read it, and the load fails naming the block when no such item exists. `"none"` is not an item id;
 write `"item": false`.
 
+By default, a block's item takes the block's translation key, `block.<namespace>.<path>`
+(`"use_block_description_prefix": true`, matching vanilla's `Item.Properties.useBlockDescriptionPrefix`).
+Setting `"use_block_description_prefix": false` (native: `use_block_description_prefix` on
+`mod_api::Block`) names the block's item with its own key, `item.<namespace>.<path>`, for mods whose
+language files key block items under `item.`. It requires `"item": true`, and an explicit
+`minecraft:item_name` component in `components` (set or removed) still wins.
+
 Pick-block takes the block's item by default. `"pick_item": "<item id>"` names a different one, with any `item` and
 `block_item`: vanilla's `getCloneItemStack`, which lets a mature crop pick its seed while `Block.asItem` stays what it
 is (air for `"item": false`). It is an item of the mod or a vanilla one, and the load fails naming the block when no
@@ -682,10 +689,30 @@ An optional `sort_order` (an integer) sets where the effect sits among the HUD's
 as NeoForge's `IMobEffectExtension.getSortOrder` does: the lists compare it where vanilla compares the colour, and it
 is the colour when left out. It is fixed per effect, where NeoForge may answer per instance.
 
+An optional `attribute_modifiers` array attaches vanilla-style attribute modifiers (`MobEffect.addAttributeModifier`)
+applied while the effect is active and removed when it expires, scaled by `amplifier + 1`. Each entry gives a known
+namespaced `attribute`, a unique namespaced modifier `id`, a finite `amount`, and an `operation` (`add_value`,
+`add_multiplied_base`, or `add_multiplied_total`):
+
+```json
+{
+  "category": "harmful",
+  "color": 9154528,
+  "attribute_modifiers": [
+    {
+      "attribute": "minecraft:movement_speed",
+      "id": "ruby:effect.bind",
+      "amount": -0.3,
+      "operation": "add_multiplied_total"
+    }
+  ]
+}
+```
+
 It is the effect `<id>:<name>`: `/effect give @s ruby:glow 30` gives it, saves and mobs keep it, and it reaches LAN and
 dedicated server players who run the same mods (its network id follows vanilla's). Its name is the translation
 `effect.<id>.<name>` from the mod's `assets/<id>/lang/`, its icon `assets/<id>/textures/mob_effect/<name>.png` (18x18,
-as vanilla's; without one it draws as the missing texture). The declaration supplies neither tick behaviour nor attribute modifiers. A world opened without the mod drops the effect from its players and mobs. Clients join a server
+as vanilla's; without one it draws as the missing texture). The declaration supplies no tick behaviour. A world opened without the mod drops the effect from its players and mobs. Clients join a server
 only with the same mods' effects, as with its blocks.
 
 Code mods read a registered type's classification with `effect_key.category(host)`,
@@ -992,7 +1019,8 @@ The fence: files go in the mod's own namespaces (`assets/<id>/`,
 `data/<id>/`, and those its manifest lists), plus additions to vanilla tags
 (`data/minecraft/tags/`), to the convention tags NeoForge and Fabric mods
 share (`data/c/tags/`), to the blocks villagers of each job also work at
-(`data/horizon/tags/block/villager_secondary_poi/<job>.json`), and sources added to vanilla's atlases
+(`data/horizon/tags/block/villager_secondary_poi/<job>.json`), to the golem-head tag
+(`data/horizon/tags/block/golem_heads.json`), and sources added to vanilla's atlases
 (`assets/minecraft/atlases/`), which follow vanilla's own as a reload appends them.
 Templates and `sounds` name vanilla blocks; unknown keys are refused.
 

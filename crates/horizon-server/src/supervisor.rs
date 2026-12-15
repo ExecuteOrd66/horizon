@@ -176,6 +176,13 @@ fn prepare_world(shared: &Arc<Shared>, dir: &Path, config: &Config) -> Result<()
 /// `[proxy]` on: starts its listener on the public port and says which port the game listens on, behind it.
 /// With it off, a `forwarding.secret` the proxy left is removed (the game would refuse everyone else with it).
 fn start_proxy(shared: &Arc<Shared>, dir: &Path, config: &Config) -> Result<Option<u16>, String> {
+    // Decided here once, like the listeners: a later `server.port`/`bind` edit
+    // waits for the restart that applies it, and the query keeps telling players
+    // the address they really use.
+    *shared.hosting.lock().unwrap() = Some(crate::api::Hosting {
+        ip: config.server.bind.clone(),
+        port: config.server.port,
+    });
     if !config.proxy.enabled {
         crate::proxy::remove_own_secret(dir);
         return Ok(None);
@@ -325,6 +332,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
             config.engine.low_memory,
             config.engine.parallel_tick,
             &config.entities,
+            &config.regions,
             transfers.as_deref(),
         );
         let (mut child, _leases) = match spawned {
@@ -856,6 +864,9 @@ fn schedule_backups(shared: Arc<Shared>) {
         .name("backups".into())
         .spawn(move || {
             let mut last = Instant::now();
+            // A restart refused the last try: the zip was not made, so the next
+            // tick tries again instead of waiting out another whole interval.
+            let mut retry = false;
             loop {
                 thread::sleep(Duration::from_secs(30));
                 let Ok(config) = Config::load(&shared.dir) else {
@@ -864,10 +875,15 @@ fn schedule_backups(shared: Arc<Shared>) {
                 let Ok(Some(every)) = config.backups.interval() else {
                     continue;
                 };
-                if last.elapsed() < every || shared.state.lock().unwrap().phase != Phase::Running {
+                if shared.state.lock().unwrap().phase != Phase::Running {
                     continue;
                 }
-                last = Instant::now();
+                let now = Instant::now();
+                if !backup_due(last, every, retry, now) {
+                    continue;
+                }
+                retry = false;
+                last = now;
                 match shared.back_up(&backup::auto_name(std::time::SystemTime::now())) {
                     Ok(path) => {
                         note(&shared, "INFO", &format!("Backed up to {}", path.display()));
@@ -880,14 +896,58 @@ fn schedule_backups(shared: Arc<Shared>) {
                             );
                         }
                     }
-                    Err(e) => note(
-                        &shared,
-                        "WARN",
-                        &format!("The automatic backup failed: {e}"),
-                    ),
+                    Err(e) => {
+                        retry = e == crate::api::RESTARTING;
+                        note(
+                            &shared,
+                            "WARN",
+                            &format!("The automatic backup failed: {e}"),
+                        );
+                    }
                 }
             }
         });
+}
+
+/// Whether the automatic backup is due: the interval has passed since the last
+/// one, or that one was refused because a restart still had the old game saving.
+fn backup_due(last: Instant, every: Duration, retry: bool, now: Instant) -> bool {
+    retry || now.duration_since(last) >= every
+}
+
+/// How a finished game run is classified (the `supervise` loop's exit match):
+/// not-up first, then a requested restart — unless a shutdown was asked for
+/// since, which wins over both restart paths — then a clean stop, else crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitKind {
+    NotUp,
+    Restart,
+    /// `/restart` in game: the restart exit code, with its log/phase side effects.
+    RestartByCode,
+    Stopped,
+    Crashed,
+}
+
+fn classify_exit(
+    code: Option<i32>,
+    not_up: bool,
+    restart: bool,
+    shutdown: bool,
+    stopping: bool,
+) -> ExitKind {
+    if not_up {
+        return ExitKind::NotUp;
+    }
+    if restart && !shutdown {
+        return ExitKind::Restart;
+    }
+    if code == Some(engine::RESTART_EXIT_CODE) && !shutdown {
+        return ExitKind::RestartByCode;
+    }
+    if stopping || code == Some(0) {
+        return ExitKind::Stopped;
+    }
+    ExitKind::Crashed
 }
 
 /// Runs one engine process to its end: console lines in, the log out, and a clean `stop` when asked.
@@ -961,6 +1021,9 @@ fn supervise(
             // another way (in game, RCON, `horizon-server cmd`) leaves the supervisor and its API up.
             if command == "stop" {
                 shared.shutdown.store(true, Ordering::SeqCst);
+                // A shutdown asked for since a restart request wins over it, as
+                // on the force-stop and signal/API-stop paths below.
+                restart = false;
                 shared.proxy(crate::proxy::Proxy::closing);
             }
             if command == "stop" && stopping.is_none() {
@@ -1015,23 +1078,26 @@ fn supervise(
             let _ = child.kill();
             stopping = Some(Instant::now());
         }
-        match child_status {
-            Some(_) if not_up => return Exit::NotUp,
-            Some(_) if restart => return Exit::Restart,
-            // `/restart` in game, on the console or through RCON: the game saved, stopped and says so by its exit
-            // code. A shutdown asked for since wins: it is not started again.
-            Some(status)
-                if status.code() == Some(engine::RESTART_EXIT_CODE)
-                    && !shared.shutdown.load(Ordering::SeqCst) =>
-            {
-                note(shared, "INFO", "Restarting the server");
-                shared.set_phase(Phase::Restarting);
-                return Exit::Restart;
-            }
-            Some(status) if stopping.is_some() || status.success() => return Exit::Stopped,
-            Some(status) => return Exit::Crashed(status),
-            None => thread::sleep(Duration::from_millis(50)),
+        if let Some(status) = child_status {
+            return match classify_exit(
+                status.code(),
+                not_up,
+                restart,
+                shared.shutdown.load(Ordering::SeqCst),
+                stopping.is_some(),
+            ) {
+                ExitKind::NotUp => Exit::NotUp,
+                ExitKind::Restart => Exit::Restart,
+                ExitKind::RestartByCode => {
+                    note(shared, "INFO", "Restarting the server");
+                    shared.set_phase(Phase::Restarting);
+                    Exit::Restart
+                }
+                ExitKind::Stopped => Exit::Stopped,
+                ExitKind::Crashed => Exit::Crashed(status),
+            };
         }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1133,6 +1199,22 @@ impl EngineWriter {
 mod tests {
     use super::*;
 
+    /// A backup refused during a restart is tried at the next tick, not after
+    /// another whole interval; an ordinary failure waits the interval out.
+    #[test]
+    fn a_restart_refusal_retries_the_automatic_backup_at_the_next_tick() {
+        let now = Instant::now();
+        let every = Duration::from_secs(6 * 60 * 60);
+        assert!(!backup_due(
+            now,
+            every,
+            false,
+            now + Duration::from_secs(30)
+        ));
+        assert!(backup_due(now, every, false, now + every));
+        assert!(backup_due(now, every, true, now + Duration::from_secs(30)));
+    }
+
     /// A restore asked for while the game is stopped is done before the next start (the loop's
     /// head runs `apply_queued`), not left queued for some later restart.
     #[test]
@@ -1232,6 +1314,36 @@ mod tests {
         assert!(error.contains("world was not opened"), "{error}");
         assert!(pending.join("journal.json").is_file());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Exit classification: a shutdown asked for since a restart request wins
+    /// over both restart paths; the exit-code restart needs no shutdown pending.
+    #[test]
+    fn exit_classification_lets_a_later_shutdown_win_over_a_restart() {
+        let restart_code = Some(crate::engine::RESTART_EXIT_CODE);
+        // (code, not_up, restart, shutdown, stopping) -> kind
+        let cases = [
+            ((Some(1), true, false, false, true), ExitKind::NotUp),
+            ((Some(1), false, true, false, true), ExitKind::Restart),
+            // The typed-stop-during-restart case: shutdown set, restart asked.
+            ((Some(0), false, true, true, true), ExitKind::Stopped),
+            (
+                (restart_code, false, false, false, true),
+                ExitKind::RestartByCode,
+            ),
+            ((restart_code, false, false, true, true), ExitKind::Stopped),
+            ((restart_code, false, true, true, true), ExitKind::Stopped),
+            ((Some(0), false, false, false, false), ExitKind::Stopped),
+            ((Some(1), false, false, false, false), ExitKind::Crashed),
+            ((None, false, false, false, false), ExitKind::Crashed),
+        ];
+        for ((code, not_up, restart, shutdown, stopping), want) in cases {
+            assert_eq!(
+                classify_exit(code, not_up, restart, shutdown, stopping),
+                want,
+                "code={code:?} not_up={not_up} restart={restart} shutdown={shutdown} stopping={stopping}"
+            );
+        }
     }
 
     #[test]

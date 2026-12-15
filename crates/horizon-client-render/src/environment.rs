@@ -298,7 +298,7 @@ fn as_number(value: &Value) -> f64 {
         Value::Argb([r, g, b, a]) => {
             f64::from((byte(*a) << 24 | byte(*r) << 16 | byte(*g) << 8 | byte(*b)) as i32)
         }
-        Value::Other(_) => 0.0,
+        Value::Other(_) | Value::TriState(_) => 0.0,
     }
 }
 
@@ -1173,6 +1173,11 @@ impl Environment {
             (None, None) => self.system.dimension_value(attribute, &conditions),
             _ => self.system.value(attribute, &conditions),
         }
+    }
+
+    /// Whether a timeline layer evaluates this attribute (`addDynamicLayers`).
+    pub fn has_timeline_layer(&self, id: &str) -> bool {
+        attribute(id).is_some_and(|a| self.system.has_timeline_layer(a))
     }
 
     /// `EnvironmentAttributeSystem.getValue(attribute, pos)` with no interpolator: the biome

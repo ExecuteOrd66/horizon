@@ -70,6 +70,9 @@ pub(super) fn apply(
                     m.invisible = invisible;
                 }
             }
+            // Entity.DATA_NO_GRAVITY_ID: Entity.isNoGravity, which stops the
+            // body from falling (Mob.getGravity).
+            (5, Value::Bool(no_gravity)) => m.no_gravity = *no_gravity,
             // Entity.DATA_SILENT: Entity.isSilent, which keeps the sounds
             // a client plays itself quiet (LivingEntity.breakItem's).
             (4, Value::Bool(silent)) => m.silent = *silent,
@@ -176,13 +179,31 @@ pub(super) fn apply(
             // Piglin.DATA_IS_DANCING: the dance pose.
             (Species::Piglin, 19, Value::Bool(dancing)) => m.extra.scratch[0] = i32::from(*dancing),
             // TamableAnimal.DATA_FLAGS_ID: in the sitting pose 1, tame 4.
-            (Species::Wolf | Species::Cat | Species::Parrot, 18, Value::Byte(flags)) => {
+            // AbstractNautilus extends TamableAnimal, so the nautili take the
+            // same entries at 18 and 19.
+            (
+                Species::Wolf
+                | Species::Cat
+                | Species::Parrot
+                | Species::Nautilus
+                | Species::ZombieNautilus,
+                18,
+                Value::Byte(flags),
+            ) => {
                 m.extra.sitting_pose = flags & 1 != 0;
                 m.extra.tame = flags & 4 != 0;
             }
             // TamableAnimal.DATA_OWNERUUID_ID: the owner follows its flags.
             // An empty value clears the cached owner on the client.
-            (Species::Wolf | Species::Cat | Species::Parrot, 19, Value::OptUuid(owner)) => {
+            (
+                Species::Wolf
+                | Species::Cat
+                | Species::Parrot
+                | Species::Nautilus
+                | Species::ZombieNautilus,
+                19,
+                Value::OptUuid(owner),
+            ) => {
                 m.extra.owner = owner.map(horizon_client::lan::playerdata::uuid_ints);
             }
             // Cat.IS_LYING and RELAX_STATE_ONE.
@@ -587,6 +608,8 @@ mod tests {
             "minecraft:wolf" => Species::Wolf,
             "minecraft:cat" => Species::Cat,
             "minecraft:parrot" => Species::Parrot,
+            "minecraft:nautilus" => Species::Nautilus,
+            "minecraft:zombie_nautilus" => Species::ZombieNautilus,
             "minecraft:mannequin" => Species::Mannequin,
             _ => panic!("unknown fixture species"),
         };
@@ -722,6 +745,22 @@ mod tests {
                 );
                 assert_eq!((mob.air, mob.ticks_frozen), (air, frozen), "{kind}");
             }
+        }
+    }
+
+    #[test]
+    fn no_gravity_metadata_reach_the_client() {
+        let mut mob = fixture_mob("minecraft:cow");
+        super::client_defaults(&mut mob);
+        assert!(!mob.no_gravity, "a spawn starts under gravity");
+        for no_gravity in [true, false] {
+            let _ = super::apply(
+                &mut mob,
+                &[(5, s::BOOLEAN, Value::Bool(no_gravity))],
+                &Builtin::default(),
+                99,
+            );
+            assert_eq!(mob.no_gravity, no_gravity);
         }
     }
 
@@ -1377,8 +1416,21 @@ mod tests {
     fn tame_owner_metadata_sets_and_clears_the_client_owner() {
         let uuid = 0x0000_0001_0000_0002_0000_0003_0000_0004;
         let expected = Some(horizon_client::lan::playerdata::uuid_ints(uuid));
-        for kind in ["minecraft:wolf", "minecraft:cat", "minecraft:parrot"] {
+        for kind in [
+            "minecraft:wolf",
+            "minecraft:cat",
+            "minecraft:parrot",
+            "minecraft:nautilus",
+            "minecraft:zombie_nautilus",
+        ] {
             let mut mob = fixture_mob(kind);
+            // TamableAnimal.DATA_FLAGS_ID at 18 comes with the owner:
+            // in the sitting pose 1, tame 4.
+            apply(&mut mob, &[(18, s::BYTE, Value::Byte(4 | 1))]);
+            assert!(
+                mob.extra.tame && mob.extra.sitting_pose,
+                "{kind} receives its tame flags"
+            );
             apply(
                 &mut mob,
                 &[(

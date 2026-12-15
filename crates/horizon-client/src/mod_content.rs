@@ -997,6 +997,7 @@ impl NewBlock<'_> {
 /// An item being added (declared, or a block's).
 struct NewItem {
     rename: Rename,
+    own_item_name: bool,
     max_stack_size: Option<u8>,
     rarity: Option<Rarity>,
     components: Vec<(String, J)>,
@@ -1217,6 +1218,8 @@ fn validate_components(
 }
 
 /// An item's component patch on its entry; `known` holds every type a vanilla item has, so typos fail.
+/// A type no vanilla item has by default but the engine decodes (`minecraft:unbreakable`,
+/// `minecraft:dyed_color`, `minecraft:base_color`...) is a real vanilla type and counts too.
 fn patch_components(
     entry: &mut J,
     patch: &[(String, J)],
@@ -1224,7 +1227,10 @@ fn patch_components(
 ) -> std::result::Result<(), String> {
     for (key, value) in patch {
         let kind = key.strip_prefix('!').unwrap_or(key);
-        if !known.contains(kind) && horizon_protocol::item::custom::id(kind).is_none() {
+        if !known.contains(kind)
+            && !horizon_command::item::DECODED_COMPONENTS.contains(&kind)
+            && horizon_protocol::item::custom::id(kind).is_none()
+        {
             return Err(format!("{kind} is not a known component type"));
         }
         if kind == key {
@@ -1695,6 +1701,7 @@ impl<'a> Plan<'a> {
                 })?;
                 items.push(NewItem {
                     rename: Rename::new(item, &b.decl.id),
+                    own_item_name: b.decl.own_item_name,
                     max_stack_size: None,
                     rarity: None,
                     components: component_patch(&b.decl.id, &b.decl.components)?,
@@ -1726,6 +1733,7 @@ impl<'a> Plan<'a> {
                 }
                 items.push(NewItem {
                     rename: Rename::new(&i.template, &i.id),
+                    own_item_name: false,
                     max_stack_size: i.max_stack_size,
                     rarity: i.rarity,
                     components: component_patch(&i.id, &i.components)?,
@@ -2025,6 +2033,13 @@ impl<'a> Plan<'a> {
             let mut v = v.clone();
             v.rename(&i.rename, false);
             if components {
+                if i.own_item_name {
+                    let key = i.rename.to.replacen(':', ".", 1).replace('/', ".");
+                    v.set(
+                        "minecraft:item_name",
+                        J::Obj(vec![("translate".into(), J::Str(format!("item.{key}")))]),
+                    );
+                }
                 if let Some(n) = i.max_stack_size {
                     v.set("minecraft:max_stack_size", J::Num(n.into()));
                 }

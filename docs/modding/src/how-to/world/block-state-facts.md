@@ -1,6 +1,6 @@
 # Block-state facts
 
-A `BlockState` is an API-owned value pairing a `BlockKey` with a block-local canonical ordinal, not a numeric engine state ID or a live object. Read facts without a world position on either side through `host.block_states()` (import `HostBlockStates`). The service reads the game's loaded tables. Fact queries and matching allocate nothing; `definition` copies the property data for the caller. Property operations on `BlockState` borrow explicit immutable block metadata; `block()` and `ordinal()` need no host:
+A `BlockState` is an API-owned value pairing a `BlockKey` with a block-local canonical ordinal, not a numeric engine state ID or a live object. Read facts without a world position on either side through `host.block_states()` (import `HostBlockStates`). The service reads the game's loaded tables. Fact queries and matching allocate nothing; `definition` copies the property data for the caller. Property operations on `BlockState` (`property`, `visit_properties`, `with`, `of`) borrow explicit immutable block metadata; `visit_properties` visits each property name and serialized value in name order without allocating, and `block()` and `ordinal()` need no host:
 
 | Method | Vanilla |
 |---|---|
@@ -16,6 +16,9 @@ A `BlockState` is an API-owned value pairing a `BlockKey` with a block-local can
 | `speed_factor(state) -> Option<f32>` | `Block.getSpeedFactor()`: 1.0 for most, 0.4 for soul sand and honey |
 | `jump_factor(state) -> Option<f32>` | `Block.getJumpFactor()`: 1.0 for most, 0.5 for honey |
 | `is_solid_render(state) -> Option<bool>` | `BlockState.isSolidRender()`: stone yes, glass no |
+| `propagates_skylight_down(state) -> Option<bool>` | `BlockState.propagatesSkylightDown()`: air and glass yes, stone no |
+| `is_air(state) -> Option<bool>` | `BlockState.isAir()`: engine per-state air flag (air and cave air yes, stone no), not `#minecraft:air` |
+| `is_bonemealable(state) -> Option<bool>` | `instanceof BonemealableBlock`: wheat, oak saplings and grass blocks yes, stone no |
 | `is_fire(state) -> Option<bool>` | `BlockTags.FIRE`: `minecraft:fire` and `minecraft:soul_fire` yes, air no |
 | `requires_correct_tool(state) -> Option<bool>` | `BlockState.requiresCorrectToolForDrops()`: obsidian yes, dirt no |
 | `is_correct_tool_for_drops(state, stack) -> Option<bool>` | `ItemStack.isCorrectToolForDrops(state)`: a wooden pickaxe for stone, not for obsidian |

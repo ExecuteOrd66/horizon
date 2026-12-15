@@ -1778,7 +1778,9 @@ fn apply_entity_write(
                     amplifier: i32::from(amplifier),
                     registry_index: None,
                     show_icon: true,
+                    pass_slot: None,
                 });
+                m.bump_effects_revision();
             }
         }
     }
@@ -3568,6 +3570,9 @@ pub fn requires_custom_persistence(m: &Mob) -> bool {
 /// Mob.checkDespawn, before the tick (players are the only despawn
 /// reference). Returns false when the mob is discarded.
 fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
+    check_despawn_at(m, w.difficulty.effective, w.nearest_player)
+}
+fn check_despawn_at(m: &mut Mob, difficulty: f32, nearest_player: Option<Vec3>) -> bool {
     // A mannequin is a LivingEntity, which never despawns.
     if m.species() == Species::Mannequin {
         return true;
@@ -3580,10 +3585,10 @@ fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
         _ => {}
     }
     // Mob.checkDespawn discards disallowed types even when persistent or NoAI.
-    if w.difficulty.effective == 0.0 && !super::spawn_rules::allowed_in_peaceful(m.species()) {
+    if difficulty == 0.0 && !super::spawn_rules::allowed_in_peaceful(m.species()) {
         return false;
     }
-    let Some(p) = w.nearest_player else {
+    let Some(p) = nearest_player else {
         return true;
     };
     let d = m.distance_sqr(p);
@@ -3597,24 +3602,23 @@ fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
         || super::raider::keeps_alive(m, d)
         || super::zombie_villager::keeps_alive(m)
         || super::riders::keeps_alive(m));
-    // MobCategory.getDespawnDistance / getNoDespawnDistance
-    let despawn = if m.kind.category == "water_ambient" {
-        64.0
-    } else {
-        128.0
-    };
+    // MobCategory.getDespawnDistance / getNoDespawnDistance (with optional server.toml [entities] overrides)
+    let water_ambient = m.kind.category == "water_ambient";
+    let despawn = f64::from(super::spawn_tuning::despawn_hard_distance(water_ambient));
     if !persistent && d > despawn * despawn && removable {
         return false;
     }
+    let soft = f64::from(super::spawn_tuning::despawn_soft_distance(water_ambient));
+    let soft_sqr = soft * soft;
     if !persistent
         && m.ai.no_action_time > 600
         && m.random.next_int_bound(800).unwrap_or(1) == 0
-        && d > 32.0 * 32.0
+        && d > soft_sqr
         && removable
     {
         return false;
     }
-    if d < 32.0 * 32.0 {
+    if d < soft_sqr {
         m.ai.no_action_time = 0;
     }
     true
@@ -4276,8 +4280,14 @@ pub(crate) fn tick_effects(
     // still in place: the damage a Poison or Wither tick deals reads the
     // list it finds (Resistance softens the hit, Infested spawns silverfish,
     // a totem adds its effects to it). An effect a tick appends ticks from
-    // the next tick on.
+    // the next tick on, and any structural edit during a tick callback stops
+    // the rest of the pass after the current entry counts down (matching
+    // Java's ConcurrentModificationException catch).
     let first = m.extra.effects.len();
+    for (slot, entry) in m.extra.effects.iter_mut().enumerate() {
+        entry.pass_slot = Some(slot);
+    }
+    let mut revision = m.effects_revision;
     let old_max_absorption = super::armor::max_absorption(m);
     let old_boost_amp = m
         .extra
@@ -4285,22 +4295,28 @@ pub(crate) fn tick_effects(
         .iter()
         .find(|e| e.id == "minecraft:health_boost")
         .map(|e| e.amplifier);
-    let mut i = 0;
-    while i < m.extra.effects.len() && i < first {
-        let (effect, amp) = (m.extra.effects[i].id, m.extra.effects[i].amplifier);
+    for slot in 0..first {
+        let Some(pos) = m
+            .extra
+            .effects
+            .iter()
+            .position(|e| e.pass_slot == Some(slot))
+        else {
+            continue;
+        };
+        let (effect, amp) = (m.extra.effects[pos].id, m.extra.effects[pos].amplifier);
         // MobEffectInstance.tickServer: an infinite (-1) effect times its
         // ticks by the mob's tickCount and never counts down.
-        let infinite = m.extra.effects[i].duration == -1;
+        let infinite = m.extra.effects[pos].duration == -1;
         // MobEffectInstance.tickServer: hasRemainingDuration is false at 0, so the
         // instance ticks nothing; LivingEntity.tickEffects drops it below.
-        if !infinite && m.extra.effects[i].duration == 0 {
-            i += 1;
+        if !infinite && m.extra.effects[pos].duration == 0 {
             continue;
         }
         let count = if infinite {
             m.age as i32
         } else {
-            m.extra.effects[i].duration
+            m.extra.effects[pos].duration
         };
         let interval = |base: i32| base.wrapping_shr(amp as u32).max(1);
         // A refused mod effect is left at 0 ticks for the retain below.
@@ -4345,12 +4361,11 @@ pub(crate) fn tick_effects(
             }
             id if horizon_client_core::potions::is_mod_effect(id) => {
                 // tickServer: one with no ticks left goes unasked.
-                if !infinite && m.extra.effects[i].duration <= 0 {
-                    i += 1;
+                if !infinite && m.extra.effects[pos].duration <= 0 {
                     continue;
                 }
                 if let Some(mods) = mods
-                    && let Some(index) = m.extra.effects[i].registry_index
+                    && let Some(index) = m.extra.effects[pos].registry_index
                 {
                     // Removed before it counts down.
                     expired = !mods.tick_mod_effect(level, index, m, count, amp);
@@ -4359,26 +4374,37 @@ pub(crate) fn tick_effects(
             }
             _ => {}
         }
-        if m.extra.effects.get(i).is_some_and(|e| e.id == effect) {
+        let structural_edit = m.effects_revision != revision;
+        if let Some(pos) = m
+            .extra
+            .effects
+            .iter()
+            .position(|e| e.pass_slot == Some(slot))
+        {
             if !expired {
                 if let Some(hidden) = m.extra.effect_chains.iter_mut().find(|e| e.id == effect) {
                     hidden.tick_down();
                 }
-                if !infinite {
-                    m.extra.effects[i].duration -= 1;
+                if m.extra.effects[pos].duration != -1 {
+                    m.extra.effects[pos].duration -= 1;
                 }
             } else {
-                m.extra.effects[i].duration = 0;
+                m.extra.effects[pos].duration = 0;
             }
             if !expired
-                && m.extra.effects[i].duration == 0
+                && m.extra.effects[pos].duration == 0
                 && let Some(chain) = m.extra.effect_chains.iter().position(|e| e.id == effect)
             {
                 let mut hidden = m.extra.effect_chains.remove(chain);
                 if effect == "minecraft:absorption" {
                     m.absorption = m.absorption.min(4.0 * (hidden.amplifier + 1) as f32);
                 }
-                m.extra.effects[i] = super::StoredEffect::from_instance(effect, &hidden);
+                m.extra.effects[pos] = super::StoredEffect::from_instance(effect, &hidden);
+                m.extra.effects[pos].pass_slot = Some(slot);
+                m.bump_effects_revision();
+                if !structural_edit {
+                    revision = m.effects_revision;
+                }
                 if effect == "minecraft:health_boost" {
                     super::finalize::health_boost_changed(m);
                 }
@@ -4395,16 +4421,18 @@ pub(crate) fn tick_effects(
                 }
                 m.effects_dirty = true;
             }
+            // LivingEntity.tickEffects refreshes a surviving effect every 600 ticks.
+            let current = &m.extra.effects[pos];
+            if current.duration > 0 && current.duration % 600 == 0 {
+                m.effects_dirty = true;
+            }
         }
-        // LivingEntity.tickEffects refreshes a surviving effect every 600 ticks.
-        if m.extra
-            .effects
-            .get(i)
-            .is_some_and(|e| e.id == effect && e.duration > 0 && e.duration % 600 == 0)
-        {
-            m.effects_dirty = true;
+        if structural_edit {
+            break;
         }
-        i += 1;
+    }
+    for entry in &mut m.extra.effects {
+        entry.pass_slot = None;
     }
     let mob_id = m.id;
     m.retain_effects(|e| {
@@ -4568,6 +4596,104 @@ mod despawn_tests {
             }
             // A name is not persistence for anything else.
             assert!(!checked("minecraft:zombie", Some("Bubbles")));
+        });
+    }
+
+    #[test]
+    fn custom_despawn_ranges_shrink_hard_and_soft_checks_while_keeping_exempt_mobs() {
+        use crate::mobs::spawn_tuning::with_despawn_ranges;
+        use std::sync::Arc;
+
+        let mob_of = |id: &str, species: Species, category: &str, animal: bool| {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let def = Arc::make_mut(&mut kind);
+            def.id = id.into();
+            def.species = species;
+            def.category = category.into();
+            def.flags.animal = animal;
+            Mob::new(1, kind, Vec3::new(0.0, 64.0, 0.0), 0.0)
+        };
+        let player_at = |dist: f64| Some(Vec3::new(dist, 64.0, 0.0));
+
+        // Unpersisted zombie at 85 blocks stays under vanilla (128), despawns immediately under hard = 80.
+        let mut zombie = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+        assert!(check_despawn_at(&mut zombie, 2.0, player_at(85.0)));
+        with_despawn_ranges(Some(28), Some(80), || {
+            let mut z_far = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            assert!(
+                !check_despawn_at(&mut z_far, 2.0, player_at(85.0)),
+                "85 blocks > hard 80 despawns immediately"
+            );
+            let mut z_edge = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            assert!(
+                check_despawn_at(&mut z_edge, 2.0, player_at(80.0)),
+                "exact hard boundary stays (strict >)"
+            );
+
+            // Persistent, leashed, riding, boss, and named aquatic mobs still never despawn.
+            let mut persistent = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            persistent.persistent = true;
+            assert!(check_despawn_at(&mut persistent, 2.0, player_at(85.0)));
+
+            let mut leashed = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            leashed.extra.leash = Some(crate::mobs::leash::Holder::Knot([0, 64, 0]));
+            assert!(check_despawn_at(&mut leashed, 2.0, player_at(85.0)));
+
+            let mut riding = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            riding.extra.mount = Some(99);
+            assert!(check_despawn_at(&mut riding, 2.0, player_at(85.0)));
+
+            let mut wither = mob_of("minecraft:wither", Species::Wither, "monster", false);
+            assert!(check_despawn_at(&mut wither, 2.0, player_at(85.0)));
+
+            let mut named_cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
+            named_cod.custom_name = Some("Bubbles".into());
+            assert!(check_despawn_at(&mut named_cod, 2.0, player_at(85.0)));
+
+            // Unnamed water_ambient keeps vanilla's 64-block hard cap when hard = 80 (never expanded).
+            let mut cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
+            assert!(!check_despawn_at(&mut cod, 2.0, player_at(70.0)));
+        });
+
+        // Setting hard < 64 shrinks water_ambient too.
+        with_despawn_ranges(Some(20), Some(48), || {
+            let mut cod = mob_of("minecraft:cod", Species::Cod, "water_ambient", false);
+            assert!(!check_despawn_at(&mut cod, 2.0, player_at(50.0)));
+        });
+
+        // Soft range: at 30 blocks with no_action_time > 600, vanilla (32) resets no_action_time to 0,
+        // while soft = 28 leaves no_action_time > 600 and rolls the random despawn check.
+        let mut vanilla_soft = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+        vanilla_soft.ai.no_action_time = 601;
+        assert!(check_despawn_at(&mut vanilla_soft, 2.0, player_at(30.0)));
+        assert_eq!(vanilla_soft.ai.no_action_time, 0);
+
+        with_despawn_ranges(Some(28), Some(80), || {
+            let mut inside_soft = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            inside_soft.ai.no_action_time = 601;
+            assert!(check_despawn_at(&mut inside_soft, 2.0, player_at(25.0)));
+            assert_eq!(inside_soft.ai.no_action_time, 0);
+
+            let mut between = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            between.ai.no_action_time = 601;
+            let mut despawned = false;
+            for _ in 0..8000 {
+                if !check_despawn_at(&mut between, 2.0, player_at(30.0)) {
+                    despawned = true;
+                    break;
+                }
+                assert_eq!(between.ai.no_action_time, 601);
+            }
+            assert!(despawned, "idle mob beyond soft=28 eventually despawns");
+        });
+
+        // Soft range may also be widened above vanilla's 32 while staying below hard: at 36 blocks,
+        // soft = 40 resets no_action_time instead of rolling random despawn.
+        with_despawn_ranges(Some(40), None, || {
+            let mut widened = mob_of("minecraft:zombie", Species::Zombie, "monster", false);
+            widened.ai.no_action_time = 601;
+            assert!(check_despawn_at(&mut widened, 2.0, player_at(36.0)));
+            assert_eq!(widened.ai.no_action_time, 0);
         });
     }
 }

@@ -147,7 +147,12 @@ impl Game<'_> {
                 self.set_screen(Screen::Playing);
                 self.capture(true);
             }
-            Screen::Mod => self.close_mod_screen(),
+            Screen::Mod => {
+                if self.mod_screen_menu().is_some() {
+                    self.close_container();
+                }
+                self.close_mod_screen();
+            }
             _ => {}
         }
     }
@@ -299,7 +304,8 @@ impl Game<'_> {
         batch.text_styled(atlas, &title, title_x, header_top + 5.0, u32::MAX, true);
         s.search.x = title_x + atlas.font.width_text(&title) + 8.0;
         s.search.y = header_top;
-        s.search.draw(batch, atlas, None);
+        let hovered = s.search.hovered_at(self.cursor);
+        s.search.draw_hovered(batch, atlas, None, hovered);
         if s.search.value.is_empty() {
             let hint = Text::translate("debug.options.search", &[])
                 .with_color(HINT)

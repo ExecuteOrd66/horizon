@@ -31,6 +31,9 @@ pub(super) fn write(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
     {
         return super::skip::blocks_attacks_bypass(bytes, false).ok();
     }
+    if kind == component::REPAIRABLE && matches!(ids::active(), Some((_, ids::Way::Down))) {
+        return renumber_item_holder_set(&mut Reader::new(bytes)).ok();
+    }
     if matches!(ids::active(), Some((_, ids::Way::Down)))
         && ids::quirks_written().components_before_1_21_5
     {
@@ -42,6 +45,10 @@ pub(super) fn write(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
             }
             component::BUCKET_ENTITY_DATA => entity_data_down(bytes, false).ok(),
             component::BEES => bees_down(bytes).ok(),
+            // Sign text and map-decoration names are raw components: their text takes the
+            // older event spelling like every other component written down.
+            component::SIGN_TEXT_FRONT | component::SIGN_TEXT_BACK => sign_text_down(bytes).ok(),
+            component::MAP_DECORATIONS => map_decorations_down(bytes).ok(),
             _ => None,
         };
         if let Some(converted) = converted {
@@ -53,6 +60,45 @@ pub(super) fn write(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
     } else {
         None
     }
+}
+
+/// A `HolderSet<Item>` value renumbered for this thread's direction: read
+/// in the sender's numbering, written in the pinned version's on the way
+/// up and the older client's on the way down. A named tag passes through;
+/// an item with no counterpart on the other side drops out of the set.
+pub(super) fn renumber_item_holder_set(r: &mut Reader) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    match r.varint()? {
+        0 => {
+            w.varint(0);
+            w.string(&r.string(32767)?);
+        }
+        first => {
+            let n = usize::try_from(first).map_err(|_| Error::new("negative holder set size"))? - 1;
+            if n > r.remaining() {
+                return Err(Error::new("holder set past the end"));
+            }
+            let items: Vec<i32> = (0..n)
+                .map(|_| {
+                    r.varint().map(|item| match ids::active() {
+                        // Down keeps only direct counterparts: a stand-in would
+                        // read as a repair material the pinned set does not name
+                        // (recipe ingredients drop substitutes for the same reason).
+                        Some((ids, ids::Way::Down)) => ids.item.down(item),
+                        _ => Some(ids::item(item)).filter(|&mapped| mapped >= 0),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            w.varint(items.len() as i32 + 1);
+            for item in items {
+                w.varint(item);
+            }
+        }
+    }
+    Ok(w.data)
 }
 
 /// An entity-data value from an older sender in the pinned form: its embedded sign
@@ -132,6 +178,67 @@ fn bees_down(bytes: &[u8]) -> Result<Vec<u8>> {
     if r.remaining() != 0 {
         return Err(Error::new("trailing bees bytes"));
     }
+    Ok(w.data)
+}
+
+/// A sign text value for an older client: its message and filtered-message components in
+/// 1.21.4's event spelling, the colour and glowing flag copied.
+fn sign_text_down(bytes: &[u8]) -> Result<Vec<u8>> {
+    fn messages(r: &mut Reader, w: &mut Writer) -> Result<()> {
+        for _ in 0..4 {
+            let mut line = r.nbt()?;
+            crate::adapter::client_session::text_down::component_down(&mut line);
+            w.nbt(&line);
+        }
+        Ok(())
+    }
+    let mut r = Reader::new(bytes);
+    let mut w = Writer::new();
+    messages(&mut r, &mut w)?;
+    let filtered = r.bool()?;
+    w.bool(filtered);
+    if filtered {
+        messages(&mut r, &mut w)?;
+    }
+    w.varint(r.varint()?);
+    w.bool(r.bool()?);
+    if r.remaining() != 0 {
+        return Err(Error::new("trailing sign text bytes"));
+    }
+    Ok(w.data)
+}
+
+/// A map-decorations value for an older client: each decoration's name component in
+/// 1.21.4's event spelling, everything else copied.
+fn map_decorations_down(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(bytes);
+    let mut tag = r.nbt()?;
+    if r.remaining() != 0 {
+        return Err(Error::new("trailing map decorations bytes"));
+    }
+    if let Tag::Compound(entries) = &mut tag {
+        for entry in entries.values_mut() {
+            if let Tag::Compound(entry) = entry
+                && let Some(name) = entry.get_mut(&horizon_core::nbt::JavaString::from("name"))
+            {
+                crate::adapter::client_session::text_down::component_down(name);
+            }
+        }
+    }
+    // The whole map must still serialize: a name near the depth limit can pass its own
+    // check yet push the enclosing compound over it, and `Writer::nbt` would silently
+    // replace the map with `End` instead of failing.
+    if horizon_core::nbt::write_network_into(
+        &tag,
+        horizon_core::nbt::Limits::default(),
+        &mut Vec::new(),
+    )
+    .is_err()
+    {
+        return Err(Error::new("map decorations too deep to write"));
+    }
+    let mut w = Writer::new();
+    w.nbt(&tag);
     Ok(w.data)
 }
 
@@ -297,6 +404,70 @@ mod tests {
                 ]),
             ),
         ])
+    }
+
+    /// Sign text messages (and their filtered variants) take the older event spelling
+    /// when the raw value is written down.
+    #[test]
+    fn sign_text_takes_the_older_event_spelling_when_written_down() {
+        let mut raw = Writer::new();
+        raw.nbt(&styled_click());
+        for _ in 0..3 {
+            raw.nbt(&Tag::String("plain".into()));
+        }
+        raw.bool(true);
+        raw.nbt(&styled_click());
+        for _ in 0..3 {
+            raw.nbt(&Tag::String("plain".into()));
+        }
+        raw.varint(12345);
+        raw.bool(true);
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
+            Component::Raw(raw.data).write(component::SIGN_TEXT_FRONT, &mut w);
+        }
+        let written = String::from_utf8_lossy(&w.data);
+        assert!(written.contains("clickEvent"), "{written}");
+        assert!(!written.contains("click_event"), "{written}");
+        // The shape survives: four messages, the filtered flag and four more, colour, glowing.
+        let mut r = Reader::new(&w.data);
+        r.nbt().unwrap();
+        for _ in 0..3 {
+            r.nbt().unwrap();
+        }
+        assert!(r.bool().unwrap());
+        r.nbt().unwrap();
+        for _ in 0..3 {
+            r.nbt().unwrap();
+        }
+        assert_eq!(r.varint().unwrap(), 12345);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+    }
+
+    /// A map decoration's name takes the older event spelling when the raw value is
+    /// written down; other fields are copied.
+    #[test]
+    fn a_map_decoration_name_takes_the_older_event_spelling_when_written_down() {
+        let mut raw = Writer::new();
+        raw.nbt(&Tag::compound([(
+            "marker",
+            Tag::compound([
+                ("type", Tag::String("minecraft:player".into())),
+                ("x", Tag::Byte(1)),
+                ("name", styled_click()),
+            ]),
+        )]));
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
+            Component::Raw(raw.data).write(component::MAP_DECORATIONS, &mut w);
+        }
+        let written = String::from_utf8_lossy(&w.data);
+        assert!(written.contains("clickEvent"), "{written}");
+        assert!(!written.contains("click_event"), "{written}");
+        assert!(written.contains("minecraft:player"), "{written}");
     }
 
     /// An entity-data compound's CustomName takes the JSON-string form (with the older

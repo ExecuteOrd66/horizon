@@ -1107,7 +1107,9 @@ impl Game<'_> {
     }
     /// Block `block`'s registered item slots (`WorldlyContainer`), read from
     /// its per-block declaration when the ticking table is built.
-    /// At most 256 slots, with slot numbers past the count left out.
+    /// Containers with more than 256 slots are refused because the saved
+    /// block-entity item format is byte-indexed; slot numbers past the count
+    /// are left out.
     /// Its menu must be one of the supported menus:
     /// `containers::MOD_MENUS` or a content mod's menu type
     /// (`data/<id>/horizon/menu/`) with as many
@@ -4779,6 +4781,79 @@ impl Game<'_> {
         }
         self.mod_screen() == Some(mod_id)
     }
+    /// Opens a screen of mod `mod_id`'s own over an open server menu's
+    /// container screen without closing the menu: no container-close packet is
+    /// sent, and Escape, `close_screen` or `mod_screen_close` returns to the
+    /// covered container screen.
+    pub(in crate::game) fn mod_screen_open_over_menu(&mut self, mod_id: &str) -> bool {
+        if self.renderer.is_none() {
+            return false;
+        }
+        self.open_mod_screen_over_menu(mod_id)
+    }
+    /// The open server menu's `(window_id, generation)`, or `None` when no
+    /// server menu is open (the world, or the player's own inventory).
+    pub(in crate::game) fn open_menu_key(&self) -> Option<(i32, u64)> {
+        let r = self.remote.as_ref()?;
+        let (window, _) = r.menu.as_ref()?;
+        Some((*window, r.menu.generation))
+    }
+    /// The server menu `(window_id, generation)` a shown mod sub-screen is
+    /// currently covering, if the sub-screen is still up and the same menu
+    /// instance is still open on the connection.
+    pub(in crate::game) fn mod_screen_menu(&self) -> Option<(i32, u64)> {
+        if self.screen != Screen::Mod {
+            return None;
+        }
+        let key = self.native_mod_screen_menu?;
+        (self.open_menu_key() == Some(key)).then_some(key)
+    }
+    /// Opens a mod sub-screen over the currently shown server menu container
+    /// screen (or replaces an existing sub-screen over the same menu),
+    /// bypassing only the renderer check so headless unit tests can exercise it.
+    pub(in crate::game) fn open_mod_screen_over_menu(&mut self, mod_id: &str) -> bool {
+        if self.mod_screen_blocked() {
+            return false;
+        }
+        let (menu_key, replacing_sub) = match self.screen {
+            Screen::Inventory => {
+                let Some(key) = self.open_menu_key() else {
+                    return false;
+                };
+                (key, false)
+            }
+            Screen::Mod => {
+                let Some(key) = self.mod_screen_menu() else {
+                    return false;
+                };
+                if self.mod_screen() == Some(mod_id) {
+                    return true;
+                }
+                (key, true)
+            }
+            _ => return false,
+        };
+        let mut owner = mod_id;
+        if self.screen_hooks_heard() {
+            let decision = {
+                let current = self.screen_change_view(self.screen);
+                let new = self.screen_change_view(Screen::Mod);
+                self.decide_screen(&current, &new, replacing_sub)
+            };
+            match decision {
+                ScreenDecision::Keep => return false,
+                ScreenDecision::ModScreen(answering_mod) => owner = answering_mod,
+                ScreenDecision::Open => {}
+            }
+        }
+        self.pad_clear_focus();
+        self.native_mod_screen_menu = Some(menu_key);
+        if replacing_sub {
+            self.screen_state.observed = None;
+        }
+        self.apply_screen_with_mod_book(Screen::Mod, Some(owner));
+        self.mod_screen() == Some(mod_id)
+    }
     /// Closes mod `mod_id`'s own screen, if it is open.
     pub(in crate::game) fn mod_screen_close(&mut self, mod_id: &str) {
         if self.mod_screen().is_some_and(|id| id == mod_id) {
@@ -4796,8 +4871,9 @@ impl Game<'_> {
     /// as the world grabs it: hidden and held, its motion read with
     /// `mod_screen_mouse_motion` instead of turning the player. True when the
     /// pointer is grabbed after the call: false when releasing, when `mod_id`'s
-    /// screen is not open, or when the window cannot grab it now (unfocused);
-    /// the wish is kept, so the pointer is grabbed when the focus returns. Any
+    /// screen is not open, when the window cannot grab it now (unfocused), or
+    /// when the `mouse_grab_pre` hook keeps it free; the wish is kept, so the
+    /// pointer is grabbed when the focus returns. Any
     /// change of screen ends the grab, and closing the screen to the world
     /// grabs the pointer for the world as before.
     pub(in crate::game) fn mod_screen_grab_pointer(&mut self, mod_id: &str, grab: bool) -> bool {

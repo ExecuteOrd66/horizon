@@ -166,7 +166,13 @@ impl Game<'_> {
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
     fn apply_screen(&mut self, screen: Screen, owner: Option<&str>) {
         let leaving_mod_screen = self.screen == Screen::Mod && screen != Screen::Mod;
+        let abandoning_menu =
+            leaving_mod_screen && screen != Screen::Inventory && self.mod_screen_menu().is_some();
         self.screen = screen;
+        if leaving_mod_screen {
+            self.native_mod_screen = None;
+            self.native_mod_screen_menu = None;
+        }
         if leaving_mod_screen || owner.is_some() {
             // The mod screen is removed, or a new mod screen takes
             // ownership (`ModScreen` replacing a shown one): the menu
@@ -174,6 +180,9 @@ impl Game<'_> {
             // it, so the new screen cannot inherit it. The hooks already
             // ran, with the snapshot still serving their views.
             self.mod_screen_detached_menu = None;
+        }
+        if abandoning_menu {
+            self.close_container();
         }
         if screen == Screen::Playing {
             // `Gui.setScreen(null)`: `SoundManager.resume` (the grab below
@@ -266,7 +275,11 @@ impl Game<'_> {
                 })
                 .filter(|_| !none),
             rect,
-            slots: if none { 0 } else { self.slot_count() },
+            slots: if none || screen == Screen::Mod {
+                0
+            } else {
+                self.slot_count()
+            },
             mouse: self.cursor(),
             partial_tick: self.clock.fraction() as f32,
         })
@@ -1003,7 +1016,11 @@ impl Game<'_> {
                         .and_then(|detached| detached.title_snapshot.as_deref())
                 }),
             rect,
-            slots: self.slot_count(),
+            slots: if screen == Screen::Mod {
+                0
+            } else {
+                self.slot_count()
+            },
             mouse: self.cursor(),
             partial_tick: self.clock.fraction() as f32,
         })
@@ -2428,6 +2445,18 @@ impl Game<'_> {
     /// A mod's own screen closes (Escape, or `mod_screen_close`).
     pub(super) fn close_mod_screen(&mut self) {
         if self.screen == Screen::Mod {
+            if self.mod_screen_menu().is_some() {
+                self.set_screen(Screen::Inventory);
+                if self.screen == Screen::Mod {
+                    // `screen_opening` kept it open (or replaced it with another mod screen).
+                    return;
+                }
+                self.pad_clear_focus();
+                self.native_mod_screen = None;
+                self.native_mod_screen_menu = None;
+                self.mod_screen_detached_menu = None;
+                return;
+            }
             self.set_screen(Screen::Playing);
             if self.screen == Screen::Mod {
                 // `screen_opening` kept it open.
@@ -2436,6 +2465,7 @@ impl Game<'_> {
             self.capture(true);
         }
         self.native_mod_screen = None;
+        self.native_mod_screen_menu = None;
         // Removed now (or never up): the detached menu drops with the
         // screen. Kept by a veto, the early return above leaves it up
         // until a later close removes the screen.
@@ -3126,17 +3156,9 @@ impl Game<'_> {
                 if container.is_none() {
                     container = content_container(&state.name);
                 }
-                container.map(|mut c| {
-                    c.slots = c.slots.min(256);
-                    let n = c.slots;
-                    for list in c.faces.iter_mut().chain([&mut c.inputs, &mut c.outputs]) {
-                        list.retain(|&s| s < n);
-                    }
-                    c.menu = c
-                        .menu
-                        .filter(|m| mod_menu(m).is_some_and(|(_, size)| size == n));
-                    Arc::new(c)
-                })
+                container
+                    .and_then(|c| checked_block_container(&state.name, c))
+                    .map(Arc::new)
             });
             if let Some(c) = container {
                 out.insert(i, Arc::clone(c));
@@ -3785,6 +3807,27 @@ fn mod_menu(name: &str) -> Option<(&'static str, usize)> {
         .or_else(|| horizon_client::containers::mod_menu_type(name).map(|m| (m.id, m.slots)))
 }
 
+/// Validates a mod block's container against the 256-slot save format and strips
+/// out-of-range slot indices or mismatched menus.
+fn checked_block_container(block: &str, mut c: ModContainer) -> Option<ModContainer> {
+    if c.slots > ModContainer::MAX_SLOTS {
+        log::warn!(
+            "refusing mod block container for {block} with {} slots, exceeding the {}-slot save-format limit",
+            c.slots,
+            ModContainer::MAX_SLOTS,
+        );
+        return None;
+    }
+    let n = c.slots;
+    for list in c.faces.iter_mut().chain([&mut c.inputs, &mut c.outputs]) {
+        list.retain(|&s| s < n);
+    }
+    c.menu = c
+        .menu
+        .filter(|m| mod_menu(m).is_some_and(|(_, size)| size == n));
+    Some(c)
+}
+
 /// The container a content mod's block names in `block/<name>.json`; a vanilla
 /// block has none.
 fn content_container(block: &str) -> Option<ModContainer> {
@@ -4055,6 +4098,46 @@ mod tests {
         assert_eq!(container.menu.as_deref(), Some("minecraft:generic_9x3"));
         assert_eq!(super::content_container("minecraft:chest"), None);
         assert_eq!(super::content_container("ruby:unknown"), None);
+    }
+
+    #[test]
+    fn checked_block_container_refuses_over_256_slots_and_accepts_256_slots() {
+        use mod_api::ModContainer;
+        let oversized = ModContainer {
+            slots: 257,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::checked_block_container("ruby:vault", oversized),
+            None
+        );
+
+        let exact = ModContainer {
+            slots: 256,
+            inputs: vec![0, 255, 256],
+            ..Default::default()
+        };
+        let checked = super::checked_block_container("ruby:chest", exact).unwrap();
+        assert_eq!(checked.slots, 256);
+        assert_eq!(checked.inputs, [0, 255]);
+    }
+
+    #[test]
+    fn mod_menu_type_allows_more_than_256_slots() {
+        assert!(horizon_client::containers::register_mod_menu_types([(
+            "ruby:large_menu".into(),
+            257,
+            0,
+            Vec::new(),
+            None,
+            None,
+        )]));
+        let menu = horizon_client::containers::mod_menu_type("ruby:large_menu").unwrap();
+        assert_eq!(menu.slots, 257);
+        assert_eq!(
+            super::mod_menu("ruby:large_menu"),
+            Some(("ruby:large_menu", 257))
+        );
     }
 
     #[test]

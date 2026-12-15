@@ -73,6 +73,7 @@ mod interaction_input_fixture;
 mod lan_probe;
 mod late_entity_pair_fixture;
 mod lava_cauldron_item_fixture;
+mod level_raining_fixture;
 mod light_parity;
 mod lore_tooltip_fixture;
 mod marker_particles_probe;
@@ -108,6 +109,7 @@ mod server_files_probe;
 mod sheep_dye_fixture;
 mod shulker_bullet_probe;
 mod situational_music_fixture;
+mod skin_debug_override_fixture;
 mod skin_image_fixture;
 mod sound_engine_fixture;
 mod sound_event_fixture;
@@ -227,6 +229,7 @@ probes! {
     section_mesh_fixture,
     server_files_probe,
     situational_music_fixture,
+    skin_debug_override_fixture,
     skin_image_fixture,
     late_entity_pair_fixture,
     sheep_dye_fixture,
@@ -254,6 +257,7 @@ probes! {
     stack_foil_fixture,
     vehicle_container_fixture,
     weather_fixture,
+    level_raining_fixture,
     world_border_render_fixture,
     world_options_fixture,
 }
