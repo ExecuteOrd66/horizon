@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod combat;
 pub mod fp_guard;
+pub mod packets;
 pub mod recorder;
 pub mod shadow;
 pub mod timer;
@@ -365,6 +366,8 @@ checks! {
     prediction: Prediction => PredictionConfig [CheckMode::LogOnly, 5.0, 15.0, 2.0, 0, 2] {
         /// How far, in blocks, a move may land from where the replay puts it.
         tolerance: f64 = 0.03,
+        /// Keep late ping replies diagnostic even when prediction acts on movement.
+        log_only_unanswered: bool = false,
         /// Additional block tolerance per 100 ms of jitter.
         jitter_tolerance_blocks: f64 = 0.0005,
     }
@@ -385,6 +388,12 @@ checks! {
     combat: Combat => CombatConfig [CheckMode::FlagAndTemporaryRestriction, 3.0, 6.0, 0.5, 1000, 2] {
         /// Extra ticks of swing grace across packet-coalescing boundaries.
         swing_grace_ticks: u8 = 1,
+    }
+
+    /// Packets: packets an unmodified client cannot send (an impossible pitch, hotbar slot, key, sprint,
+    /// sequence or tick order, a pong nobody asked for). One flag is enough; flags only, never drops
+    /// or restricts.
+    packets: Packets => PacketsConfig [CheckMode::LogOnly, 1.0, 1.0, 0.05, 0, 1] {
     }
 
     /// Reach: server-side PvP attack distance validation with fast-path and latency margin.
@@ -572,6 +581,8 @@ pub struct Player {
     pub ground_refused: Option<[f64; 3]>,
     /// The attacks of the client tick being heard.
     pub attacks: combat::Attacks,
+    /// What the client sent last, for `packets`.
+    pub packets: packets::Packets,
     /// Blatant's shadow score.
     pub shadow: shadow::Shadow,
 }
@@ -591,6 +602,7 @@ impl Default for Player {
             ground: None,
             ground_refused: None,
             attacks: combat::Attacks::default(),
+            packets: packets::Packets::default(),
             shadow: shadow::Shadow::default(),
         }
     }
@@ -822,9 +834,9 @@ mod tests {
 
     #[test]
     fn player_state_is_bounded_and_compact() {
-        // Keep per-player anticheat state compact (<= 1.5 KiB) and free of heap allocations.
+        // Keep per-player anticheat state compact (<= 1.625 KiB) and free of heap allocations.
         assert!(
-            std::mem::size_of::<Player>() <= 1536,
+            std::mem::size_of::<Player>() <= 1664,
             "Player size grew to {} bytes",
             std::mem::size_of::<Player>()
         );

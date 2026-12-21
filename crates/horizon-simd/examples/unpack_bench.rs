@@ -184,4 +184,21 @@ fn main() {
             isa,
         ));
     });
+
+    // unpack_u4_mapped_u16 across 4, 12, 16 palette entries
+    for map_len in [4usize, 12, 16] {
+        let words = make_u4_words(4096, map_len as u64, 0x7777_8888_9999_AAAA ^ map_len as u64);
+        let map: Vec<u16> = (0..map_len as u16).map(|i| 100 + i * 7).collect();
+        let mut out = [0u16; 4096];
+        let label = format!("unpack_u4_mapped_u16 ({map_len:2})");
+        bench_row(&label, &isas, |isa| {
+            horizon_simd::unpack::unpack_u4_mapped_u16_with_isa(
+                black_box(&words),
+                black_box(&map),
+                black_box(&mut out),
+                isa,
+            );
+            black_box(out[4095]);
+        });
+    }
 }

@@ -588,6 +588,13 @@ pub fn count_u4_mask_with_isa(words: &[u64], mask16: &[u8; 16], isa: Isa) -> u32
     if words.is_empty() {
         return 0;
     }
+    // The backends count exactly in `u32`: split longer inputs and saturate the sum.
+    const MAX_WORDS: usize = (u32::MAX / 16) as usize;
+    if words.len() > MAX_WORDS {
+        return words.chunks(MAX_WORDS).fold(0, |total: u32, chunk| {
+            total.saturating_add(count_u4_mask_with_isa(chunk, mask16, isa))
+        });
+    }
     let mut lut = [0u8; 16];
     let mut active = 0u32;
     for i in 0..16 {
