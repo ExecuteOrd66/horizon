@@ -1202,6 +1202,17 @@ mod tests {
             assert!(!left.is_zero(), "timed out waiting for free_later drops");
             n = cvar.wait_timeout(n, left).unwrap().0;
         }
+        drop(n);
+        // The process-wide queue may have been full for every probe above (other tests share
+        // it): send more until the worker takes one.
+        while threads.lock().unwrap().iter().all(|&id| id == caller) {
+            assert!(Instant::now() < deadline, "the worker never took a probe");
+            free_later(vec![DropProbe {
+                threads: Arc::clone(&threads),
+                done: Arc::clone(&done),
+            }]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let background: Vec<ThreadId> = threads
             .lock()
             .unwrap()

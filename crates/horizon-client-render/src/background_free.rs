@@ -197,6 +197,22 @@ mod tests {
         wait_for(&done, expected);
         assert_eq!(dropped.load(Ordering::SeqCst), expected);
 
+        // The process-wide queue may have been full for every drop above (other tests share
+        // it): send more until the worker takes one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while threads.lock().unwrap().iter().all(|&id| id == caller) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never took a drop"
+            );
+            defer(DropRecorder {
+                dropped: Arc::clone(&dropped),
+                threads: Arc::clone(&threads),
+                done: Arc::clone(&done),
+            });
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
         let worker_threads = threads.lock().unwrap();
         // Every background drop ran on the same single persistent worker thread
         // (or inline on caller if the bounded queue ever saturated under load).
