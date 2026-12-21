@@ -360,3 +360,73 @@ fn scan_sky_chunk_16x16_all_isas_bit_exact_across_edge_cases() {
         }
     }
 }
+
+#[test]
+fn geometry_overflow_is_rejected_on_all_isas() {
+    let wrapping_origin = ChunkOrigin {
+        region_w: 16,
+        x_base: usize::MAX - 15,
+        z_base: 0,
+    };
+    let wrapping_section = SectionOrigin {
+        region_w: 16,
+        x_base: usize::MAX - 15,
+        y_base: 0,
+        z_base: 0,
+    };
+    let src = [0u32; 4096];
+    let flags = [SECTION_ALL_SKY_TRANSPARENT; 2];
+    let tables = SkyTables {
+        block_masks: &[0u8; 4],
+        types: 2,
+        down_bit: 1,
+    };
+
+    for isa in Isa::supported_list() {
+        let mut dst = vec![0u8; 4096];
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            or_chunk_layers_16x16_with_isa(&mut dst, wrapping_origin, 0..1, 0xF0, isa);
+        }));
+        assert!(
+            res.is_err(),
+            "or_chunk_layers_16x16 accepted wrapping x_base on {isa:?}"
+        );
+
+        let mut states = vec![0u16; 4096];
+        let mut emit_masks = [0u16; 256];
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = scatter_narrow_section_u32_to_u16_with_isa(
+                &src,
+                &mut states,
+                wrapping_section,
+                &mut emit_masks,
+                isa,
+            );
+        }));
+        assert!(
+            res.is_err(),
+            "scatter_narrow_section_u32_to_u16 accepted wrapping x_base on {isa:?}"
+        );
+
+        let mut light = vec![0u8; 4096];
+        let mut lowest = vec![0i32; 256];
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = scan_sky_chunk_16x16_with_isa(
+                &states,
+                &mut light,
+                &mut lowest,
+                SkyScanRegion {
+                    origin: wrapping_origin,
+                    start_y: 1,
+                    section_flags: &flags,
+                },
+                tables,
+                isa,
+            );
+        }));
+        assert!(
+            res.is_err(),
+            "scan_sky_chunk_16x16 accepted wrapping x_base on {isa:?}"
+        );
+    }
+}

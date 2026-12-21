@@ -7,7 +7,8 @@ use core::arch::aarch64::*;
 use crate::NeonToken;
 use crate::light::{
     ChunkOrigin, SECTION_ALL_SKY_TRANSPARENT, SECTION_ANY_SHAPED, SectionOrigin, SkyScanRegion,
-    SkyTables, eval_shaped_mask, initial_prev_shaped, or_byte_slice_scalar, record_stopped_lanes,
+    SkyTables, assert_chunk_layer_bounds, assert_section_bounds, assert_sky_scan_bounds,
+    eval_shaped_mask, initial_prev_shaped, or_byte_slice_scalar, record_stopped_lanes,
 };
 
 #[inline]
@@ -24,15 +25,11 @@ pub(crate) fn or_chunk_layers_16x16_neon(
     y_range: core::ops::Range<usize>,
     mask: u8,
 ) {
-    assert!(origin.x_base + 16 <= origin.region_w && origin.z_base + 16 <= origin.region_w);
     if y_range.start >= y_range.end {
         return;
     }
-    let y_stride = origin.region_w * origin.region_w;
-    let needed =
-        (y_range.end - 1) * y_stride + (origin.z_base + 15) * origin.region_w + origin.x_base + 16;
-    assert!(dst.len() >= needed);
-    // SAFETY: `NeonToken` proves NEON support and `dst.len() >= needed` is asserted above.
+    assert_chunk_layer_bounds(dst.len(), origin, &y_range);
+    // SAFETY: `NeonToken` proves NEON support and checked bounds are asserted above.
     unsafe { or_chunk_layers_16x16_neon_inner(dst, origin, y_range, mask) }
 }
 
@@ -44,14 +41,8 @@ pub(crate) fn scatter_narrow_section_u32_to_u16_neon(
     origin: SectionOrigin,
     emit_masks: &mut [u16; 256],
 ) -> bool {
-    assert!(origin.x_base + 16 <= origin.region_w && origin.z_base + 16 <= origin.region_w);
-    let y_stride = origin.region_w * origin.region_w;
-    let needed = (origin.y_base + 15) * y_stride
-        + (origin.z_base + 15) * origin.region_w
-        + origin.x_base
-        + 16;
-    assert!(states.len() >= needed);
-    // SAFETY: `NeonToken` proves NEON support and `states.len() >= needed` is asserted above.
+    assert_section_bounds(states.len(), origin);
+    // SAFETY: `NeonToken` proves NEON support and checked bounds are asserted above.
     unsafe { scatter_narrow_section_u32_to_u16_neon_inner(src, states, origin, emit_masks) }
 }
 
@@ -64,19 +55,9 @@ pub(crate) fn scan_sky_chunk_16x16_neon(
     region: SkyScanRegion<'_>,
     tables: SkyTables<'_>,
 ) -> usize {
-    let ChunkOrigin {
-        region_w,
-        x_base,
-        z_base,
-    } = region.origin;
-    assert!(x_base + 16 <= region_w && z_base + 16 <= region_w);
-    let y_stride = region_w * region_w;
-    let lowest_needed = (z_base + 15) * region_w + x_base + 16;
-    assert!(lowest.len() >= lowest_needed && region.start_y > 0);
-    let needed = region.start_y * y_stride + lowest_needed;
-    assert!(states.len() >= needed && light.len() >= needed);
-    assert!(region.section_flags.len() > ((region.start_y - 1) >> 4));
-    // SAFETY: `NeonToken` proves NEON support and all slice lengths are asserted above.
+    assert!(region.start_y > 0);
+    assert_sky_scan_bounds(states.len(), light.len(), lowest.len(), region);
+    // SAFETY: `NeonToken` proves NEON support and checked bounds are asserted above.
     unsafe { scan_sky_chunk_16x16_neon_inner(states, light, lowest, region, tables) }
 }
 

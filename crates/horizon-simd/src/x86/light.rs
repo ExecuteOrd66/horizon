@@ -12,7 +12,8 @@ use core::arch::x86_64::*;
 #[cfg(target_endian = "little")]
 use crate::light::{
     ChunkOrigin, SECTION_ALL_SKY_TRANSPARENT, SECTION_ANY_SHAPED, SectionOrigin, SkyScanRegion,
-    SkyTables, eval_shaped_mask, initial_prev_shaped, or_byte_slice_scalar, record_stopped_lanes,
+    SkyTables, assert_chunk_layer_bounds, assert_section_bounds, assert_sky_scan_bounds,
+    eval_shaped_mask, initial_prev_shaped, or_byte_slice_scalar, record_stopped_lanes,
 };
 #[cfg(target_endian = "little")]
 use crate::{Avx2Token, Avx512FToken, Sse2Token, Sse41Token};
@@ -47,15 +48,11 @@ pub(crate) fn or_chunk_layers_16x16_sse2(
     y_range: core::ops::Range<usize>,
     mask: u8,
 ) {
-    assert!(origin.x_base + 16 <= origin.region_w && origin.z_base + 16 <= origin.region_w);
     if y_range.start >= y_range.end {
         return;
     }
-    let y_stride = origin.region_w * origin.region_w;
-    let needed =
-        (y_range.end - 1) * y_stride + (origin.z_base + 15) * origin.region_w + origin.x_base + 16;
-    assert!(dst.len() >= needed);
-    // SAFETY: `Sse2Token` proves SSE2 support and `dst.len() >= needed` is asserted above.
+    assert_chunk_layer_bounds(dst.len(), origin, &y_range);
+    // SAFETY: `Sse2Token` proves SSE2 support and checked bounds are asserted above.
     unsafe { or_chunk_layers_16x16_sse2_inner(dst, origin, y_range, mask) }
 }
 
@@ -68,14 +65,8 @@ pub(crate) fn scatter_narrow_section_u32_to_u16_sse2(
     origin: SectionOrigin,
     emit_masks: &mut [u16; 256],
 ) -> bool {
-    assert!(origin.x_base + 16 <= origin.region_w && origin.z_base + 16 <= origin.region_w);
-    let y_stride = origin.region_w * origin.region_w;
-    let needed = (origin.y_base + 15) * y_stride
-        + (origin.z_base + 15) * origin.region_w
-        + origin.x_base
-        + 16;
-    assert!(states.len() >= needed);
-    // SAFETY: `Sse2Token` proves SSE2 support and `states.len() >= needed` is asserted above.
+    assert_section_bounds(states.len(), origin);
+    // SAFETY: `Sse2Token` proves SSE2 support and checked bounds are asserted above.
     unsafe { scatter_narrow_section_u32_to_u16_sse2_inner(src, states, origin, emit_masks) }
 }
 
@@ -88,14 +79,8 @@ pub(crate) fn scatter_narrow_section_u32_to_u16_sse41(
     origin: SectionOrigin,
     emit_masks: &mut [u16; 256],
 ) -> bool {
-    assert!(origin.x_base + 16 <= origin.region_w && origin.z_base + 16 <= origin.region_w);
-    let y_stride = origin.region_w * origin.region_w;
-    let needed = (origin.y_base + 15) * y_stride
-        + (origin.z_base + 15) * origin.region_w
-        + origin.x_base
-        + 16;
-    assert!(states.len() >= needed);
-    // SAFETY: `Sse41Token` proves SSE4.1 support and `states.len() >= needed` is asserted above.
+    assert_section_bounds(states.len(), origin);
+    // SAFETY: `Sse41Token` proves SSE4.1 support and checked bounds are asserted above.
     unsafe { scatter_narrow_section_u32_to_u16_sse41_inner(src, states, origin, emit_masks) }
 }
 
@@ -108,14 +93,8 @@ pub(crate) fn scatter_narrow_section_u32_to_u16_avx2(
     origin: SectionOrigin,
     emit_masks: &mut [u16; 256],
 ) -> bool {
-    assert!(origin.x_base + 16 <= origin.region_w && origin.z_base + 16 <= origin.region_w);
-    let y_stride = origin.region_w * origin.region_w;
-    let needed = (origin.y_base + 15) * y_stride
-        + (origin.z_base + 15) * origin.region_w
-        + origin.x_base
-        + 16;
-    assert!(states.len() >= needed);
-    // SAFETY: `Avx2Token` proves AVX2 support and `states.len() >= needed` is asserted above.
+    assert_section_bounds(states.len(), origin);
+    // SAFETY: `Avx2Token` proves AVX2 support and checked bounds are asserted above.
     unsafe { scatter_narrow_section_u32_to_u16_avx2_inner(src, states, origin, emit_masks) }
 }
 
@@ -128,14 +107,8 @@ pub(crate) fn scatter_narrow_section_u32_to_u16_avx512f(
     origin: SectionOrigin,
     emit_masks: &mut [u16; 256],
 ) -> bool {
-    assert!(origin.x_base + 16 <= origin.region_w && origin.z_base + 16 <= origin.region_w);
-    let y_stride = origin.region_w * origin.region_w;
-    let needed = (origin.y_base + 15) * y_stride
-        + (origin.z_base + 15) * origin.region_w
-        + origin.x_base
-        + 16;
-    assert!(states.len() >= needed);
-    // SAFETY: `Avx512FToken` proves AVX-512F + AVX2 support and `states.len() >= needed` is asserted above.
+    assert_section_bounds(states.len(), origin);
+    // SAFETY: `Avx512FToken` proves AVX-512F + AVX2 support and checked bounds are asserted above.
     unsafe { scatter_narrow_section_u32_to_u16_avx512f_inner(src, states, origin, emit_masks) }
 }
 
@@ -149,8 +122,9 @@ pub(crate) fn scan_sky_chunk_16x16_sse2(
     region: SkyScanRegion<'_>,
     tables: SkyTables<'_>,
 ) -> usize {
-    assert_sky_bounds(states, light, lowest, region);
-    // SAFETY: `Sse2Token` proves SSE2 support and `assert_sky_bounds` verifies all slice lengths.
+    assert!(region.start_y > 0);
+    assert_sky_scan_bounds(states.len(), light.len(), lowest.len(), region);
+    // SAFETY: `Sse2Token` proves SSE2 support and checked bounds are verified above.
     unsafe { scan_sky_chunk_16x16_sse2_inner(states, light, lowest, region, tables) }
 }
 
@@ -164,27 +138,10 @@ pub(crate) fn scan_sky_chunk_16x16_avx2(
     region: SkyScanRegion<'_>,
     tables: SkyTables<'_>,
 ) -> usize {
-    assert_sky_bounds(states, light, lowest, region);
-    // SAFETY: `Avx2Token` proves AVX2 support and `assert_sky_bounds` verifies all slice lengths.
-    unsafe { scan_sky_chunk_16x16_avx2_inner(states, light, lowest, region, tables) }
-}
-
-#[cfg(target_endian = "little")]
-#[inline(always)]
-fn assert_sky_bounds(states: &[u16], light: &[u8], lowest: &[i32], region: SkyScanRegion<'_>) {
-    let ChunkOrigin {
-        region_w,
-        x_base,
-        z_base,
-    } = region.origin;
-    assert!(x_base + 16 <= region_w && z_base + 16 <= region_w);
-    let y_stride = region_w * region_w;
-    let lowest_needed = (z_base + 15) * region_w + x_base + 16;
-    assert!(lowest.len() >= lowest_needed);
     assert!(region.start_y > 0);
-    let needed = region.start_y * y_stride + lowest_needed;
-    assert!(states.len() >= needed && light.len() >= needed);
-    assert!(region.section_flags.len() > ((region.start_y - 1) >> 4));
+    assert_sky_scan_bounds(states.len(), light.len(), lowest.len(), region);
+    // SAFETY: `Avx2Token` proves AVX2 support and checked bounds are verified above.
+    unsafe { scan_sky_chunk_16x16_avx2_inner(states, light, lowest, region, tables) }
 }
 
 // ============================================================================

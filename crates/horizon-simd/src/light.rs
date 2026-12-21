@@ -184,20 +184,7 @@ pub fn or_chunk_layers_16x16_with_isa(
     if y_range.start >= y_range.end || mask == 0 {
         return;
     }
-    let ChunkOrigin {
-        region_w,
-        x_base,
-        z_base,
-    } = origin;
-    assert!(x_base + 16 <= region_w, "x_base + 16 > region_w");
-    assert!(z_base + 16 <= region_w, "z_base + 16 > region_w");
-    let y_stride = region_w * region_w;
-    let needed = (y_range.end - 1) * y_stride + (z_base + 15) * region_w + x_base + 16;
-    assert!(
-        dst.len() >= needed,
-        "or_chunk_layers_16x16: dst.len() ({}) < required ({needed})",
-        dst.len()
-    );
+    assert_chunk_layer_bounds(dst.len(), origin, &y_range);
 
     #[cfg(all(
         target_endian = "little",
@@ -282,21 +269,7 @@ pub fn scatter_narrow_section_u32_to_u16_with_isa(
     emit_masks: &mut [u16; 256],
     isa: Isa,
 ) -> bool {
-    let SectionOrigin {
-        region_w,
-        x_base,
-        y_base,
-        z_base,
-    } = origin;
-    assert!(x_base + 16 <= region_w, "x_base + 16 > region_w");
-    assert!(z_base + 16 <= region_w, "z_base + 16 > region_w");
-    let y_stride = region_w * region_w;
-    let needed = (y_base + 15) * y_stride + (z_base + 15) * region_w + x_base + 16;
-    assert!(
-        states.len() >= needed,
-        "scatter_narrow_section_u32_to_u16: states.len() ({}) < required ({needed})",
-        states.len()
-    );
+    assert_section_bounds(states.len(), origin);
 
     #[cfg(all(
         target_endian = "little",
@@ -425,46 +398,19 @@ pub fn scan_sky_chunk_16x16_with_isa(
     tables: SkyTables<'_>,
     isa: Isa,
 ) -> usize {
+    assert_sky_scan_bounds(states.len(), light.len(), lowest.len(), region);
     let ChunkOrigin {
         region_w,
         x_base,
         z_base,
     } = region.origin;
-    let start_y = region.start_y;
-    assert!(x_base + 16 <= region_w, "x_base + 16 > region_w");
-    assert!(z_base + 16 <= region_w, "z_base + 16 > region_w");
-    let lowest_needed = (z_base + 15) * region_w + x_base + 16;
-    assert!(
-        lowest.len() >= lowest_needed,
-        "scan_sky_chunk_16x16: lowest.len() ({}) < required ({lowest_needed})",
-        lowest.len()
-    );
-    if start_y == 0 {
+    if region.start_y == 0 {
         for lz in 0..16 {
             let start = (z_base + lz) * region_w + x_base;
             lowest[start..start + 16].fill(0);
         }
         return 0;
     }
-
-    let y_stride = region_w * region_w;
-    let needed = start_y * y_stride + lowest_needed;
-    assert!(
-        states.len() >= needed,
-        "scan_sky_chunk_16x16: states.len() ({}) < required ({needed})",
-        states.len()
-    );
-    assert!(
-        light.len() >= needed,
-        "scan_sky_chunk_16x16: light.len() ({}) < required ({needed})",
-        light.len()
-    );
-    let max_si = (start_y - 1) >> 4;
-    assert!(
-        region.section_flags.len() > max_si,
-        "scan_sky_chunk_16x16: section_flags.len() ({}) <= max_si ({max_si})",
-        region.section_flags.len()
-    );
 
     #[cfg(all(
         target_endian = "little",
@@ -548,6 +494,136 @@ pub fn scan_sky_chunk_16x16_with_isa(
 // ============================================================================
 // Shared Helpers (used by scalar + arch backends)
 // ============================================================================
+
+#[inline(always)]
+pub(crate) fn assert_chunk_layer_bounds(
+    dst_len: usize,
+    origin: ChunkOrigin,
+    y_range: &Range<usize>,
+) {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = origin;
+    let x_end = x_base
+        .checked_add(16)
+        .expect("or_chunk_layers_16x16: x_base + 16 overflow");
+    let z_end = z_base
+        .checked_add(16)
+        .expect("or_chunk_layers_16x16: z_base + 16 overflow");
+    assert!(x_end <= region_w, "x_base + 16 > region_w");
+    assert!(z_end <= region_w, "z_base + 16 > region_w");
+    if y_range.start >= y_range.end {
+        return;
+    }
+    let y_stride = region_w
+        .checked_mul(region_w)
+        .expect("or_chunk_layers_16x16: region_w * region_w overflow");
+    let lowest_needed = (z_end - 1)
+        .checked_mul(region_w)
+        .and_then(|v| v.checked_add(x_end))
+        .expect("or_chunk_layers_16x16: horizontal offset overflow");
+    let needed = (y_range.end - 1)
+        .checked_mul(y_stride)
+        .and_then(|v| v.checked_add(lowest_needed))
+        .expect("or_chunk_layers_16x16: buffer size overflow");
+    assert!(
+        dst_len >= needed,
+        "or_chunk_layers_16x16: dst.len() ({dst_len}) < required ({needed})",
+    );
+}
+
+#[inline(always)]
+pub(crate) fn assert_section_bounds(states_len: usize, origin: SectionOrigin) {
+    let SectionOrigin {
+        region_w,
+        x_base,
+        y_base,
+        z_base,
+    } = origin;
+    let x_end = x_base
+        .checked_add(16)
+        .expect("scatter_narrow_section_u32_to_u16: x_base + 16 overflow");
+    let z_end = z_base
+        .checked_add(16)
+        .expect("scatter_narrow_section_u32_to_u16: z_base + 16 overflow");
+    let y_max = y_base
+        .checked_add(15)
+        .expect("scatter_narrow_section_u32_to_u16: y_base + 15 overflow");
+    assert!(x_end <= region_w, "x_base + 16 > region_w");
+    assert!(z_end <= region_w, "z_base + 16 > region_w");
+    let y_stride = region_w
+        .checked_mul(region_w)
+        .expect("scatter_narrow_section_u32_to_u16: region_w * region_w overflow");
+    let lowest_needed = (z_end - 1)
+        .checked_mul(region_w)
+        .and_then(|v| v.checked_add(x_end))
+        .expect("scatter_narrow_section_u32_to_u16: horizontal offset overflow");
+    let needed = y_max
+        .checked_mul(y_stride)
+        .and_then(|v| v.checked_add(lowest_needed))
+        .expect("scatter_narrow_section_u32_to_u16: buffer size overflow");
+    assert!(
+        states_len >= needed,
+        "scatter_narrow_section_u32_to_u16: states.len() ({states_len}) < required ({needed})",
+    );
+}
+
+#[inline(always)]
+pub(crate) fn assert_sky_scan_bounds(
+    states_len: usize,
+    light_len: usize,
+    lowest_len: usize,
+    region: SkyScanRegion<'_>,
+) {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = region.origin;
+    let x_end = x_base
+        .checked_add(16)
+        .expect("scan_sky_chunk_16x16: x_base + 16 overflow");
+    let z_end = z_base
+        .checked_add(16)
+        .expect("scan_sky_chunk_16x16: z_base + 16 overflow");
+    assert!(x_end <= region_w, "x_base + 16 > region_w");
+    assert!(z_end <= region_w, "z_base + 16 > region_w");
+    let lowest_needed = (z_end - 1)
+        .checked_mul(region_w)
+        .and_then(|v| v.checked_add(x_end))
+        .expect("scan_sky_chunk_16x16: lowest buffer size overflow");
+    assert!(
+        lowest_len >= lowest_needed,
+        "scan_sky_chunk_16x16: lowest.len() ({lowest_len}) < required ({lowest_needed})",
+    );
+    if region.start_y == 0 {
+        return;
+    }
+    let y_stride = region_w
+        .checked_mul(region_w)
+        .expect("scan_sky_chunk_16x16: region_w * region_w overflow");
+    let needed = region
+        .start_y
+        .checked_mul(y_stride)
+        .and_then(|v| v.checked_add(lowest_needed))
+        .expect("scan_sky_chunk_16x16: buffer size overflow");
+    assert!(
+        states_len >= needed,
+        "scan_sky_chunk_16x16: states.len() ({states_len}) < required ({needed})",
+    );
+    assert!(
+        light_len >= needed,
+        "scan_sky_chunk_16x16: light.len() ({light_len}) < required ({needed})",
+    );
+    let max_si = (region.start_y - 1) >> 4;
+    assert!(
+        region.section_flags.len() > max_si,
+        "scan_sky_chunk_16x16: section_flags.len() ({}) <= max_si ({max_si})",
+        region.section_flags.len()
+    );
+}
 
 #[inline(always)]
 pub(crate) fn eval_shaped_mask(
