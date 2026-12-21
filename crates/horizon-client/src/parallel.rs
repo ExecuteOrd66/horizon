@@ -630,26 +630,63 @@ pub fn par_chunks_mut_on<T: Send>(
     lanes: usize,
     f: impl Fn(&mut [T]) + Send + Sync,
 ) {
+    use rayon::prelude::{ParallelIterator, ParallelSliceMut};
+
     let chunk = chunk.max(1);
     let count = items.len().div_ceil(chunk);
-    if lanes <= 1 || count < 2 {
+    let active_lanes = lanes.min(count);
+    if active_lanes <= 1 {
         for slice in items.chunks_mut(chunk) {
             f(slice);
         }
         return;
     }
-    // A thread takes a chunk whole; the lock is only held while a chunk is taken, never while
-    // it runs: the chunk is popped in a statement of its own, so the guard is gone before `f`
-    // (a guard in a `while let` scrutinee would live through the loop body).
-    let pending = Mutex::new(items.chunks_mut(chunk).collect::<Vec<_>>());
-    let work = || {
-        loop {
-            let next = pending.lock().unwrap_or_else(PoisonError::into_inner).pop();
-            let Some(slice) = next else { break };
+    /// Takes the phase off [`PHASES`] however it ends, a chunk's panic included.
+    struct Phase;
+    impl Drop for Phase {
+        fn drop(&mut self) {
+            *PHASES.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        }
+    }
+    let pool = pool();
+    let pool_threads = pool.current_num_threads();
+    let helpers = (active_lanes - 1).min(pool_threads);
+    let caller_chunks = count / (helpers + 1);
+    let (caller_slice, helper_slice) = items.split_at_mut(caller_chunks.saturating_mul(chunk));
+    let f = &f;
+    *PHASES.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    let _phase = Phase;
+    pool.in_place_scope(|s| {
+        if helpers >= pool_threads {
+            // Lock-free work-stealing across all helper threads with zero mutex
+            // contention and zero chunk-pointer Vec allocation.
+            s.spawn(move |_| {
+                helper_slice.par_chunks_mut(chunk).for_each(f);
+            });
+        } else {
+            // Respect an explicit caller lane cap smaller than the pool size.
+            let mut rest = helper_slice;
+            for lane in 0..helpers {
+                let remaining_lanes = helpers - lane;
+                let remaining_chunks = rest.len().div_ceil(chunk);
+                let take_chunks = remaining_chunks.div_ceil(remaining_lanes);
+                let split_at = take_chunks.saturating_mul(chunk).min(rest.len());
+                let (part, tail) = rest.split_at_mut(split_at);
+                rest = tail;
+                if !part.is_empty() {
+                    s.spawn(move |_| {
+                        for slice in part.chunks_mut(chunk) {
+                            f(slice);
+                        }
+                    });
+                }
+            }
+            debug_assert!(rest.is_empty());
+        }
+        for slice in caller_slice.chunks_mut(chunk) {
             f(slice);
         }
-    };
-    share_out(lanes.min(count), &work);
+    });
 }
 
 /// [`par_map`] on `lanes` threads (a test's count, or a caller that caps them).
