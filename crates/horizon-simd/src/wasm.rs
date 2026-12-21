@@ -7,6 +7,9 @@
 
 use core::arch::wasm32::*;
 
+#[cfg(target_endian = "little")]
+pub(crate) mod light;
+
 use crate::{Isa, Simd, WithSimd, private};
 
 #[derive(Clone, Copy, Debug)]
