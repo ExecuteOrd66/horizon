@@ -1739,6 +1739,8 @@ def cmd_mca(args: argparse.Namespace) -> int:
     results: list[dict[str, Any]] = []
     seen_arches: set[str] = set()
     matched_kernel_ids: set[str] = set()
+    measured_cpus: set[str] = set()
+    measured_kernel_ids: set[str] = set()
     cpu_cache: dict[tuple[str, str], str] = {}
     used_objdump: str | None = None
     mca_attempts = 0
@@ -1751,6 +1753,8 @@ def cmd_mca(args: argparse.Namespace) -> int:
         symbols, objdump_used = load_disassembly(p, objdump_bin=args.objdump, arch_hint=args.arch)
         if objdump_used and not used_objdump:
             used_objdump = objdump_used
+        if symbols:
+            seen_arches.add(symbols[0].arch)
         candidate_loops: list[LoopBlock] = []
 
         for sym in symbols:
@@ -1844,18 +1848,25 @@ def cmd_mca(args: argparse.Namespace) -> int:
                 metrics["domain"] = lp.domain
                 metrics["phase"] = lp.phase
                 enrich_budget_metrics(metrics, lp.iters_per_tick, domain=lp.domain)
+                measured_cpus.add(cpu)
+                if lp.kernel_id:
+                    measured_kernel_ids.add(lp.kernel_id)
                 results.append(metrics)
 
     skipped_cpus = [
         cpu for cpu in requested_cpus
         if CPU_PROFILES.get(cpu, {}).get("arch") not in seen_arches
     ]
-    cov = _build_manifest_coverage(kernels, matched_kernel_ids)
+    unmeasured_compatible_cpus = [
+        cpu for cpu in requested_cpus
+        if CPU_PROFILES.get(cpu, {}).get("arch") in seen_arches and cpu not in measured_cpus
+    ]
+    cov = _build_manifest_coverage(kernels, measured_kernel_ids)
     domain_totals = {d: v["total"] for d, v in cov["domains"].items()} if cov else None
     required = set(args.require_kernel or [])
-    missing_required = sorted(required - matched_kernel_ids)
+    missing_required = sorted(required - measured_kernel_ids)
     empty_manifest_match = bool(
-        kernels and not compiled_custom and not args.all_symbols and has_compiled_input and not matched_kernel_ids and not args.allow_empty
+        kernels and not compiled_custom and not args.all_symbols and has_compiled_input and not measured_kernel_ids and not args.allow_empty
     )
 
     report = {
@@ -1870,6 +1881,7 @@ def cmd_mca(args: argparse.Namespace) -> int:
         "a55_1800mhz_budget_cycles": A55_1800MHZ_BUDGET_CYCLES,
         "requested_cpus": requested_cpus,
         "skipped_cpus": skipped_cpus,
+        "unmeasured_compatible_cpus": unmeasured_compatible_cpus,
         "mca_attempts": mca_attempts,
         "mca_errors": mca_errors,
         "missing_required_kernels": missing_required,
@@ -1889,6 +1901,8 @@ def cmd_mca(args: argparse.Namespace) -> int:
     if args.advisory:
         return 0
     if missing_required or empty_manifest_match:
+        return 1
+    if unmeasured_compatible_cpus and (mca_attempts > 0 or not args.allow_empty):
         return 1
     if mca_attempts > 0 and not results:
         return 1
