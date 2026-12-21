@@ -20,6 +20,11 @@ All arithmetic enforces strict IEEE-754 separate multiply and add (never contrac
 
 `Simd` + `F32<S>` + `Mask32<S>` provide `splat`, `load`, `store`, `add`, `sub`, `mul`, `div`, `abs`, `neg`, `lerp`, ordered quiet comparisons (`lt`, `le`, `gt`, `ge`, `eq`), mask combinators (`&`, `|`, `!`, `bitmask`, `any`, `all`), lane-wise `select`, and hardware 16-entry `Lut16F32` lookups. Vector `min`/`max` is intentionally omitted in favor of `cmp` + `select` so callers keep exact Java/Rust `NaN` and `-0.0` semantics across x86 and ARM64 NEON.
 
+For integer bit-storage and palette workloads, `horizon-simd` also provides three slice/word modules:
+- `unpack`: `unpack_u4_to_u16`, `unpack_u8_to_u16`, `unpack_u4_to_u32`, `unpack_u8_to_u32`, and `unpack_u4_mapped_u32` across all 7 backends.
+- `pack`: `pack_u32_to_u4`, `pack_u32_to_u8`, `pack_u16_to_u4`, `pack_u16_to_u8`, single-pass packed `remap_u4_words` / `remap_u4_words_in_place`, and `popcnt`-free `count_u4_mask`.
+- `swar`: 100% safe (`#![forbid(unsafe_code)]`) `Copy` + `const fn` lane-packed `u64` wrappers (`Swar4x16`, `Swar8x8`, `SwarMask4x16`, `SwarMask8x8`) with carry-free lane comparisons, `trailing_zeros()` first-set lookup, and multiply-shift `count_set` (zero `popcnt`/`lzcnt`).
+
 ## Writing a kernel
 
 Use [`kernel!`] + [`F32<S>`] + [`Wisdom`] — no manual `WithSimd` structs or `OnceLock` boilerplate:
