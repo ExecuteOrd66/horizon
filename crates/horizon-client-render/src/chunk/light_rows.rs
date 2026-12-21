@@ -63,13 +63,13 @@ impl NibbleRows {
     pub fn from_high_and_low(light: &[u8; 4096]) -> (Self, Self) {
         let mut sky = [0u64; ROWS];
         let mut block = [0u64; ROWS];
-        horizon_simd::light::pack_both_nibbles_from_u8_rows(light, &mut sky, &mut block);
+        horizon_simd::nibble::pack_both_nibbles_from_u8_rows(light, &mut sky, &mut block);
         (Self::from_rows(&sky), Self::from_rows(&block))
     }
 
     fn from_packed(light: &[u8; 4096], shift: u32) -> Self {
         let mut rows = [0u64; ROWS];
-        horizon_simd::light::pack_nibbles_from_u8_rows(light, shift, &mut rows);
+        horizon_simd::nibble::pack_nibbles_from_u8_rows(light, shift, &mut rows);
         Self::from_rows(&rows)
     }
 
@@ -258,7 +258,7 @@ impl NibbleRows {
                         .unpack_into_16(chunk, shift, rest, or);
                 }
             } else if self.bits == RAW {
-                horizon_simd::light::unpack_nibble_rows_to_u8(
+                horizon_simd::nibble::unpack_nibble_rows_to_u8(
                     &self.words[r0..r0 + full_rows],
                     bulk,
                     shift,
@@ -282,7 +282,7 @@ impl NibbleRows {
                 while done < full_rows {
                     let batch = (full_rows - done).min(ROWS);
                     self.resolve_rows(r0 + done, &mut row_buf[..batch]);
-                    horizon_simd::light::unpack_nibble_rows_to_u8(
+                    horizon_simd::nibble::unpack_nibble_rows_to_u8(
                         &row_buf[..batch],
                         &mut bulk[done << 4..(done + batch) << 4],
                         shift,
@@ -343,7 +343,7 @@ impl NibbleRows {
                     );
                 }
             } else if sky.bits == RAW && block.bits == RAW {
-                horizon_simd::light::merge_nibble_rows(
+                horizon_simd::nibble::merge_nibble_rows(
                     &sky.words[r0..r0 + full_rows],
                     &block.words[r0..r0 + full_rows],
                     bulk,
@@ -366,7 +366,7 @@ impl NibbleRows {
                         block.resolve_rows(r0 + done, &mut blk_buf[..batch]);
                         &blk_buf[..batch]
                     };
-                    horizon_simd::light::merge_nibble_rows(
+                    horizon_simd::nibble::merge_nibble_rows(
                         s_slice,
                         b_slice,
                         &mut bulk[done << 4..(done + batch) << 4],

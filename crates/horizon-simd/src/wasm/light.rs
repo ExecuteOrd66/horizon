@@ -1,322 +1,427 @@
-//! WebAssembly SIMD128 backend (little-endian) for [`crate::light`].
+//! WebAssembly SIMD128 lighting kernels (little-endian).
 //!
-//! Inherits `#![allow(unsafe_code)]` from [`crate::wasm`] and exposes safe `pub(crate)` entry
-//! points gated by [`Wasm128Token`].
+//! Inherits `#![allow(unsafe_code)]` from parent `wasm` module.
 
 use core::arch::wasm32::*;
 
 use crate::Wasm128Token;
-use crate::light::SectionLightKind;
+use crate::light::{
+    ChunkOrigin, SECTION_ALL_SKY_TRANSPARENT, SECTION_ANY_SHAPED, SectionOrigin, SkyScanRegion,
+    SkyTables, assert_chunk_layer_bounds, assert_section_bounds, assert_sky_scan_bounds,
+    eval_shaped_mask, initial_prev_shaped, or_byte_slice_scalar, record_stopped_lanes,
+};
 
 #[inline]
-pub(crate) fn pack_nibbles(
+pub(crate) fn or_byte_slice_wasm128(_tok: Wasm128Token, dst: &mut [u8], mask: u8) {
+    or_byte_slice_wasm128_inner(dst, mask)
+}
+
+#[inline]
+pub(crate) fn or_chunk_layers_16x16_wasm128(
     _tok: Wasm128Token,
-    light: &[u8; 4096],
-    high: bool,
-    rows_out: &mut [u64; 256],
+    dst: &mut [u8],
+    origin: ChunkOrigin,
+    y_range: core::ops::Range<usize>,
+    mask: u8,
 ) {
-    if high {
-        pack_nibbles_from_u8_rows_wasm128::<true>(light, rows_out);
-    } else {
-        pack_nibbles_from_u8_rows_wasm128::<false>(light, rows_out);
+    if y_range.start >= y_range.end {
+        return;
     }
+    assert_chunk_layer_bounds(dst.len(), origin, &y_range);
+    or_chunk_layers_16x16_wasm128_inner(dst, origin, y_range, mask)
 }
 
 #[inline]
-pub(crate) fn pack_both(
+pub(crate) fn scatter_narrow_section_u32_to_u16_wasm128(
     _tok: Wasm128Token,
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    pack_both_nibbles_from_u8_rows_wasm128(light, sky_out, block_out);
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    assert_section_bounds(states.len(), origin);
+    scatter_narrow_section_u32_to_u16_wasm128_inner(src, states, origin, emit_masks)
 }
 
 #[inline]
-pub(crate) fn classify_and_pack(
+pub(crate) fn scan_sky_chunk_16x16_wasm128(
     _tok: Wasm128Token,
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    classify_and_pack_strided_section_wasm128(
-        light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
-    )
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
+) -> usize {
+    assert!(region.start_y > 0);
+    assert_sky_scan_bounds(states.len(), light.len(), lowest.len(), region);
+    scan_sky_chunk_16x16_wasm128_inner(states, light, lowest, region, tables)
 }
 
-#[inline]
-pub(crate) fn unpack_rows(
-    _tok: Wasm128Token,
-    rows: &[u64],
-    out: &mut [u8],
-    high: bool,
-    rest: u8,
-    or: bool,
-) {
-    dispatch_unpack_wasm128(rows, out, high, rest, or);
-}
+// ============================================================================
+// WebAssembly SIMD128 Backend (Little-Endian)
+// ============================================================================
 
-#[inline]
-pub(crate) fn merge_bytes(_tok: Wasm128Token, sky: &[u8], block: &[u8], out: &mut [u8]) {
-    merge_nibble_bytes_wasm128(sky, block, out);
-}
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    target_endian = "little"
+))]
+const BIT_MASK_16_WASM: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
-#[inline]
-pub(crate) fn merge_rows(_tok: Wasm128Token, sky: &[u64], block: &[u64], out: &mut [u8]) {
-    let full_rows = out.len() / 16;
-    assert!(sky.len() >= full_rows && block.len() >= full_rows);
-    // SAFETY: Little-endian `&[u64]` has the exact byte layout of `full_rows * 8` packed nibble
-    // bytes; `Wasm128Token` proves SIMD128 support and bounds are asserted above.
-    let (sb, bb) = unsafe {
-        (
-            core::slice::from_raw_parts(sky.as_ptr().cast::<u8>(), full_rows * 8),
-            core::slice::from_raw_parts(block.as_ptr().cast::<u8>(), full_rows * 8),
-        )
-    };
-    merge_nibble_bytes_wasm128(sb, bb, &mut out[..full_rows * 16]);
-}
-
-fn pack_nibbles_from_u8_rows_wasm128<const HIGH: bool>(
-    light: &[u8; 4096],
-    rows_out: &mut [u64; 256],
-) {
-    let mask_0f = u8x16_splat(0x0F);
-    let mask_f0 = u8x16_splat(0xF0);
-
-    let src_chunks = light.as_chunks::<32>().0;
-    let dst_chunks = rows_out.as_chunks_mut::<2>().0;
-    for (src, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        // SAFETY: `src` is `[u8; 32]` and `dst` is `[u64; 2]`; `v128_load` / `v128_store` are
-        // unaligned.
-        unsafe {
-            let v0 = v128_load(src.as_ptr().cast());
-            let v1 = v128_load(src.as_ptr().add(16).cast());
-            let evens =
-                u8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(v0, v1);
-            let odds =
-                u8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(v0, v1);
-            let packed = if HIGH {
-                v128_or(u8x16_shr(evens, 4), v128_and(odds, mask_f0))
-            } else {
-                v128_or(v128_and(evens, mask_0f), u8x16_shl(odds, 4))
-            };
-            v128_store(dst.as_mut_ptr().cast(), packed);
-        }
-    }
-}
-
-fn pack_both_nibbles_from_u8_rows_wasm128(
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    let mask_0f = u8x16_splat(0x0F);
-    let mask_f0 = u8x16_splat(0xF0);
-
-    let src_chunks = light.as_chunks::<32>().0;
-    let sky_chunks = sky_out.as_chunks_mut::<2>().0;
-    let blk_chunks = block_out.as_chunks_mut::<2>().0;
-    for ((src, sky_dst), blk_dst) in src_chunks
-        .iter()
-        .zip(sky_chunks.iter_mut())
-        .zip(blk_chunks.iter_mut())
-    {
-        // SAFETY: `src` is `[u8; 32]` and each destination is `[u64; 2]`.
-        unsafe {
-            let v0 = v128_load(src.as_ptr().cast());
-            let v1 = v128_load(src.as_ptr().add(16).cast());
-            let evens =
-                u8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(v0, v1);
-            let odds =
-                u8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(v0, v1);
-            v128_store(
-                sky_dst.as_mut_ptr().cast(),
-                v128_or(u8x16_shr(evens, 4), v128_and(odds, mask_f0)),
-            );
-            v128_store(
-                blk_dst.as_mut_ptr().cast(),
-                v128_or(v128_and(evens, mask_0f), u8x16_shl(odds, 4)),
-            );
-        }
-    }
-}
-
-fn classify_and_pack_strided_section_wasm128(
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    let first = light[base];
-    let first_v = u8x16_splat(first);
-    let mask_0f = u8x16_splat(0x0F);
-    let mask_f0 = u8x16_splat(0xF0);
-    let mut diff = u8x16_splat(0);
-
-    let src_base = light.as_ptr();
-    let sky_base = sky_out.as_mut_ptr();
-    let blk_base = block_out.as_mut_ptr();
-
-    for ly in 0..valid_y {
-        let y_off = base + ly * y_stride;
-        let row_base = ly << 4;
-        for lz in (0..16).step_by(2) {
-            let p0 = y_off + lz * z_stride;
-            let p1 = p0 + z_stride;
-            // SAFETY: Caller asserted `base + (valid_y - 1)*y_stride + 15*z_stride + 16 <= light.len()`,
-            // so `p0 + 16` and `p1 + 16` are in bounds; `row_base + lz + 2 <= 256`.
-            unsafe {
-                let v0 = v128_load(src_base.add(p0).cast());
-                let v1 = v128_load(src_base.add(p1).cast());
-                diff = v128_or(diff, v128_or(v128_xor(v0, first_v), v128_xor(v1, first_v)));
-
-                let evens =
-                    u8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(
-                        v0, v1,
-                    );
-                let odds = u8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(
-                    v0, v1,
-                );
-                v128_store(
-                    sky_base.add(row_base + lz).cast(),
-                    v128_or(u8x16_shr(evens, 4), v128_and(odds, mask_f0)),
-                );
-                v128_store(
-                    blk_base.add(row_base + lz).cast(),
-                    v128_or(v128_and(evens, mask_0f), u8x16_shl(odds, 4)),
-                );
-            }
-        }
-    }
-
-    let w = u64x2_extract_lane::<0>(diff) | u64x2_extract_lane::<1>(diff);
-    let d32 = (w | (w >> 32)) as u32;
-    let d16 = (d32 | (d32 >> 16)) as u16;
-    let mut diff_byte = (d16 | (d16 >> 8)) as u8;
-
-    if valid_y < 16 {
-        diff_byte |= fill_byte ^ first;
-        let fill_start = valid_y << 4;
-        sky_out[fill_start..].fill(crate::light::spread_nibble(fill_byte >> 4));
-        block_out[fill_start..].fill(crate::light::spread_nibble(fill_byte & 0x0F));
-    }
-
-    SectionLightKind {
-        first,
-        sky_varies: (diff_byte & 0xF0) != 0,
-        block_varies: (diff_byte & 0x0F) != 0,
-    }
-}
-
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    target_endian = "little"
+))]
 #[inline(always)]
-fn dispatch_unpack_wasm128(rows: &[u64], out: &mut [u8], high: bool, rest: u8, or: bool) {
-    match (high, or) {
-        (true, false) => unpack_nibble_rows_to_u8_wasm128::<true, false>(rows, out, rest),
-        (true, true) => unpack_nibble_rows_to_u8_wasm128::<true, true>(rows, out, rest),
-        (false, false) => unpack_nibble_rows_to_u8_wasm128::<false, false>(rows, out, rest),
-        (false, true) => unpack_nibble_rows_to_u8_wasm128::<false, true>(rows, out, rest),
+fn expand_u16_mask_wasm128(bits: u16, bit_mask: v128) -> v128 {
+    let lo = u8x16_splat(bits as u8);
+    let hi = u8x16_splat((bits >> 8) as u8);
+    let bytes = u64x2_shuffle::<0, 2>(lo, hi);
+    u8x16_eq(v128_and(bytes, bit_mask), bit_mask)
+}
+
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    target_endian = "little"
+))]
+fn or_byte_slice_wasm128_inner(dst: &mut [u8], mask: u8) {
+    let vmask = u8x16_splat(mask);
+    let (chunks16, tail) = dst.as_chunks_mut::<16>();
+    for chunk in chunks16 {
+        // SAFETY: `chunk` is `[u8; 16]` (16 writable bytes); unaligned WASM128 load/store.
+        unsafe {
+            let ptr = chunk.as_mut_ptr();
+            v128_store(ptr.cast(), v128_or(v128_load(ptr.cast()), vmask));
+        }
+    }
+    if !tail.is_empty() {
+        or_byte_slice_scalar(tail, mask);
     }
 }
 
-fn unpack_nibble_rows_to_u8_wasm128<const HIGH: bool, const OR: bool>(
-    rows: &[u64],
-    out: &mut [u8],
-    rest: u8,
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    target_endian = "little"
+))]
+fn or_chunk_layers_16x16_wasm128_inner(
+    dst: &mut [u8],
+    origin: ChunkOrigin,
+    y_range: core::ops::Range<usize>,
+    mask: u8,
 ) {
-    let mask_0f = u8x16_splat(0x0F);
-    let mask_f0 = u8x16_splat(0xF0);
-    let v_rest = u8x16_splat(rest);
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = origin;
+    let (y_start, y_end) = (y_range.start, y_range.end);
+    let y_stride = region_w * region_w;
+    let vmask = u8x16_splat(mask);
+    let base_ptr = dst.as_mut_ptr();
 
-    let (out_chunks, rem) = out.as_chunks_mut::<32>();
-    let n2 = out_chunks.len();
-    assert!(rows.len() >= n2 * 2);
-    let row_pairs = rows[..n2 * 2].as_chunks::<2>().0;
-
-    for (r_pair, o_chunk) in row_pairs.iter().zip(out_chunks.iter_mut()) {
-        // SAFETY: `r_pair` is `[u64; 2]` (16 readable bytes) and `o_chunk` is `[u8; 32]`.
-        unsafe {
-            let raw = v128_load(r_pair.as_ptr().cast());
-            let (lo, hi) = if HIGH {
-                (u8x16_shl(raw, 4), v128_and(raw, mask_f0))
-            } else {
-                (v128_and(raw, mask_0f), u8x16_shr(raw, 4))
-            };
-            let mut b0 = v128_or(
-                u8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(lo, hi),
-                v_rest,
-            );
-            let mut b1 = v128_or(
-                u8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
-                    lo, hi,
-                ),
-                v_rest,
-            );
-            let dst = o_chunk.as_mut_ptr();
-            if OR {
-                b0 = v128_or(b0, v128_load(dst.cast()));
-                b1 = v128_or(b1, v128_load(dst.add(16).cast()));
+    for y in y_start..y_end {
+        let mut p = y * y_stride + z_base * region_w + x_base;
+        for _ in 0..16 {
+            // SAFETY: Caller asserted `dst` covers `(y_end - 1, z_base + 15, x_base + 16)`.
+            unsafe {
+                let ptr = base_ptr.add(p);
+                v128_store(ptr.cast(), v128_or(v128_load(ptr.cast()), vmask));
             }
-            v128_store(dst.cast(), b0);
-            v128_store(dst.add(16).cast(), b1);
+            p += region_w;
         }
-    }
-
-    if !rem.is_empty() {
-        crate::light::unpack_nibble_rows_to_u8_scalar(
-            &rows[n2 * 2..],
-            rem,
-            if HIGH { 4 } else { 0 },
-            rest,
-            OR,
-        );
     }
 }
 
-fn merge_nibble_bytes_wasm128(sky: &[u8], block: &[u8], out: &mut [u8]) {
-    let mask_0f = u8x16_splat(0x0F);
-    let mask_f0 = u8x16_splat(0xF0);
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    target_endian = "little"
+))]
+fn scatter_narrow_section_u32_to_u16_wasm128_inner(
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    let SectionOrigin {
+        region_w,
+        x_base,
+        y_base,
+        z_base,
+    } = origin;
+    let y_stride = region_w * region_w;
+    let mask_lo16 = u32x4_splat(0x0000_FFFF);
+    let src_ptr = src.as_ptr();
+    let dst_base = states.as_mut_ptr();
+    let mut any_emit = 0u16;
 
-    let (sky_chunks, sky_rem) = sky.as_chunks::<16>();
-    let n16 = sky_chunks.len();
-    assert!(block.len() >= n16 * 16 && out.len() >= n16 * 32);
-    let blk_chunks = block[..n16 * 16].as_chunks::<16>().0;
-    let (out_chunks, out_rem) = out.as_chunks_mut::<32>();
+    for ly in 0..16 {
+        let mut p = (y_base + ly) * y_stride + z_base * region_w + x_base;
+        let row_base = ly << 4;
+        for lz in 0..16 {
+            let row_idx = row_base | lz;
+            // SAFETY: `row_idx < 256`, so `row_idx * 16 + 16 <= 4096`; caller asserted `states`
+            // covers `(y_base + 15, z_base + 15, x_base + 16)`.
+            unsafe {
+                let rptr = src_ptr.add(row_idx << 4);
+                let v0 = v128_load(rptr.cast());
+                let v1 = v128_load(rptr.add(4).cast());
+                let v2 = v128_load(rptr.add(8).cast());
+                let v3 = v128_load(rptr.add(12).cast());
 
-    for ((sc, bc), oc) in sky_chunks
-        .iter()
-        .zip(blk_chunks.iter())
-        .zip(out_chunks.iter_mut())
-    {
-        // SAFETY: `sc` and `bc` are `[u8; 16]` and `oc` is `[u8; 32]`.
-        unsafe {
-            let s = v128_load(sc.as_ptr().cast());
-            let b = v128_load(bc.as_ptr().cast());
-            let even = v128_or(u8x16_shl(s, 4), v128_and(b, mask_0f));
-            let odd = v128_or(v128_and(s, mask_f0), u8x16_shr(b, 4));
-            let dst = oc.as_mut_ptr();
-            v128_store(
-                dst.cast(),
-                u8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(even, odd),
-            );
-            v128_store(
-                dst.add(16).cast(),
-                u8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
-                    even, odd,
-                ),
-            );
+                let lo0 = v128_and(v0, mask_lo16);
+                let lo1 = v128_and(v1, mask_lo16);
+                let lo2 = v128_and(v2, mask_lo16);
+                let lo3 = v128_and(v3, mask_lo16);
+
+                let dptr = dst_base.add(p);
+                v128_store(dptr.cast(), u16x8_narrow_i32x4(lo0, lo1));
+                v128_store(dptr.add(8).cast(), u16x8_narrow_i32x4(lo2, lo3));
+
+                let m0 = (!u32x4_bitmask(u32x4_eq(v0, lo0))) & 0xF;
+                let m1 = (!u32x4_bitmask(u32x4_eq(v1, lo1))) & 0xF;
+                let m2 = (!u32x4_bitmask(u32x4_eq(v2, lo2))) & 0xF;
+                let m3 = (!u32x4_bitmask(u32x4_eq(v3, lo3))) & 0xF;
+                let mask = (m0 | (m1 << 4) | (m2 << 8) | (m3 << 12)) as u16;
+                emit_masks[row_idx] = mask;
+                any_emit |= mask;
+            }
+            p += region_w;
+        }
+    }
+    any_emit != 0
+}
+
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    target_endian = "little"
+))]
+fn scan_sky_chunk_16x16_wasm128_inner(
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
+) -> usize {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = region.origin;
+    let start_y = region.start_y;
+    let section_flags = region.section_flags;
+    let y_stride = region_w * region_w;
+    let states_ptr = states.as_ptr();
+    let light_ptr = light.as_mut_ptr();
+    let init_prev_shaped = initial_prev_shaped(start_y, section_flags);
+
+    let zero = u16x8_splat(0);
+    let mask_000f = u16x8_splat(0x000F);
+    let mask_fff0 = u16x8_splat(0xFFF0);
+    let sky_f0 = u8x16_splat(0xF0);
+    // SAFETY: `BIT_MASK_16_WASM` is 16 readable bytes.
+    let bit_mask = unsafe { v128_load(BIT_MASK_16_WASM.as_ptr().cast()) };
+
+    let mut max_lowest = 0usize;
+
+    for lz in 0..16 {
+        let z = z_base + lz;
+        let col_base = z * region_w + x_base;
+        let lowest_row = &mut lowest[col_base..col_base + 16];
+        lowest_row.fill(0);
+
+        let mut active_bits: u16 = 0xFFFF;
+        let mut active_u8 = u8x16_splat(0xFF);
+        let mut sky_vec = sky_f0;
+        let mut y = start_y;
+        let mut p = start_y * y_stride + col_base;
+        let mut prev_shaped = init_prev_shaped;
+
+        while y > 0 && active_bits != 0 {
+            let si = (y - 1) >> 4;
+            let y_end = si << 4;
+            let flags = section_flags[si];
+
+            if (flags & SECTION_ALL_SKY_TRANSPARENT) != 0 {
+                if prev_shaped {
+                    let next_p = p - y_stride;
+                    // SAFETY: `p + 16` and `next_p + 16` are within `states` and `light`.
+                    unsafe {
+                        let t0 = v128_load(states_ptr.add(p).cast());
+                        let t1 = v128_load(states_ptr.add(p + 8).cast());
+                        let u0 = u16x8_eq(v128_and(t0, mask_fff0), zero);
+                        let u1 = u16x8_eq(v128_and(t1, mask_fff0), zero);
+                        let shaped_u8 = v128_andnot(active_u8, i8x16_narrow_i16x8(u0, u1));
+                        let shaped_mask = i8x16_bitmask(shaped_u8);
+                        if shaped_mask != 0 {
+                            let stopped = eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            );
+                            if stopped != 0 {
+                                record_stopped_lanes(lowest_row, stopped, y);
+                                max_lowest = max_lowest.max(y);
+                                active_bits &= !stopped;
+                                if active_bits == 0 {
+                                    break;
+                                }
+                                active_u8 = expand_u16_mask_wasm128(active_bits, bit_mask);
+                                sky_vec = v128_and(active_u8, sky_f0);
+                            }
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        v128_store(lp.cast(), v128_or(v128_load(lp.cast()), sky_vec));
+                    }
+                }
+                while y > y_end {
+                    y -= 1;
+                    p -= y_stride;
+                    // SAFETY: `p + 16 <= light.len()`.
+                    unsafe {
+                        let lp = light_ptr.add(p);
+                        v128_store(lp.cast(), v128_or(v128_load(lp.cast()), sky_vec));
+                    }
+                }
+                prev_shaped = false;
+            } else if (flags & SECTION_ANY_SHAPED) == 0 {
+                if prev_shaped {
+                    let next_p = p - y_stride;
+                    // SAFETY: `p + 16` and `next_p + 16` are within `states` and `light`.
+                    unsafe {
+                        let t0 = v128_load(states_ptr.add(p).cast());
+                        let t1 = v128_load(states_ptr.add(p + 8).cast());
+                        let b0 = v128_load(states_ptr.add(next_p).cast());
+                        let b1 = v128_load(states_ptr.add(next_p + 8).cast());
+                        let d0 = u16x8_eq(v128_and(b0, mask_000f), zero);
+                        let d1 = u16x8_eq(v128_and(b1, mask_000f), zero);
+                        let pass_u8 = i8x16_narrow_i16x8(d0, d1);
+                        let mut stopped = i8x16_bitmask(v128_andnot(active_u8, pass_u8));
+
+                        let u0 = u16x8_eq(v128_and(v128_or(t0, b0), mask_fff0), zero);
+                        let u1 = u16x8_eq(v128_and(v128_or(t1, b1), mask_fff0), zero);
+                        let surv_u8 = v128_and(active_u8, pass_u8);
+                        let shaped_mask =
+                            i8x16_bitmask(v128_andnot(surv_u8, i8x16_narrow_i16x8(u0, u1)));
+                        if shaped_mask != 0 {
+                            stopped |= eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            );
+                        }
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            active_u8 = expand_u16_mask_wasm128(active_bits, bit_mask);
+                            sky_vec = v128_and(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        v128_store(lp.cast(), v128_or(v128_load(lp.cast()), sky_vec));
+                    }
+                }
+                while y > y_end {
+                    let next_p = p - y_stride;
+                    // SAFETY: `next_p + 16` is within `states` and `light`.
+                    unsafe {
+                        let b0 = v128_load(states_ptr.add(next_p).cast());
+                        let b1 = v128_load(states_ptr.add(next_p + 8).cast());
+                        let d0 = u16x8_eq(v128_and(b0, mask_000f), zero);
+                        let d1 = u16x8_eq(v128_and(b1, mask_000f), zero);
+                        let pass_u8 = i8x16_narrow_i16x8(d0, d1);
+                        let stopped = i8x16_bitmask(v128_andnot(active_u8, pass_u8));
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            active_u8 = v128_and(active_u8, pass_u8);
+                            sky_vec = v128_and(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        v128_store(lp.cast(), v128_or(v128_load(lp.cast()), sky_vec));
+                    }
+                }
+                prev_shaped = false;
+            } else {
+                // SAFETY: `p + 16 <= states.len()`.
+                let (mut t0, mut t1) = unsafe {
+                    (
+                        v128_load(states_ptr.add(p).cast()),
+                        v128_load(states_ptr.add(p + 8).cast()),
+                    )
+                };
+                while y > y_end {
+                    let next_p = p - y_stride;
+                    // SAFETY: `next_p + 16` is within `states` and `light`.
+                    unsafe {
+                        let b0 = v128_load(states_ptr.add(next_p).cast());
+                        let b1 = v128_load(states_ptr.add(next_p + 8).cast());
+                        let d0 = u16x8_eq(v128_and(b0, mask_000f), zero);
+                        let d1 = u16x8_eq(v128_and(b1, mask_000f), zero);
+                        let pass_u8 = i8x16_narrow_i16x8(d0, d1);
+                        let damp_stopped = i8x16_bitmask(v128_andnot(active_u8, pass_u8));
+
+                        let u0 = u16x8_eq(v128_and(v128_or(t0, b0), mask_fff0), zero);
+                        let u1 = u16x8_eq(v128_and(v128_or(t1, b1), mask_fff0), zero);
+                        let surv_u8 = v128_and(active_u8, pass_u8);
+                        let shaped_mask =
+                            i8x16_bitmask(v128_andnot(surv_u8, i8x16_narrow_i16x8(u0, u1)));
+                        let shape_stopped = if shaped_mask != 0 {
+                            eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            )
+                        } else {
+                            0
+                        };
+                        let stopped = damp_stopped | shape_stopped;
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            if shape_stopped != 0 {
+                                active_u8 = expand_u16_mask_wasm128(active_bits, bit_mask);
+                            } else {
+                                active_u8 = surv_u8;
+                            }
+                            sky_vec = v128_and(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        t0 = b0;
+                        t1 = b1;
+                        let lp = light_ptr.add(p);
+                        v128_store(lp.cast(), v128_or(v128_load(lp.cast()), sky_vec));
+                    }
+                }
+                prev_shaped = true;
+            }
         }
     }
 
-    if !sky_rem.is_empty() {
-        crate::light::merge_nibble_bytes_scalar(sky_rem, &block[n16 * 16..], out_rem);
-    }
+    max_lowest
 }

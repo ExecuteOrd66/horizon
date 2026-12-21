@@ -1,986 +1,1047 @@
-//! x86 / x86_64 SIMD backends (`SSE2`, `SSE4.1`, `AVX2`) for [`crate::light`].
+//! x86 / x86_64 lighting SIMD kernels (`SSE2`, `SSE4.1`, `AVX2`, `AVX-512F`).
 //!
-//! Inherits `#![allow(unsafe_code)]` from [`crate::x86`] and exposes safe `pub(crate)` entry
-//! points gated by sealed ISA capability tokens ([`Avx2Token`], [`Sse41Token`], [`Sse2Token`]).
+//! Inherits `#![allow(unsafe_code)]` from parent `x86` module. All `pub(crate)` entry points take
+//! a capability token proving hardware support and require callers (`crate::light`) to assert
+//! slice bounds up front.
 
-#[cfg(target_arch = "x86")]
+#[cfg(all(target_arch = "x86", target_endian = "little"))]
 use core::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
 use core::arch::x86_64::*;
 
-use crate::light::SectionLightKind;
-use crate::{Avx2Token, Sse2Token, Sse41Token};
+#[cfg(target_endian = "little")]
+use crate::light::{
+    ChunkOrigin, SECTION_ALL_SKY_TRANSPARENT, SECTION_ANY_SHAPED, SectionOrigin, SkyScanRegion,
+    SkyTables, assert_chunk_layer_bounds, assert_section_bounds, assert_sky_scan_bounds,
+    eval_shaped_mask, initial_prev_shaped, or_byte_slice_scalar, record_stopped_lanes,
+};
+#[cfg(target_endian = "little")]
+use crate::{Avx2Token, Avx512FToken, Sse2Token, Sse41Token};
 
+#[cfg(target_endian = "little")]
 #[inline]
-pub(crate) fn pack_nibbles_avx2(
-    _tok: Avx2Token,
-    light: &[u8; 4096],
-    high: bool,
-    rows_out: &mut [u64; 256],
-) {
-    // SAFETY: `Avx2Token` proves AVX2 support; fixed-size array refs guarantee exact lengths.
-    unsafe {
-        if high {
-            pack_nibbles_from_u8_rows_avx2::<true>(light, rows_out);
-        } else {
-            pack_nibbles_from_u8_rows_avx2::<false>(light, rows_out);
-        }
-    }
+pub(crate) fn or_byte_slice_sse2(_tok: Sse2Token, dst: &mut [u8], mask: u8) {
+    // SAFETY: `Sse2Token` proves SSE2 support.
+    unsafe { or_byte_slice_sse2_inner(dst, mask) }
 }
 
+#[cfg(target_endian = "little")]
 #[inline]
-pub(crate) fn pack_nibbles_sse41(
+pub(crate) fn or_byte_slice_avx2(_tok: Avx2Token, dst: &mut [u8], mask: u8) {
+    // SAFETY: `Avx2Token` proves AVX2 support.
+    unsafe { or_byte_slice_avx2_inner(dst, mask) }
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn or_byte_slice_avx512f(_tok: Avx512FToken, dst: &mut [u8], mask: u8) {
+    // SAFETY: `Avx512FToken` proves AVX-512F + AVX2 support.
+    unsafe { or_byte_slice_avx512f_inner(dst, mask) }
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn or_chunk_layers_16x16_sse2(
+    _tok: Sse2Token,
+    dst: &mut [u8],
+    origin: ChunkOrigin,
+    y_range: core::ops::Range<usize>,
+    mask: u8,
+) {
+    if y_range.start >= y_range.end {
+        return;
+    }
+    assert_chunk_layer_bounds(dst.len(), origin, &y_range);
+    // SAFETY: `Sse2Token` proves SSE2 support and checked bounds are asserted above.
+    unsafe { or_chunk_layers_16x16_sse2_inner(dst, origin, y_range, mask) }
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn scatter_narrow_section_u32_to_u16_sse2(
+    _tok: Sse2Token,
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    assert_section_bounds(states.len(), origin);
+    // SAFETY: `Sse2Token` proves SSE2 support and checked bounds are asserted above.
+    unsafe { scatter_narrow_section_u32_to_u16_sse2_inner(src, states, origin, emit_masks) }
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn scatter_narrow_section_u32_to_u16_sse41(
     _tok: Sse41Token,
-    light: &[u8; 4096],
-    high: bool,
-    rows_out: &mut [u64; 256],
-) {
-    // SAFETY: `Sse41Token` proves SSE4.1 (and SSSE3) support; fixed-size arrays guarantee lengths.
-    unsafe {
-        if high {
-            pack_nibbles_from_u8_rows_sse41::<true>(light, rows_out);
-        } else {
-            pack_nibbles_from_u8_rows_sse41::<false>(light, rows_out);
-        }
-    }
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    assert_section_bounds(states.len(), origin);
+    // SAFETY: `Sse41Token` proves SSE4.1 support and checked bounds are asserted above.
+    unsafe { scatter_narrow_section_u32_to_u16_sse41_inner(src, states, origin, emit_masks) }
 }
 
+#[cfg(target_endian = "little")]
 #[inline]
-pub(crate) fn pack_nibbles_sse2(
-    _tok: Sse2Token,
-    light: &[u8; 4096],
-    high: bool,
-    rows_out: &mut [u64; 256],
-) {
-    // SAFETY: `Sse2Token` proves SSE2 support; fixed-size arrays guarantee exact lengths.
-    unsafe {
-        if high {
-            pack_nibbles_from_u8_rows_sse2::<true>(light, rows_out);
-        } else {
-            pack_nibbles_from_u8_rows_sse2::<false>(light, rows_out);
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn pack_both_avx2(
+pub(crate) fn scatter_narrow_section_u32_to_u16_avx2(
     _tok: Avx2Token,
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    // SAFETY: `Avx2Token` proves AVX2 support; fixed-size arrays guarantee exact lengths.
-    unsafe {
-        pack_both_nibbles_from_u8_rows_avx2(light, sky_out, block_out);
-    }
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    assert_section_bounds(states.len(), origin);
+    // SAFETY: `Avx2Token` proves AVX2 support and checked bounds are asserted above.
+    unsafe { scatter_narrow_section_u32_to_u16_avx2_inner(src, states, origin, emit_masks) }
 }
 
+#[cfg(target_endian = "little")]
 #[inline]
-pub(crate) fn pack_both_sse41(
-    _tok: Sse41Token,
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    // SAFETY: `Sse41Token` proves SSE4.1 (and SSSE3) support; fixed-size arrays guarantee lengths.
-    unsafe {
-        pack_both_nibbles_from_u8_rows_sse41(light, sky_out, block_out);
-    }
+pub(crate) fn scatter_narrow_section_u32_to_u16_avx512f(
+    _tok: Avx512FToken,
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    assert_section_bounds(states.len(), origin);
+    // SAFETY: `Avx512FToken` proves AVX-512F + AVX2 support and checked bounds are asserted above.
+    unsafe { scatter_narrow_section_u32_to_u16_avx512f_inner(src, states, origin, emit_masks) }
 }
 
+#[cfg(target_endian = "little")]
 #[inline]
-pub(crate) fn pack_both_sse2(
+pub(crate) fn scan_sky_chunk_16x16_sse2(
     _tok: Sse2Token,
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    // SAFETY: `Sse2Token` proves SSE2 support; fixed-size arrays guarantee exact lengths.
-    unsafe {
-        pack_both_nibbles_from_u8_rows_sse2(light, sky_out, block_out);
-    }
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
+) -> usize {
+    assert!(region.start_y > 0);
+    assert_sky_scan_bounds(states.len(), light.len(), lowest.len(), region);
+    // SAFETY: `Sse2Token` proves SSE2 support and checked bounds are verified above.
+    unsafe { scan_sky_chunk_16x16_sse2_inner(states, light, lowest, region, tables) }
 }
 
+#[cfg(target_endian = "little")]
 #[inline]
-pub(crate) fn classify_and_pack_avx2(
+pub(crate) fn scan_sky_chunk_16x16_avx2(
     _tok: Avx2Token,
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    // SAFETY: `Avx2Token` proves AVX2 support; caller validated `1 <= valid_y <= 16` and `max_end`.
-    unsafe {
-        classify_and_pack_strided_section_avx2(
-            light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
-        )
-    }
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
+) -> usize {
+    assert!(region.start_y > 0);
+    assert_sky_scan_bounds(states.len(), light.len(), lowest.len(), region);
+    // SAFETY: `Avx2Token` proves AVX2 support and checked bounds are verified above.
+    unsafe { scan_sky_chunk_16x16_avx2_inner(states, light, lowest, region, tables) }
 }
 
-#[inline]
-pub(crate) fn classify_and_pack_sse41(
-    _tok: Sse41Token,
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    // SAFETY: `Sse41Token` proves SSE4.1 (and SSSE3) support; caller validated `valid_y`/`max_end`.
-    unsafe {
-        classify_and_pack_strided_section_sse41(
-            light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
-        )
-    }
-}
+// ============================================================================
+// x86 / x86_64 Backends (Little-Endian)
+// ============================================================================
 
-#[inline]
-pub(crate) fn classify_and_pack_sse2(
-    _tok: Sse2Token,
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    // SAFETY: `Sse2Token` proves SSE2 support; caller validated `valid_y`/`max_end`.
-    unsafe {
-        classify_and_pack_strided_section_sse2(
-            light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
-        )
-    }
-}
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
+const BIT_MASK_16: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
-#[inline]
-pub(crate) fn unpack_rows_avx2(
-    _tok: Avx2Token,
-    rows: &[u64],
-    out: &mut [u8],
-    high: bool,
-    rest: u8,
-    or: bool,
-) {
-    // SAFETY: `Avx2Token` proves AVX2 support; caller asserted `rows.len() >= out.len().div_ceil(16)`.
-    unsafe {
-        dispatch_unpack_avx2(rows, out, high, rest, or);
-    }
-}
-
-#[inline]
-pub(crate) fn unpack_rows_sse2(
-    _tok: Sse2Token,
-    rows: &[u64],
-    out: &mut [u8],
-    high: bool,
-    rest: u8,
-    or: bool,
-) {
-    // SAFETY: `Sse2Token` proves SSE2 support; caller asserted `rows.len() >= out.len().div_ceil(16)`.
-    unsafe {
-        dispatch_unpack_sse2(rows, out, high, rest, or);
-    }
-}
-
-#[inline]
-pub(crate) fn merge_bytes_avx2(_tok: Avx2Token, sky: &[u8], block: &[u8], out: &mut [u8]) {
-    // SAFETY: `Avx2Token` proves AVX2 support; caller asserted `out.len() == sky.len() * 2`.
-    unsafe {
-        merge_nibble_bytes_avx2(sky, block, out);
-    }
-}
-
-#[inline]
-pub(crate) fn merge_bytes_sse2(_tok: Sse2Token, sky: &[u8], block: &[u8], out: &mut [u8]) {
-    // SAFETY: `Sse2Token` proves SSE2 support; caller asserted `out.len() == sky.len() * 2`.
-    unsafe {
-        merge_nibble_bytes_sse2(sky, block, out);
-    }
-}
-
-#[inline]
-pub(crate) fn merge_rows_avx2(_tok: Avx2Token, sky: &[u64], block: &[u64], out: &mut [u8]) {
-    let full_rows = out.len() / 16;
-    assert!(sky.len() >= full_rows && block.len() >= full_rows);
-    // SAFETY: Little-endian `&[u64]` has the exact byte layout of `full_rows * 8` packed nibble
-    // bytes; `Avx2Token` proves AVX2 support and bounds are asserted above.
-    unsafe {
-        let sb = core::slice::from_raw_parts(sky.as_ptr().cast::<u8>(), full_rows * 8);
-        let bb = core::slice::from_raw_parts(block.as_ptr().cast::<u8>(), full_rows * 8);
-        merge_nibble_bytes_avx2(sb, bb, &mut out[..full_rows * 16]);
-    }
-}
-
-#[inline]
-pub(crate) fn merge_rows_sse2(_tok: Sse2Token, sky: &[u64], block: &[u64], out: &mut [u8]) {
-    let full_rows = out.len() / 16;
-    assert!(sky.len() >= full_rows && block.len() >= full_rows);
-    // SAFETY: Little-endian `&[u64]` has the exact byte layout of `full_rows * 8` packed nibble
-    // bytes; `Sse2Token` proves SSE2 support and bounds are asserted above.
-    unsafe {
-        let sb = core::slice::from_raw_parts(sky.as_ptr().cast::<u8>(), full_rows * 8);
-        let bb = core::slice::from_raw_parts(block.as_ptr().cast::<u8>(), full_rows * 8);
-        merge_nibble_bytes_sse2(sb, bb, &mut out[..full_rows * 16]);
-    }
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn pack_nibbles_from_u8_rows_sse2<const HIGH: bool>(
-    light: &[u8; 4096],
-    rows_out: &mut [u64; 256],
-) {
-    let mask_000f = _mm_set1_epi16(0x000F);
-    let mask_0f00 = _mm_set1_epi16(0x0F00);
-    let mask_00f0 = _mm_set1_epi16(0x00F0);
-
-    let src_chunks = light.as_chunks::<32>().0;
-    let dst_chunks = rows_out.as_chunks_mut::<2>().0;
-    for (src, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        // SAFETY: `src` is `[u8; 32]` (two 16B loads) and `dst` is `[u64; 2]` (one 16B store);
-        // `sse2` is enabled and all loads/stores are unaligned.
-        unsafe {
-            let v0 = _mm_loadu_si128(src.as_ptr().cast());
-            let v1 = _mm_loadu_si128(src.as_ptr().add(16).cast());
-            let (p0, p1) = if HIGH {
-                let lo0 = _mm_srli_epi16::<4>(_mm_and_si128(v0, mask_00f0));
-                let hi0 = _mm_and_si128(_mm_srli_epi16::<8>(v0), mask_00f0);
-                let lo1 = _mm_srli_epi16::<4>(_mm_and_si128(v1, mask_00f0));
-                let hi1 = _mm_and_si128(_mm_srli_epi16::<8>(v1), mask_00f0);
-                (_mm_or_si128(lo0, hi0), _mm_or_si128(lo1, hi1))
-            } else {
-                let lo0 = _mm_and_si128(v0, mask_000f);
-                let hi0 = _mm_srli_epi16::<4>(_mm_and_si128(v0, mask_0f00));
-                let lo1 = _mm_and_si128(v1, mask_000f);
-                let hi1 = _mm_srli_epi16::<4>(_mm_and_si128(v1, mask_0f00));
-                (_mm_or_si128(lo0, hi0), _mm_or_si128(lo1, hi1))
-            };
-            _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_packus_epi16(p0, p1));
-        }
-    }
-}
-
-#[target_feature(enable = "sse4.1")]
-unsafe fn pack_nibbles_from_u8_rows_sse41<const HIGH: bool>(
-    light: &[u8; 4096],
-    rows_out: &mut [u64; 256],
-) {
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mul_1_16 = _mm_set1_epi16(0x1001);
-
-    let src_chunks = light.as_chunks::<32>().0;
-    let dst_chunks = rows_out.as_chunks_mut::<2>().0;
-    for (src, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        // SAFETY: `src` is `[u8; 32]` and `dst` is `[u64; 2]`; `sse4.1` (including `ssse3`) is
-        // enabled and all loads/stores are unaligned.
-        unsafe {
-            let v0 = _mm_loadu_si128(src.as_ptr().cast());
-            let v1 = _mm_loadu_si128(src.as_ptr().add(16).cast());
-            let (n0, n1) = if HIGH {
-                (
-                    _mm_and_si128(_mm_srli_epi16::<4>(v0), mask_0f),
-                    _mm_and_si128(_mm_srli_epi16::<4>(v1), mask_0f),
-                )
-            } else {
-                (_mm_and_si128(v0, mask_0f), _mm_and_si128(v1, mask_0f))
-            };
-            let p0 = _mm_maddubs_epi16(n0, mul_1_16);
-            let p1 = _mm_maddubs_epi16(n1, mul_1_16);
-            _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_packus_epi16(p0, p1));
-        }
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn pack_nibbles_from_u8_rows_avx2<const HIGH: bool>(
-    light: &[u8; 4096],
-    rows_out: &mut [u64; 256],
-) {
-    let mask_0f = _mm256_set1_epi8(0x0F);
-    let mul_1_16 = _mm256_set1_epi16(0x1001);
-
-    let src_chunks = light.as_chunks::<64>().0;
-    let dst_chunks = rows_out.as_chunks_mut::<4>().0;
-    for (src, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        // SAFETY: `src` is `[u8; 64]` (two 32B loads) and `dst` is `[u64; 4]` (one 32B store);
-        // `avx2` is enabled and all loads/stores are unaligned.
-        unsafe {
-            let v0 = _mm256_loadu_si256(src.as_ptr().cast());
-            let v1 = _mm256_loadu_si256(src.as_ptr().add(32).cast());
-            let (n0, n1) = if HIGH {
-                (
-                    _mm256_and_si256(_mm256_srli_epi16::<4>(v0), mask_0f),
-                    _mm256_and_si256(_mm256_srli_epi16::<4>(v1), mask_0f),
-                )
-            } else {
-                (_mm256_and_si256(v0, mask_0f), _mm256_and_si256(v1, mask_0f))
-            };
-            let p0 = _mm256_maddubs_epi16(n0, mul_1_16);
-            let p1 = _mm256_maddubs_epi16(n1, mul_1_16);
-            // `_mm256_packus_epi16` interleaves 64-bit lanes as `[row0, row2, row1, row3]`;
-            // `0xD8` (`[0, 2, 1, 3]`) restores `[row0, row1, row2, row3]`.
-            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(p0, p1));
-            _mm256_storeu_si256(dst.as_mut_ptr().cast(), packed);
-        }
-    }
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn pack_both_nibbles_from_u8_rows_sse2(
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    let mask_000f = _mm_set1_epi16(0x000F);
-    let mask_0f00 = _mm_set1_epi16(0x0F00);
-    let mask_00f0 = _mm_set1_epi16(0x00F0);
-
-    let src_chunks = light.as_chunks::<32>().0;
-    let sky_chunks = sky_out.as_chunks_mut::<2>().0;
-    let blk_chunks = block_out.as_chunks_mut::<2>().0;
-    for ((src, sky_dst), blk_dst) in src_chunks
-        .iter()
-        .zip(sky_chunks.iter_mut())
-        .zip(blk_chunks.iter_mut())
-    {
-        // SAFETY: `src` is `[u8; 32]` and each destination is `[u64; 2]`; `sse2` is enabled and
-        // all loads/stores are unaligned.
-        unsafe {
-            let v0 = _mm_loadu_si128(src.as_ptr().cast());
-            let v1 = _mm_loadu_si128(src.as_ptr().add(16).cast());
-
-            let s0 = _mm_or_si128(
-                _mm_srli_epi16::<4>(_mm_and_si128(v0, mask_00f0)),
-                _mm_and_si128(_mm_srli_epi16::<8>(v0), mask_00f0),
-            );
-            let s1 = _mm_or_si128(
-                _mm_srli_epi16::<4>(_mm_and_si128(v1, mask_00f0)),
-                _mm_and_si128(_mm_srli_epi16::<8>(v1), mask_00f0),
-            );
-            _mm_storeu_si128(sky_dst.as_mut_ptr().cast(), _mm_packus_epi16(s0, s1));
-
-            let b0 = _mm_or_si128(
-                _mm_and_si128(v0, mask_000f),
-                _mm_srli_epi16::<4>(_mm_and_si128(v0, mask_0f00)),
-            );
-            let b1 = _mm_or_si128(
-                _mm_and_si128(v1, mask_000f),
-                _mm_srli_epi16::<4>(_mm_and_si128(v1, mask_0f00)),
-            );
-            _mm_storeu_si128(blk_dst.as_mut_ptr().cast(), _mm_packus_epi16(b0, b1));
-        }
-    }
-}
-
-#[target_feature(enable = "sse4.1")]
-unsafe fn pack_both_nibbles_from_u8_rows_sse41(
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mul_1_16 = _mm_set1_epi16(0x1001);
-
-    let src_chunks = light.as_chunks::<32>().0;
-    let sky_chunks = sky_out.as_chunks_mut::<2>().0;
-    let blk_chunks = block_out.as_chunks_mut::<2>().0;
-    for ((src, sky_dst), blk_dst) in src_chunks
-        .iter()
-        .zip(sky_chunks.iter_mut())
-        .zip(blk_chunks.iter_mut())
-    {
-        // SAFETY: `src` is `[u8; 32]` and each destination is `[u64; 2]`; `sse4.1` (including
-        // `ssse3`) is enabled and all loads/stores are unaligned.
-        unsafe {
-            let v0 = _mm_loadu_si128(src.as_ptr().cast());
-            let v1 = _mm_loadu_si128(src.as_ptr().add(16).cast());
-
-            let s0 = _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16::<4>(v0), mask_0f), mul_1_16);
-            let s1 = _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16::<4>(v1), mask_0f), mul_1_16);
-            _mm_storeu_si128(sky_dst.as_mut_ptr().cast(), _mm_packus_epi16(s0, s1));
-
-            let b0 = _mm_maddubs_epi16(_mm_and_si128(v0, mask_0f), mul_1_16);
-            let b1 = _mm_maddubs_epi16(_mm_and_si128(v1, mask_0f), mul_1_16);
-            _mm_storeu_si128(blk_dst.as_mut_ptr().cast(), _mm_packus_epi16(b0, b1));
-        }
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn pack_both_nibbles_from_u8_rows_avx2(
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    let mask_0f = _mm256_set1_epi8(0x0F);
-    let mul_1_16 = _mm256_set1_epi16(0x1001);
-
-    let src_chunks = light.as_chunks::<64>().0;
-    let sky_chunks = sky_out.as_chunks_mut::<4>().0;
-    let blk_chunks = block_out.as_chunks_mut::<4>().0;
-    for ((src, sky_dst), blk_dst) in src_chunks
-        .iter()
-        .zip(sky_chunks.iter_mut())
-        .zip(blk_chunks.iter_mut())
-    {
-        // SAFETY: `src` is `[u8; 64]` and each destination is `[u64; 4]`; `avx2` is enabled and
-        // all loads/stores are unaligned.
-        unsafe {
-            let v0 = _mm256_loadu_si256(src.as_ptr().cast());
-            let v1 = _mm256_loadu_si256(src.as_ptr().add(32).cast());
-
-            let s0 = _mm256_maddubs_epi16(
-                _mm256_and_si256(_mm256_srli_epi16::<4>(v0), mask_0f),
-                mul_1_16,
-            );
-            let s1 = _mm256_maddubs_epi16(
-                _mm256_and_si256(_mm256_srli_epi16::<4>(v1), mask_0f),
-                mul_1_16,
-            );
-            let sky = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s1));
-            _mm256_storeu_si256(sky_dst.as_mut_ptr().cast(), sky);
-
-            let b0 = _mm256_maddubs_epi16(_mm256_and_si256(v0, mask_0f), mul_1_16);
-            let b1 = _mm256_maddubs_epi16(_mm256_and_si256(v1, mask_0f), mul_1_16);
-            let blk = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(b0, b1));
-            _mm256_storeu_si256(blk_dst.as_mut_ptr().cast(), blk);
-        }
-    }
-}
-
+/// Expands a 16-bit bitmask `bits` into a 16-byte `__m128i` mask (`0xFF` per set bit, `0x00` per
+/// clear bit).
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
 #[inline(always)]
-unsafe fn reduce_or_u8_sse2(v: __m128i) -> u8 {
-    // SAFETY: Caller has `sse2` enabled.
+unsafe fn expand_u16_mask_sse2(bits: u16, bit_mask: __m128i) -> __m128i {
+    // SAFETY: Caller has SSE2 enabled.
     unsafe {
-        let d8 = _mm_or_si128(v, _mm_srli_si128::<8>(v));
-        let d4 = _mm_or_si128(d8, _mm_srli_si128::<4>(d8));
-        let w = _mm_cvtsi128_si32(d4) as u32;
-        let d16 = (w | (w >> 16)) as u16;
-        (d16 | (d16 >> 8)) as u8
+        let lo = _mm_set1_epi8(bits as u8 as i8);
+        let hi = _mm_set1_epi8((bits >> 8) as u8 as i8);
+        let bytes = _mm_unpacklo_epi64(lo, hi);
+        _mm_cmpeq_epi8(_mm_and_si128(bytes, bit_mask), bit_mask)
     }
 }
 
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
 #[target_feature(enable = "sse2")]
-unsafe fn classify_and_pack_strided_section_sse2(
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    let first = light[base];
-    let first_v = _mm_set1_epi8(first as i8);
-    let mask_000f = _mm_set1_epi16(0x000F);
-    let mask_0f00 = _mm_set1_epi16(0x0F00);
-    let mask_00f0 = _mm_set1_epi16(0x00F0);
-    let mut diff = _mm_setzero_si128();
-
-    let src_base = light.as_ptr();
-    let sky_base = sky_out.as_mut_ptr();
-    let blk_base = block_out.as_mut_ptr();
-
-    for ly in 0..valid_y {
-        let y_off = base + ly * y_stride;
-        let row_base = ly << 4;
-        for lz in (0..16).step_by(2) {
-            let p0 = y_off + lz * z_stride;
-            let p1 = p0 + z_stride;
-            // SAFETY: Caller asserted `base + (valid_y - 1)*y_stride + 15*z_stride + 16 <= light.len()`,
-            // so `p0 + 16` and `p1 + 16` are in bounds; `row_base + lz + 2 <= 256`; `sse2` is enabled.
-            unsafe {
-                let v0 = _mm_loadu_si128(src_base.add(p0).cast());
-                let v1 = _mm_loadu_si128(src_base.add(p1).cast());
-                diff = _mm_or_si128(
-                    diff,
-                    _mm_or_si128(_mm_xor_si128(v0, first_v), _mm_xor_si128(v1, first_v)),
-                );
-
-                let s0 = _mm_or_si128(
-                    _mm_srli_epi16::<4>(_mm_and_si128(v0, mask_00f0)),
-                    _mm_and_si128(_mm_srli_epi16::<8>(v0), mask_00f0),
-                );
-                let s1 = _mm_or_si128(
-                    _mm_srli_epi16::<4>(_mm_and_si128(v1, mask_00f0)),
-                    _mm_and_si128(_mm_srli_epi16::<8>(v1), mask_00f0),
-                );
-                _mm_storeu_si128(sky_base.add(row_base + lz).cast(), _mm_packus_epi16(s0, s1));
-
-                let b0 = _mm_or_si128(
-                    _mm_and_si128(v0, mask_000f),
-                    _mm_srli_epi16::<4>(_mm_and_si128(v0, mask_0f00)),
-                );
-                let b1 = _mm_or_si128(
-                    _mm_and_si128(v1, mask_000f),
-                    _mm_srli_epi16::<4>(_mm_and_si128(v1, mask_0f00)),
-                );
-                _mm_storeu_si128(blk_base.add(row_base + lz).cast(), _mm_packus_epi16(b0, b1));
-            }
+unsafe fn or_byte_slice_sse2_inner(dst: &mut [u8], mask: u8) {
+    let vmask = _mm_set1_epi8(mask as i8);
+    let (chunks32, rem) = dst.as_chunks_mut::<32>();
+    for chunk in chunks32 {
+        // SAFETY: `chunk` is `[u8; 32]` (32 writable bytes); unaligned SSE2 loads/stores.
+        unsafe {
+            let ptr = chunk.as_mut_ptr();
+            let a = _mm_loadu_si128(ptr.cast());
+            let b = _mm_loadu_si128(ptr.add(16).cast());
+            _mm_storeu_si128(ptr.cast(), _mm_or_si128(a, vmask));
+            _mm_storeu_si128(ptr.add(16).cast(), _mm_or_si128(b, vmask));
         }
     }
-
-    // SAFETY: `sse2` is enabled.
-    let mut diff_byte = unsafe { reduce_or_u8_sse2(diff) };
-    if valid_y < 16 {
-        diff_byte |= fill_byte ^ first;
-        let fill_start = valid_y << 4;
-        sky_out[fill_start..].fill(crate::light::spread_nibble(fill_byte >> 4));
-        block_out[fill_start..].fill(crate::light::spread_nibble(fill_byte & 0x0F));
+    let (chunks16, tail) = rem.as_chunks_mut::<16>();
+    for chunk in chunks16 {
+        // SAFETY: `chunk` is `[u8; 16]` (16 writable bytes); unaligned SSE2 load/store.
+        unsafe {
+            let ptr = chunk.as_mut_ptr();
+            let a = _mm_loadu_si128(ptr.cast());
+            _mm_storeu_si128(ptr.cast(), _mm_or_si128(a, vmask));
+        }
     }
-
-    SectionLightKind {
-        first,
-        sky_varies: (diff_byte & 0xF0) != 0,
-        block_varies: (diff_byte & 0x0F) != 0,
+    if !tail.is_empty() {
+        or_byte_slice_scalar(tail, mask);
     }
 }
 
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn or_byte_slice_avx2_inner(dst: &mut [u8], mask: u8) {
+    let vmask = _mm256_set1_epi8(mask as i8);
+    let (chunks64, rem) = dst.as_chunks_mut::<64>();
+    for chunk in chunks64 {
+        // SAFETY: `chunk` is `[u8; 64]` (64 writable bytes); unaligned AVX2 loads/stores.
+        unsafe {
+            let ptr = chunk.as_mut_ptr();
+            let a = _mm256_loadu_si256(ptr.cast());
+            let b = _mm256_loadu_si256(ptr.add(32).cast());
+            _mm256_storeu_si256(ptr.cast(), _mm256_or_si256(a, vmask));
+            _mm256_storeu_si256(ptr.add(32).cast(), _mm256_or_si256(b, vmask));
+        }
+    }
+    let (chunks32, tail) = rem.as_chunks_mut::<32>();
+    for chunk in chunks32 {
+        // SAFETY: `chunk` is `[u8; 32]` (32 writable bytes); unaligned AVX2 load/store.
+        unsafe {
+            let ptr = chunk.as_mut_ptr();
+            let a = _mm256_loadu_si256(ptr.cast());
+            _mm256_storeu_si256(ptr.cast(), _mm256_or_si256(a, vmask));
+        }
+    }
+    if !tail.is_empty() {
+        or_byte_slice_scalar(tail, mask);
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
+#[target_feature(enable = "avx512f,avx2")]
+unsafe fn or_byte_slice_avx512f_inner(dst: &mut [u8], mask: u8) {
+    let vmask512 = _mm512_set1_epi8(mask as i8);
+    let (chunks64, rem) = dst.as_chunks_mut::<64>();
+    for chunk in chunks64 {
+        // SAFETY: `chunk` is `[u8; 64]` (64 writable bytes); unaligned AVX-512F load/store.
+        unsafe {
+            let ptr = chunk.as_mut_ptr();
+            let a = _mm512_loadu_si512(ptr.cast());
+            _mm512_storeu_si512(ptr.cast(), _mm512_or_si512(a, vmask512));
+        }
+    }
+    let vmask256 = _mm256_set1_epi8(mask as i8);
+    let (chunks32, tail) = rem.as_chunks_mut::<32>();
+    for chunk in chunks32 {
+        // SAFETY: `chunk` is `[u8; 32]` (32 writable bytes); unaligned AVX2 load/store.
+        unsafe {
+            let ptr = chunk.as_mut_ptr();
+            let a = _mm256_loadu_si256(ptr.cast());
+            _mm256_storeu_si256(ptr.cast(), _mm256_or_si256(a, vmask256));
+        }
+    }
+    if !tail.is_empty() {
+        or_byte_slice_scalar(tail, mask);
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
+#[target_feature(enable = "sse2")]
+unsafe fn or_chunk_layers_16x16_sse2_inner(
+    dst: &mut [u8],
+    origin: ChunkOrigin,
+    y_range: core::ops::Range<usize>,
+    mask: u8,
+) {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = origin;
+    let (y_start, y_end) = (y_range.start, y_range.end);
+    let y_stride = region_w * region_w;
+    let vmask = _mm_set1_epi8(mask as i8);
+    let base_ptr = dst.as_mut_ptr();
+
+    for y in y_start..y_end {
+        let mut p = y * y_stride + z_base * region_w + x_base;
+        for _ in 0..16 {
+            // SAFETY: Caller asserted `dst.len() >= (y_end - 1) * y_stride + (z_base + 15) * region_w + x_base + 16`,
+            // so `p..p+16` is in bounds for every `(y, lz)`.
+            unsafe {
+                let ptr = base_ptr.add(p);
+                let v = _mm_loadu_si128(ptr.cast());
+                _mm_storeu_si128(ptr.cast(), _mm_or_si128(v, vmask));
+            }
+            p += region_w;
+        }
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
+#[target_feature(enable = "sse2")]
+unsafe fn scatter_narrow_section_u32_to_u16_sse2_inner(
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    let SectionOrigin {
+        region_w,
+        x_base,
+        y_base,
+        z_base,
+    } = origin;
+    let y_stride = region_w * region_w;
+    let zero = _mm_setzero_si128();
+    let src_ptr = src.as_ptr();
+    let dst_base = states.as_mut_ptr();
+    let mut any_emit = 0u32;
+
+    for ly in 0..16 {
+        let mut p = (y_base + ly) * y_stride + z_base * region_w + x_base;
+        let row_base = ly << 4;
+        for lz in 0..16 {
+            let row_idx = row_base | lz;
+            // SAFETY: `row_idx < 256`, so `row_idx * 16 + 16 <= 4096`; caller asserted `states`
+            // covers `(y_base + 15, z_base + 15, x_base + 16)`.
+            unsafe {
+                let rptr = src_ptr.add(row_idx << 4);
+                let v0 = _mm_loadu_si128(rptr.cast());
+                let v1 = _mm_loadu_si128(rptr.add(4).cast());
+                let v2 = _mm_loadu_si128(rptr.add(8).cast());
+                let v3 = _mm_loadu_si128(rptr.add(12).cast());
+
+                // Sign-extend low 16 bits into i32 so `_mm_packs_epi32` narrows bit-identically
+                // without saturating values >= 0x8000 (pure SSE2, no SSE4.1 `packus`).
+                let s0 = _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(v0));
+                let s1 = _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(v1));
+                let s2 = _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(v2));
+                let s3 = _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(v3));
+
+                let dptr = dst_base.add(p);
+                _mm_storeu_si128(dptr.cast(), _mm_packs_epi32(s0, s1));
+                _mm_storeu_si128(dptr.add(8).cast(), _mm_packs_epi32(s2, s3));
+
+                let h0 = _mm_cmpeq_epi32(_mm_srli_epi32::<16>(v0), zero);
+                let h1 = _mm_cmpeq_epi32(_mm_srli_epi32::<16>(v1), zero);
+                let h2 = _mm_cmpeq_epi32(_mm_srli_epi32::<16>(v2), zero);
+                let h3 = _mm_cmpeq_epi32(_mm_srli_epi32::<16>(v3), zero);
+                let packed_no_emit =
+                    _mm_packs_epi16(_mm_packs_epi32(h0, h1), _mm_packs_epi32(h2, h3));
+                let mask = (!(_mm_movemask_epi8(packed_no_emit) as u32)) & 0xFFFF;
+                emit_masks[row_idx] = mask as u16;
+                any_emit |= mask;
+            }
+            p += region_w;
+        }
+    }
+    any_emit != 0
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
 #[target_feature(enable = "sse4.1")]
-unsafe fn classify_and_pack_strided_section_sse41(
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    let first = light[base];
-    let first_v = _mm_set1_epi8(first as i8);
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mul_1_16 = _mm_set1_epi16(0x1001);
-    let mut diff = _mm_setzero_si128();
+unsafe fn scatter_narrow_section_u32_to_u16_sse41_inner(
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    let SectionOrigin {
+        region_w,
+        x_base,
+        y_base,
+        z_base,
+    } = origin;
+    let y_stride = region_w * region_w;
+    let mask_lo16 = _mm_set1_epi32(0x0000_FFFF);
+    let src_ptr = src.as_ptr();
+    let dst_base = states.as_mut_ptr();
+    let mut any_emit = 0u32;
 
-    let src_base = light.as_ptr();
-    let sky_base = sky_out.as_mut_ptr();
-    let blk_base = block_out.as_mut_ptr();
-
-    for ly in 0..valid_y {
-        let y_off = base + ly * y_stride;
+    for ly in 0..16 {
+        let mut p = (y_base + ly) * y_stride + z_base * region_w + x_base;
         let row_base = ly << 4;
-        for lz in (0..16).step_by(2) {
-            let p0 = y_off + lz * z_stride;
-            let p1 = p0 + z_stride;
-            // SAFETY: Caller asserted `base + (valid_y - 1)*y_stride + 15*z_stride + 16 <= light.len()`,
-            // so `p0 + 16` and `p1 + 16` are in bounds; `row_base + lz + 2 <= 256`; `sse4.1` is
-            // enabled.
+        for lz in 0..16 {
+            let row_idx = row_base | lz;
+            // SAFETY: `row_idx < 256`, so `row_idx * 16 + 16 <= 4096`; caller asserted `states`
+            // covers `(y_base + 15, z_base + 15, x_base + 16)`.
             unsafe {
-                let v0 = _mm_loadu_si128(src_base.add(p0).cast());
-                let v1 = _mm_loadu_si128(src_base.add(p1).cast());
-                diff = _mm_or_si128(
-                    diff,
-                    _mm_or_si128(_mm_xor_si128(v0, first_v), _mm_xor_si128(v1, first_v)),
-                );
+                let rptr = src_ptr.add(row_idx << 4);
+                let v0 = _mm_loadu_si128(rptr.cast());
+                let v1 = _mm_loadu_si128(rptr.add(4).cast());
+                let v2 = _mm_loadu_si128(rptr.add(8).cast());
+                let v3 = _mm_loadu_si128(rptr.add(12).cast());
 
-                let s0 =
-                    _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16::<4>(v0), mask_0f), mul_1_16);
-                let s1 =
-                    _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16::<4>(v1), mask_0f), mul_1_16);
-                _mm_storeu_si128(sky_base.add(row_base + lz).cast(), _mm_packus_epi16(s0, s1));
+                let lo0 = _mm_and_si128(v0, mask_lo16);
+                let lo1 = _mm_and_si128(v1, mask_lo16);
+                let lo2 = _mm_and_si128(v2, mask_lo16);
+                let lo3 = _mm_and_si128(v3, mask_lo16);
 
-                let b0 = _mm_maddubs_epi16(_mm_and_si128(v0, mask_0f), mul_1_16);
-                let b1 = _mm_maddubs_epi16(_mm_and_si128(v1, mask_0f), mul_1_16);
-                _mm_storeu_si128(blk_base.add(row_base + lz).cast(), _mm_packus_epi16(b0, b1));
+                let dptr = dst_base.add(p);
+                _mm_storeu_si128(dptr.cast(), _mm_packus_epi32(lo0, lo1));
+                _mm_storeu_si128(dptr.add(8).cast(), _mm_packus_epi32(lo2, lo3));
+
+                let h0 = _mm_cmpeq_epi32(v0, lo0);
+                let h1 = _mm_cmpeq_epi32(v1, lo1);
+                let h2 = _mm_cmpeq_epi32(v2, lo2);
+                let h3 = _mm_cmpeq_epi32(v3, lo3);
+                let packed_no_emit =
+                    _mm_packs_epi16(_mm_packs_epi32(h0, h1), _mm_packs_epi32(h2, h3));
+                let mask = (!(_mm_movemask_epi8(packed_no_emit) as u32)) & 0xFFFF;
+                emit_masks[row_idx] = mask as u16;
+                any_emit |= mask;
             }
+            p += region_w;
         }
     }
-
-    // SAFETY: `sse4.1` implies `sse2`.
-    let mut diff_byte = unsafe { reduce_or_u8_sse2(diff) };
-    if valid_y < 16 {
-        diff_byte |= fill_byte ^ first;
-        let fill_start = valid_y << 4;
-        sky_out[fill_start..].fill(crate::light::spread_nibble(fill_byte >> 4));
-        block_out[fill_start..].fill(crate::light::spread_nibble(fill_byte & 0x0F));
-    }
-
-    SectionLightKind {
-        first,
-        sky_varies: (diff_byte & 0xF0) != 0,
-        block_varies: (diff_byte & 0x0F) != 0,
-    }
+    any_emit != 0
 }
 
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
 #[target_feature(enable = "avx2")]
-unsafe fn classify_and_pack_strided_section_avx2(
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    let first = light[base];
-    let first_v = _mm256_set1_epi8(first as i8);
-    let mask_0f = _mm256_set1_epi8(0x0F);
-    let mul_1_16 = _mm256_set1_epi16(0x1001);
-    let mut diff = _mm256_setzero_si256();
+unsafe fn scatter_narrow_section_u32_to_u16_avx2_inner(
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    let SectionOrigin {
+        region_w,
+        x_base,
+        y_base,
+        z_base,
+    } = origin;
+    let y_stride = region_w * region_w;
+    let mask_lo16 = _mm256_set1_epi32(0x0000_FFFF);
+    let src_ptr = src.as_ptr();
+    let dst_base = states.as_mut_ptr();
+    let mut any_emit = 0u32;
 
-    let src_base = light.as_ptr();
-    let sky_base = sky_out.as_mut_ptr();
-    let blk_base = block_out.as_mut_ptr();
-    let z2 = z_stride * 2;
-    let z3 = z_stride * 3;
-
-    for ly in 0..valid_y {
-        let y_off = base + ly * y_stride;
+    for ly in 0..16 {
+        let mut p = (y_base + ly) * y_stride + z_base * region_w + x_base;
         let row_base = ly << 4;
-        for lz in (0..16).step_by(4) {
-            let p0 = y_off + lz * z_stride;
-            // SAFETY: Caller asserted `base + (valid_y - 1)*y_stride + 15*z_stride + 16 <= light.len()`,
-            // so offsets `p0`, `p0 + z_stride`, `p0 + 2*z_stride`, `p0 + 3*z_stride` each have 16
-            // readable bytes; `row_base + lz + 4 <= 256`; `avx2` is enabled.
+        for lz in 0..16 {
+            let row_idx = row_base | lz;
+            // SAFETY: `row_idx < 256`, so `row_idx * 16 + 16 <= 4096`; caller asserted `states`
+            // covers `(y_base + 15, z_base + 15, x_base + 16)`.
             unsafe {
-                let r0 = _mm_loadu_si128(src_base.add(p0).cast());
-                let r1 = _mm_loadu_si128(src_base.add(p0 + z_stride).cast());
-                let r2 = _mm_loadu_si128(src_base.add(p0 + z2).cast());
-                let r3 = _mm_loadu_si128(src_base.add(p0 + z3).cast());
-                let v0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r0), r1);
-                let v1 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r2), r3);
+                let rptr = src_ptr.add(row_idx << 4);
+                let v0 = _mm256_loadu_si256(rptr.cast());
+                let v1 = _mm256_loadu_si256(rptr.add(8).cast());
 
-                diff = _mm256_or_si256(
-                    diff,
-                    _mm256_or_si256(_mm256_xor_si256(v0, first_v), _mm256_xor_si256(v1, first_v)),
-                );
+                let lo0 = _mm256_and_si256(v0, mask_lo16);
+                let lo1 = _mm256_and_si256(v1, mask_lo16);
+                let packed = _mm256_packus_epi32(lo0, lo1);
+                let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+                _mm256_storeu_si256(dst_base.add(p).cast(), ordered);
 
-                let s0 = _mm256_maddubs_epi16(
-                    _mm256_and_si256(_mm256_srli_epi16::<4>(v0), mask_0f),
-                    mul_1_16,
-                );
-                let s1 = _mm256_maddubs_epi16(
-                    _mm256_and_si256(_mm256_srli_epi16::<4>(v1), mask_0f),
-                    mul_1_16,
-                );
-                let sky = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s1));
-                _mm256_storeu_si256(sky_base.add(row_base + lz).cast(), sky);
-
-                let b0 = _mm256_maddubs_epi16(_mm256_and_si256(v0, mask_0f), mul_1_16);
-                let b1 = _mm256_maddubs_epi16(_mm256_and_si256(v1, mask_0f), mul_1_16);
-                let blk = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(b0, b1));
-                _mm256_storeu_si256(blk_base.add(row_base + lz).cast(), blk);
+                let ne0 = _mm256_cmpeq_epi32(v0, lo0);
+                let ne1 = _mm256_cmpeq_epi32(v1, lo1);
+                let m0 = (!(_mm256_movemask_ps(_mm256_castsi256_ps(ne0)) as u32)) & 0xFF;
+                let m1 = (!(_mm256_movemask_ps(_mm256_castsi256_ps(ne1)) as u32)) & 0xFF;
+                let mask = m0 | (m1 << 8);
+                emit_masks[row_idx] = mask as u16;
+                any_emit |= mask;
             }
+            p += region_w;
         }
     }
-
-    // SAFETY: `avx2` is enabled.
-    let mut diff_byte = unsafe {
-        let d128 = _mm_or_si128(
-            _mm256_castsi256_si128(diff),
-            _mm256_extracti128_si256::<1>(diff),
-        );
-        reduce_or_u8_sse2(d128)
-    };
-    if valid_y < 16 {
-        diff_byte |= fill_byte ^ first;
-        let fill_start = valid_y << 4;
-        sky_out[fill_start..].fill(crate::light::spread_nibble(fill_byte >> 4));
-        block_out[fill_start..].fill(crate::light::spread_nibble(fill_byte & 0x0F));
-    }
-
-    SectionLightKind {
-        first,
-        sky_varies: (diff_byte & 0xF0) != 0,
-        block_varies: (diff_byte & 0x0F) != 0,
-    }
+    any_emit != 0
 }
 
-#[inline(always)]
-unsafe fn dispatch_unpack_sse2(rows: &[u64], out: &mut [u8], high: bool, rest: u8, or: bool) {
-    // SAFETY: Caller verified `Sse2Token` and slice bounds.
-    unsafe {
-        match (high, or) {
-            (true, false) => unpack_nibble_rows_to_u8_sse2::<true, false>(rows, out, rest),
-            (true, true) => unpack_nibble_rows_to_u8_sse2::<true, true>(rows, out, rest),
-            (false, false) => unpack_nibble_rows_to_u8_sse2::<false, false>(rows, out, rest),
-            (false, true) => unpack_nibble_rows_to_u8_sse2::<false, true>(rows, out, rest),
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
+#[target_feature(enable = "avx512f,avx2")]
+unsafe fn scatter_narrow_section_u32_to_u16_avx512f_inner(
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    let SectionOrigin {
+        region_w,
+        x_base,
+        y_base,
+        z_base,
+    } = origin;
+    let y_stride = region_w * region_w;
+    let mask_hi16 = _mm512_set1_epi32(0xFFFF_0000u32 as i32);
+    let src_ptr = src.as_ptr();
+    let dst_base = states.as_mut_ptr();
+    let mut any_emit = 0u16;
+
+    for ly in 0..16 {
+        let mut p = (y_base + ly) * y_stride + z_base * region_w + x_base;
+        let row_base = ly << 4;
+        for lz in 0..16 {
+            let row_idx = row_base | lz;
+            // SAFETY: `row_idx < 256`, so `row_idx * 16 + 16 <= 4096`; caller asserted `states`
+            // covers `(y_base + 15, z_base + 15, x_base + 16)`.
+            unsafe {
+                let v = _mm512_loadu_si512(src_ptr.add(row_idx << 4).cast());
+                _mm256_storeu_si256(dst_base.add(p).cast(), _mm512_cvtepi32_epi16(v));
+                let mask = _mm512_test_epi32_mask(v, mask_hi16);
+                emit_masks[row_idx] = mask;
+                any_emit |= mask;
+            }
+            p += region_w;
         }
     }
+    any_emit != 0
 }
 
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
 #[target_feature(enable = "sse2")]
-unsafe fn unpack_nibble_rows_to_u8_sse2<const HIGH: bool, const OR: bool>(
-    rows: &[u64],
-    out: &mut [u8],
-    rest: u8,
-) {
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mask_f0 = _mm_set1_epi8(0xF0u8 as i8);
-    let v_rest = _mm_set1_epi8(rest as i8);
+unsafe fn scan_sky_chunk_16x16_sse2_inner(
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
+) -> usize {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = region.origin;
+    let start_y = region.start_y;
+    let section_flags = region.section_flags;
+    let y_stride = region_w * region_w;
+    let states_ptr = states.as_ptr();
+    let light_ptr = light.as_mut_ptr();
+    let init_prev_shaped = initial_prev_shaped(start_y, section_flags);
 
-    // 2 rows (16B -> 32B) per iteration
-    let (out_chunks, rem) = out.as_chunks_mut::<32>();
-    let n2 = out_chunks.len();
-    assert!(rows.len() >= n2 * 2);
-    let row_pairs = rows[..n2 * 2].as_chunks::<2>().0;
+    let zero = _mm_setzero_si128();
+    let mask_000f = _mm_set1_epi16(0x000F);
+    let mask_fff0 = _mm_set1_epi16(0xFFF0u16 as i16);
+    let sky_f0 = _mm_set1_epi8(0xF0u8 as i8);
+    // SAFETY: `BIT_MASK_16` is 16 readable bytes and `sse2` is enabled.
+    let bit_mask = unsafe { _mm_loadu_si128(BIT_MASK_16.as_ptr().cast()) };
 
-    for (r_pair, o_chunk) in row_pairs.iter().zip(out_chunks.iter_mut()) {
-        // SAFETY: `r_pair` is `[u64; 2]` (16 readable bytes) and `o_chunk` is `[u8; 32]` (two 16B
-        // stores); `sse2` is enabled and all loads/stores are unaligned.
-        unsafe {
-            let raw = _mm_loadu_si128(r_pair.as_ptr().cast());
-            let (lo, hi) = if HIGH {
-                (
-                    _mm_and_si128(_mm_slli_epi16::<4>(raw), mask_f0),
-                    _mm_and_si128(raw, mask_f0),
-                )
+    let mut max_lowest = 0usize;
+
+    for lz in 0..16 {
+        let z = z_base + lz;
+        let col_base = z * region_w + x_base;
+        let lowest_row = &mut lowest[col_base..col_base + 16];
+        lowest_row.fill(0);
+
+        let mut active_bits: u16 = 0xFFFF;
+        let mut active_u8 = _mm_set1_epi8(-1);
+        let mut sky_vec = sky_f0;
+        let mut y = start_y;
+        let mut p = start_y * y_stride + col_base;
+        let mut prev_shaped = init_prev_shaped;
+
+        while y > 0 && active_bits != 0 {
+            let si = (y - 1) >> 4;
+            let y_end = si << 4;
+            let flags = section_flags[si];
+
+            if (flags & SECTION_ALL_SKY_TRANSPARENT) != 0 {
+                if prev_shaped {
+                    let next_p = p - y_stride;
+                    // SAFETY: `p + 16 <= states.len()` and `next_p + 16 <= light.len()` by
+                    // entry-point assertions.
+                    unsafe {
+                        let t0 = _mm_loadu_si128(states_ptr.add(p).cast());
+                        let t1 = _mm_loadu_si128(states_ptr.add(p + 8).cast());
+                        let u0 = _mm_cmpeq_epi16(_mm_and_si128(t0, mask_fff0), zero);
+                        let u1 = _mm_cmpeq_epi16(_mm_and_si128(t1, mask_fff0), zero);
+                        let shaped_u8 = _mm_andnot_si128(_mm_packs_epi16(u0, u1), active_u8);
+                        let shaped_mask = _mm_movemask_epi8(shaped_u8) as u16;
+                        if shaped_mask != 0 {
+                            let stopped = eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            );
+                            if stopped != 0 {
+                                record_stopped_lanes(lowest_row, stopped, y);
+                                max_lowest = max_lowest.max(y);
+                                active_bits &= !stopped;
+                                if active_bits == 0 {
+                                    break;
+                                }
+                                active_u8 = expand_u16_mask_sse2(active_bits, bit_mask);
+                                sky_vec = _mm_and_si128(active_u8, sky_f0);
+                            }
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        _mm_storeu_si128(
+                            lp.cast(),
+                            _mm_or_si128(_mm_loadu_si128(lp.cast()), sky_vec),
+                        );
+                    }
+                }
+                while y > y_end {
+                    y -= 1;
+                    p -= y_stride;
+                    // SAFETY: `p + 16 <= light.len()` by entry-point assertions.
+                    unsafe {
+                        let lp = light_ptr.add(p);
+                        _mm_storeu_si128(
+                            lp.cast(),
+                            _mm_or_si128(_mm_loadu_si128(lp.cast()), sky_vec),
+                        );
+                    }
+                }
+                prev_shaped = false;
+            } else if (flags & SECTION_ANY_SHAPED) == 0 {
+                if prev_shaped {
+                    let next_p = p - y_stride;
+                    // SAFETY: `p + 16 <= states.len()` and `next_p + 16 <= states.len()`/`light.len()`.
+                    unsafe {
+                        let t0 = _mm_loadu_si128(states_ptr.add(p).cast());
+                        let t1 = _mm_loadu_si128(states_ptr.add(p + 8).cast());
+                        let b0 = _mm_loadu_si128(states_ptr.add(next_p).cast());
+                        let b1 = _mm_loadu_si128(states_ptr.add(next_p + 8).cast());
+                        let d0 = _mm_cmpeq_epi16(_mm_and_si128(b0, mask_000f), zero);
+                        let d1 = _mm_cmpeq_epi16(_mm_and_si128(b1, mask_000f), zero);
+                        let pass_u8 = _mm_packs_epi16(d0, d1);
+                        let damp_stopped_u8 = _mm_andnot_si128(pass_u8, active_u8);
+                        let mut stopped = _mm_movemask_epi8(damp_stopped_u8) as u16;
+
+                        let u0 =
+                            _mm_cmpeq_epi16(_mm_and_si128(_mm_or_si128(t0, b0), mask_fff0), zero);
+                        let u1 =
+                            _mm_cmpeq_epi16(_mm_and_si128(_mm_or_si128(t1, b1), mask_fff0), zero);
+                        let surv_u8 = _mm_and_si128(active_u8, pass_u8);
+                        let shaped_u8 = _mm_andnot_si128(_mm_packs_epi16(u0, u1), surv_u8);
+                        let shaped_mask = _mm_movemask_epi8(shaped_u8) as u16;
+                        if shaped_mask != 0 {
+                            stopped |= eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            );
+                        }
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            active_u8 = expand_u16_mask_sse2(active_bits, bit_mask);
+                            sky_vec = _mm_and_si128(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        _mm_storeu_si128(
+                            lp.cast(),
+                            _mm_or_si128(_mm_loadu_si128(lp.cast()), sky_vec),
+                        );
+                    }
+                }
+                while y > y_end {
+                    let next_p = p - y_stride;
+                    // SAFETY: `next_p + 16 <= states.len()` and `light.len()` by entry assertions.
+                    unsafe {
+                        let b0 = _mm_loadu_si128(states_ptr.add(next_p).cast());
+                        let b1 = _mm_loadu_si128(states_ptr.add(next_p + 8).cast());
+                        let d0 = _mm_cmpeq_epi16(_mm_and_si128(b0, mask_000f), zero);
+                        let d1 = _mm_cmpeq_epi16(_mm_and_si128(b1, mask_000f), zero);
+                        let pass_u8 = _mm_packs_epi16(d0, d1);
+                        let stopped_u8 = _mm_andnot_si128(pass_u8, active_u8);
+                        let stopped = _mm_movemask_epi8(stopped_u8) as u16;
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            active_u8 = _mm_and_si128(active_u8, pass_u8);
+                            sky_vec = _mm_and_si128(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        _mm_storeu_si128(
+                            lp.cast(),
+                            _mm_or_si128(_mm_loadu_si128(lp.cast()), sky_vec),
+                        );
+                    }
+                }
+                prev_shaped = false;
             } else {
-                (
-                    _mm_and_si128(raw, mask_0f),
-                    _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_0f),
-                )
-            };
-            let mut b0 = _mm_or_si128(_mm_unpacklo_epi8(lo, hi), v_rest);
-            let mut b1 = _mm_or_si128(_mm_unpackhi_epi8(lo, hi), v_rest);
-            let dst = o_chunk.as_mut_ptr();
-            if OR {
-                b0 = _mm_or_si128(b0, _mm_loadu_si128(dst.cast()));
-                b1 = _mm_or_si128(b1, _mm_loadu_si128(dst.add(16).cast()));
+                // SAFETY: `p + 16 <= states.len()` by entry assertions.
+                let (mut t0, mut t1) = unsafe {
+                    (
+                        _mm_loadu_si128(states_ptr.add(p).cast()),
+                        _mm_loadu_si128(states_ptr.add(p + 8).cast()),
+                    )
+                };
+                while y > y_end {
+                    let next_p = p - y_stride;
+                    // SAFETY: `next_p + 16 <= states.len()` and `light.len()` by entry assertions.
+                    unsafe {
+                        let b0 = _mm_loadu_si128(states_ptr.add(next_p).cast());
+                        let b1 = _mm_loadu_si128(states_ptr.add(next_p + 8).cast());
+                        let d0 = _mm_cmpeq_epi16(_mm_and_si128(b0, mask_000f), zero);
+                        let d1 = _mm_cmpeq_epi16(_mm_and_si128(b1, mask_000f), zero);
+                        let pass_u8 = _mm_packs_epi16(d0, d1);
+                        let damp_stopped_u8 = _mm_andnot_si128(pass_u8, active_u8);
+                        let damp_stopped = _mm_movemask_epi8(damp_stopped_u8) as u16;
+
+                        let u0 =
+                            _mm_cmpeq_epi16(_mm_and_si128(_mm_or_si128(t0, b0), mask_fff0), zero);
+                        let u1 =
+                            _mm_cmpeq_epi16(_mm_and_si128(_mm_or_si128(t1, b1), mask_fff0), zero);
+                        let surv_u8 = _mm_and_si128(active_u8, pass_u8);
+                        let shaped_u8 = _mm_andnot_si128(_mm_packs_epi16(u0, u1), surv_u8);
+                        let shaped_mask = _mm_movemask_epi8(shaped_u8) as u16;
+
+                        let shape_stopped = if shaped_mask != 0 {
+                            eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            )
+                        } else {
+                            0
+                        };
+                        let stopped = damp_stopped | shape_stopped;
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            if shape_stopped != 0 {
+                                active_u8 = expand_u16_mask_sse2(active_bits, bit_mask);
+                            } else {
+                                active_u8 = surv_u8;
+                            }
+                            sky_vec = _mm_and_si128(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        t0 = b0;
+                        t1 = b1;
+                        let lp = light_ptr.add(p);
+                        _mm_storeu_si128(
+                            lp.cast(),
+                            _mm_or_si128(_mm_loadu_si128(lp.cast()), sky_vec),
+                        );
+                    }
+                }
+                prev_shaped = true;
             }
-            _mm_storeu_si128(dst.cast(), b0);
-            _mm_storeu_si128(dst.add(16).cast(), b1);
         }
     }
 
-    let mut row_idx = n2 * 2;
-    let rem = if rem.len() >= 16 {
-        let (one, tail) = rem.split_at_mut(16);
-        assert!(rows.len() > row_idx);
-        // SAFETY: `rows[row_idx]` provides 8 readable bytes (`_mm_loadl_epi64`) and `one` has 16
-        // writable bytes; `sse2` is enabled.
-        unsafe {
-            let raw = _mm_loadl_epi64(rows.as_ptr().add(row_idx).cast());
-            let (lo, hi) = if HIGH {
-                (
-                    _mm_and_si128(_mm_slli_epi16::<4>(raw), mask_f0),
-                    _mm_and_si128(raw, mask_f0),
-                )
-            } else {
-                (
-                    _mm_and_si128(raw, mask_0f),
-                    _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_0f),
-                )
-            };
-            let mut b0 = _mm_or_si128(_mm_unpacklo_epi8(lo, hi), v_rest);
-            let dst = one.as_mut_ptr();
-            if OR {
-                b0 = _mm_or_si128(b0, _mm_loadu_si128(dst.cast()));
-            }
-            _mm_storeu_si128(dst.cast(), b0);
-        }
-        row_idx += 1;
-        tail
-    } else {
-        rem
-    };
-
-    if !rem.is_empty() {
-        crate::light::unpack_nibble_rows_to_u8_scalar(
-            &rows[row_idx..],
-            rem,
-            if HIGH { 4 } else { 0 },
-            rest,
-            OR,
-        );
-    }
+    max_lowest
 }
 
-#[inline(always)]
-unsafe fn dispatch_unpack_avx2(rows: &[u64], out: &mut [u8], high: bool, rest: u8, or: bool) {
-    // SAFETY: Caller verified `Avx2Token` / `Avx512FToken` and slice bounds.
-    unsafe {
-        match (high, or) {
-            (true, false) => unpack_nibble_rows_to_u8_avx2::<true, false>(rows, out, rest),
-            (true, true) => unpack_nibble_rows_to_u8_avx2::<true, true>(rows, out, rest),
-            (false, false) => unpack_nibble_rows_to_u8_avx2::<false, false>(rows, out, rest),
-            (false, true) => unpack_nibble_rows_to_u8_avx2::<false, true>(rows, out, rest),
-        }
-    }
-}
-
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_nibble_rows_to_u8_avx2<const HIGH: bool, const OR: bool>(
-    rows: &[u64],
-    out: &mut [u8],
-    rest: u8,
-) {
-    let mask_0f = _mm256_set1_epi8(0x0F);
-    let mask_f0 = _mm256_set1_epi8(0xF0u8 as i8);
-    let v_rest = _mm256_set1_epi8(rest as i8);
+unsafe fn scan_sky_chunk_16x16_avx2_inner(
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
+) -> usize {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = region.origin;
+    let start_y = region.start_y;
+    let section_flags = region.section_flags;
+    let y_stride = region_w * region_w;
+    let states_ptr = states.as_ptr();
+    let light_ptr = light.as_mut_ptr();
+    let init_prev_shaped = initial_prev_shaped(start_y, section_flags);
 
-    // 4 rows (32B -> 64B) per iteration
-    let (out_chunks, rem) = out.as_chunks_mut::<64>();
-    let n4 = out_chunks.len();
-    assert!(rows.len() >= n4 * 4);
-    let row_quads = rows[..n4 * 4].as_chunks::<4>().0;
+    let zero256 = _mm256_setzero_si256();
+    let mask_000f = _mm256_set1_epi16(0x000F);
+    let mask_fff0 = _mm256_set1_epi16(0xFFF0u16 as i16);
+    let sky_f0 = _mm_set1_epi8(0xF0u8 as i8);
+    // SAFETY: `BIT_MASK_16` is 16 readable bytes and `avx2` is enabled.
+    let bit_mask = unsafe { _mm_loadu_si128(BIT_MASK_16.as_ptr().cast()) };
 
-    for (r_quad, o_chunk) in row_quads.iter().zip(out_chunks.iter_mut()) {
-        // SAFETY: `r_quad` is `[u64; 4]` (32 readable bytes) and `o_chunk` is `[u8; 64]` (four 16B
-        // or two 32B accesses); `avx2` is enabled and all loads/stores are unaligned.
-        unsafe {
-            let raw = _mm256_loadu_si256(r_quad.as_ptr().cast());
-            let (lo, hi) = if HIGH {
-                (
-                    _mm256_and_si256(_mm256_slli_epi16::<4>(raw), mask_f0),
-                    _mm256_and_si256(raw, mask_f0),
-                )
+    let mut max_lowest = 0usize;
+
+    for lz in 0..16 {
+        let z = z_base + lz;
+        let col_base = z * region_w + x_base;
+        let lowest_row = &mut lowest[col_base..col_base + 16];
+        lowest_row.fill(0);
+
+        let mut active_bits: u16 = 0xFFFF;
+        let mut active_u8 = _mm_set1_epi8(-1);
+        let mut sky_vec = sky_f0;
+        let mut y = start_y;
+        let mut p = start_y * y_stride + col_base;
+        let mut prev_shaped = init_prev_shaped;
+
+        while y > 0 && active_bits != 0 {
+            let si = (y - 1) >> 4;
+            let y_end = si << 4;
+            let flags = section_flags[si];
+
+            if (flags & SECTION_ALL_SKY_TRANSPARENT) != 0 {
+                if prev_shaped {
+                    let next_p = p - y_stride;
+                    // SAFETY: `p + 16 <= states.len()` and `next_p + 16 <= light.len()` by
+                    // entry-point assertions.
+                    unsafe {
+                        let top = _mm256_loadu_si256(states_ptr.add(p).cast());
+                        let unshaped =
+                            _mm256_cmpeq_epi16(_mm256_and_si256(top, mask_fff0), zero256);
+                        let unshaped_u8 = _mm_packs_epi16(
+                            _mm256_castsi256_si128(unshaped),
+                            _mm256_extracti128_si256::<1>(unshaped),
+                        );
+                        let shaped_mask =
+                            _mm_movemask_epi8(_mm_andnot_si128(unshaped_u8, active_u8)) as u16;
+                        if shaped_mask != 0 {
+                            let stopped = eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            );
+                            if stopped != 0 {
+                                record_stopped_lanes(lowest_row, stopped, y);
+                                max_lowest = max_lowest.max(y);
+                                active_bits &= !stopped;
+                                if active_bits == 0 {
+                                    break;
+                                }
+                                active_u8 = expand_u16_mask_sse2(active_bits, bit_mask);
+                                sky_vec = _mm_and_si128(active_u8, sky_f0);
+                            }
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        _mm_storeu_si128(
+                            lp.cast(),
+                            _mm_or_si128(_mm_loadu_si128(lp.cast()), sky_vec),
+                        );
+                    }
+                }
+                while y > y_end {
+                    y -= 1;
+                    p -= y_stride;
+                    // SAFETY: `p + 16 <= light.len()` by entry-point assertions.
+                    unsafe {
+                        let lp = light_ptr.add(p);
+                        _mm_storeu_si128(
+                            lp.cast(),
+                            _mm_or_si128(_mm_loadu_si128(lp.cast()), sky_vec),
+                        );
+                    }
+                }
+                prev_shaped = false;
+            } else if (flags & SECTION_ANY_SHAPED) == 0 {
+                if prev_shaped {
+                    let next_p = p - y_stride;
+                    // SAFETY: `p + 16 <= states.len()` and `next_p + 16 <= states.len()`/`light.len()`.
+                    unsafe {
+                        let top = _mm256_loadu_si256(states_ptr.add(p).cast());
+                        let below = _mm256_loadu_si256(states_ptr.add(next_p).cast());
+                        let damp_zero =
+                            _mm256_cmpeq_epi16(_mm256_and_si256(below, mask_000f), zero256);
+                        let pass_u8 = _mm_packs_epi16(
+                            _mm256_castsi256_si128(damp_zero),
+                            _mm256_extracti128_si256::<1>(damp_zero),
+                        );
+                        let mut stopped =
+                            _mm_movemask_epi8(_mm_andnot_si128(pass_u8, active_u8)) as u16;
+
+                        let unshaped = _mm256_cmpeq_epi16(
+                            _mm256_and_si256(_mm256_or_si256(top, below), mask_fff0),
+                            zero256,
+                        );
+                        let unshaped_u8 = _mm_packs_epi16(
+                            _mm256_castsi256_si128(unshaped),
+                            _mm256_extracti128_si256::<1>(unshaped),
+                        );
+                        let surv_u8 = _mm_and_si128(active_u8, pass_u8);
+                        let shaped_mask =
+                            _mm_movemask_epi8(_mm_andnot_si128(unshaped_u8, surv_u8)) as u16;
+                        if shaped_mask != 0 {
+                            stopped |= eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            );
+                        }
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            active_u8 = expand_u16_mask_sse2(active_bits, bit_mask);
+                            sky_vec = _mm_and_si128(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        _mm_storeu_si128(
+                            lp.cast(),
+                            _mm_or_si128(_mm_loadu_si128(lp.cast()), sky_vec),
+                        );
+                    }
+                }
+                while y > y_end {
+                    let next_p = p - y_stride;
+                    // SAFETY: `next_p + 16 <= states.len()` and `light.len()` by entry assertions.
+                    unsafe {
+                        let below = _mm256_loadu_si256(states_ptr.add(next_p).cast());
+                        let damp_zero =
+                            _mm256_cmpeq_epi16(_mm256_and_si256(below, mask_000f), zero256);
+                        let pass_u8 = _mm_packs_epi16(
+                            _mm256_castsi256_si128(damp_zero),
+                            _mm256_extracti128_si256::<1>(damp_zero),
+                        );
+                        let stopped =
+                            _mm_movemask_epi8(_mm_andnot_si128(pass_u8, active_u8)) as u16;
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            active_u8 = _mm_and_si128(active_u8, pass_u8);
+                            sky_vec = _mm_and_si128(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        _mm_storeu_si128(
+                            lp.cast(),
+                            _mm_or_si128(_mm_loadu_si128(lp.cast()), sky_vec),
+                        );
+                    }
+                }
+                prev_shaped = false;
             } else {
-                (
-                    _mm256_and_si256(raw, mask_0f),
-                    _mm256_and_si256(_mm256_srli_epi16::<4>(raw), mask_0f),
-                )
-            };
-            // In-lane unpack: `p0` holds `[row0, row2]`, `p1` holds `[row1, row3]`.
-            let p0 = _mm256_or_si256(_mm256_unpacklo_epi8(lo, hi), v_rest);
-            let p1 = _mm256_or_si256(_mm256_unpackhi_epi8(lo, hi), v_rest);
+                // SAFETY: `p + 16 <= states.len()` by entry assertions.
+                let mut top = unsafe { _mm256_loadu_si256(states_ptr.add(p).cast()) };
+                while y > y_end {
+                    let next_p = p - y_stride;
+                    // SAFETY: `next_p + 16 <= states.len()` and `light.len()` by entry assertions.
+                    unsafe {
+                        let below = _mm256_loadu_si256(states_ptr.add(next_p).cast());
+                        let damp_zero =
+                            _mm256_cmpeq_epi16(_mm256_and_si256(below, mask_000f), zero256);
+                        let pass_u8 = _mm_packs_epi16(
+                            _mm256_castsi256_si128(damp_zero),
+                            _mm256_extracti128_si256::<1>(damp_zero),
+                        );
+                        let damp_stopped =
+                            _mm_movemask_epi8(_mm_andnot_si128(pass_u8, active_u8)) as u16;
 
-            let dst = o_chunk.as_mut_ptr();
-            let mut r0 = _mm256_castsi256_si128(p0);
-            let mut r1 = _mm256_castsi256_si128(p1);
-            let mut r2 = _mm256_extracti128_si256::<1>(p0);
-            let mut r3 = _mm256_extracti128_si256::<1>(p1);
-            if OR {
-                r0 = _mm_or_si128(r0, _mm_loadu_si128(dst.cast()));
-                r1 = _mm_or_si128(r1, _mm_loadu_si128(dst.add(16).cast()));
-                r2 = _mm_or_si128(r2, _mm_loadu_si128(dst.add(32).cast()));
-                r3 = _mm_or_si128(r3, _mm_loadu_si128(dst.add(48).cast()));
+                        let unshaped = _mm256_cmpeq_epi16(
+                            _mm256_and_si256(_mm256_or_si256(top, below), mask_fff0),
+                            zero256,
+                        );
+                        let unshaped_u8 = _mm_packs_epi16(
+                            _mm256_castsi256_si128(unshaped),
+                            _mm256_extracti128_si256::<1>(unshaped),
+                        );
+                        let surv_u8 = _mm_and_si128(active_u8, pass_u8);
+                        let shaped_mask =
+                            _mm_movemask_epi8(_mm_andnot_si128(unshaped_u8, surv_u8)) as u16;
+
+                        let shape_stopped = if shaped_mask != 0 {
+                            eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            )
+                        } else {
+                            0
+                        };
+                        let stopped = damp_stopped | shape_stopped;
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            if shape_stopped != 0 {
+                                active_u8 = expand_u16_mask_sse2(active_bits, bit_mask);
+                            } else {
+                                active_u8 = surv_u8;
+                            }
+                            sky_vec = _mm_and_si128(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        top = below;
+                        let lp = light_ptr.add(p);
+                        _mm_storeu_si128(
+                            lp.cast(),
+                            _mm_or_si128(_mm_loadu_si128(lp.cast()), sky_vec),
+                        );
+                    }
+                }
+                prev_shaped = true;
             }
-            _mm_storeu_si128(dst.cast(), r0);
-            _mm_storeu_si128(dst.add(16).cast(), r1);
-            _mm_storeu_si128(dst.add(32).cast(), r2);
-            _mm_storeu_si128(dst.add(48).cast(), r3);
         }
     }
 
-    if !rem.is_empty() {
-        // SAFETY: `avx2` implies `sse2`; `&rows[n4 * 4..]` covers `rem`.
-        unsafe {
-            unpack_nibble_rows_to_u8_sse2::<HIGH, OR>(&rows[n4 * 4..], rem, rest);
-        }
-    }
-}
-
-#[target_feature(enable = "sse2")]
-unsafe fn merge_nibble_bytes_sse2(sky: &[u8], block: &[u8], out: &mut [u8]) {
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mask_f0 = _mm_set1_epi8(0xF0u8 as i8);
-
-    let (sky_chunks, sky_rem) = sky.as_chunks::<16>();
-    let n16 = sky_chunks.len();
-    assert!(block.len() >= n16 * 16 && out.len() >= n16 * 32);
-    let blk_chunks = block[..n16 * 16].as_chunks::<16>().0;
-    let (out_chunks, out_rem) = out.as_chunks_mut::<32>();
-
-    for ((sc, bc), oc) in sky_chunks
-        .iter()
-        .zip(blk_chunks.iter())
-        .zip(out_chunks.iter_mut())
-    {
-        // SAFETY: `sc` and `bc` are `[u8; 16]` and `oc` is `[u8; 32]`; `sse2` is enabled and all
-        // loads/stores are unaligned.
-        unsafe {
-            let s = _mm_loadu_si128(sc.as_ptr().cast());
-            let b = _mm_loadu_si128(bc.as_ptr().cast());
-            let even = _mm_or_si128(
-                _mm_and_si128(_mm_slli_epi16::<4>(s), mask_f0),
-                _mm_and_si128(b, mask_0f),
-            );
-            let odd = _mm_or_si128(
-                _mm_and_si128(s, mask_f0),
-                _mm_and_si128(_mm_srli_epi16::<4>(b), mask_0f),
-            );
-            let dst = oc.as_mut_ptr();
-            _mm_storeu_si128(dst.cast(), _mm_unpacklo_epi8(even, odd));
-            _mm_storeu_si128(dst.add(16).cast(), _mm_unpackhi_epi8(even, odd));
-        }
-    }
-
-    let blk_rem = &block[n16 * 16..];
-    if sky_rem.len() >= 8 {
-        assert!(blk_rem.len() >= 8 && out_rem.len() >= 16);
-        // SAFETY: `sky_rem` and `blk_rem` have >= 8 readable bytes (`_mm_loadl_epi64`) and
-        // `out_rem` has >= 16 writable bytes; `sse2` is enabled.
-        unsafe {
-            let s = _mm_loadl_epi64(sky_rem.as_ptr().cast());
-            let b = _mm_loadl_epi64(blk_rem.as_ptr().cast());
-            let even = _mm_or_si128(
-                _mm_and_si128(_mm_slli_epi16::<4>(s), mask_f0),
-                _mm_and_si128(b, mask_0f),
-            );
-            let odd = _mm_or_si128(
-                _mm_and_si128(s, mask_f0),
-                _mm_and_si128(_mm_srli_epi16::<4>(b), mask_0f),
-            );
-            _mm_storeu_si128(out_rem.as_mut_ptr().cast(), _mm_unpacklo_epi8(even, odd));
-        }
-        if sky_rem.len() > 8 {
-            crate::light::merge_nibble_bytes_scalar(
-                &sky_rem[8..],
-                &blk_rem[8..],
-                &mut out_rem[16..],
-            );
-        }
-    } else if !sky_rem.is_empty() {
-        crate::light::merge_nibble_bytes_scalar(sky_rem, blk_rem, out_rem);
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn merge_nibble_bytes_avx2(sky: &[u8], block: &[u8], out: &mut [u8]) {
-    let mask_0f = _mm256_set1_epi8(0x0F);
-    let mask_f0 = _mm256_set1_epi8(0xF0u8 as i8);
-
-    let (sky_chunks, sky_rem) = sky.as_chunks::<32>();
-    let n32 = sky_chunks.len();
-    assert!(block.len() >= n32 * 32 && out.len() >= n32 * 64);
-    let blk_chunks = block[..n32 * 32].as_chunks::<32>().0;
-    let (out_chunks, out_rem) = out.as_chunks_mut::<64>();
-
-    for ((sc, bc), oc) in sky_chunks
-        .iter()
-        .zip(blk_chunks.iter())
-        .zip(out_chunks.iter_mut())
-    {
-        // SAFETY: `sc` and `bc` are `[u8; 32]` and `oc` is `[u8; 64]`; `avx2` is enabled and all
-        // loads/stores are unaligned.
-        unsafe {
-            let s = _mm256_loadu_si256(sc.as_ptr().cast());
-            let b = _mm256_loadu_si256(bc.as_ptr().cast());
-            let even = _mm256_or_si256(
-                _mm256_and_si256(_mm256_slli_epi16::<4>(s), mask_f0),
-                _mm256_and_si256(b, mask_0f),
-            );
-            let odd = _mm256_or_si256(
-                _mm256_and_si256(s, mask_f0),
-                _mm256_and_si256(_mm256_srli_epi16::<4>(b), mask_0f),
-            );
-            // In-lane unpack: `p0` = `[bytes 0..16, bytes 32..48]`, `p1` = `[16..32, 48..64]`.
-            let p0 = _mm256_unpacklo_epi8(even, odd);
-            let p1 = _mm256_unpackhi_epi8(even, odd);
-            let dst = oc.as_mut_ptr();
-            _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(p0));
-            _mm_storeu_si128(dst.add(16).cast(), _mm256_castsi256_si128(p1));
-            _mm_storeu_si128(dst.add(32).cast(), _mm256_extracti128_si256::<1>(p0));
-            _mm_storeu_si128(dst.add(48).cast(), _mm256_extracti128_si256::<1>(p1));
-        }
-    }
-
-    if !sky_rem.is_empty() {
-        // SAFETY: `avx2` implies `sse2`.
-        unsafe {
-            merge_nibble_bytes_sse2(sky_rem, &block[n32 * 32..], out_rem);
-        }
-    }
+    max_lowest
 }

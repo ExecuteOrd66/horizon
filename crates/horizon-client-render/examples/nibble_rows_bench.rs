@@ -10,7 +10,7 @@
 //!     HORIZON_SIMD=avx512 cargo run --locked --profile fast -p horizon-client-render --example nibble_rows_bench
 
 use horizon_client_render::chunk::{FullLight, Light, NibbleRows};
-use horizon_simd::{Isa, light as simd_light};
+use horizon_simd::{Isa, nibble as simd_light};
 use std::{hint::black_box, time::Instant};
 
 const W: usize = 48;
@@ -104,8 +104,14 @@ fn baseline_strided_pack_light(buf: &[u8], base: usize) -> Light {
     let first = data[0];
     let pattern = u64::from_ne_bytes([first; 8]);
     let mut diff = 0u64;
-    for w in data.as_chunks::<8>().0 {
-        diff |= u64::from_ne_bytes(*w) ^ pattern;
+    // `Light::classify`'s 64-byte groups, stopping once both channels vary.
+    for line in data.as_chunks::<8>().0.as_chunks::<8>().0 {
+        for w in line {
+            diff |= u64::from_ne_bytes(*w) ^ pattern;
+        }
+        if (diff & 0xF0F0_F0F0_F0F0_F0F0) != 0 && (diff & 0x0F0F_0F0F_0F0F_0F0F) != 0 {
+            break;
+        }
     }
     let sky_varies = (diff & 0xF0F0_F0F0_F0F0_F0F0) != 0;
     let blk_varies = (diff & 0x0F0F_0F0F_0F0F_0F0F) != 0;

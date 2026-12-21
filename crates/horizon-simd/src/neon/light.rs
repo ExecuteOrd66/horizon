@@ -1,415 +1,449 @@
-//! ARM64 NEON backend (little-endian, 2× unrolled for Cortex-A53/A55) for [`crate::light`].
+//! ARM64 NEON lighting SIMD kernels (little-endian).
 //!
-//! Inherits `#![allow(unsafe_code)]` from [`crate::neon`] and exposes safe `pub(crate)` entry
-//! points gated by [`NeonToken`].
+//! Inherits `#![allow(unsafe_code)]` from parent `neon` module.
 
 use core::arch::aarch64::*;
 
 use crate::NeonToken;
-use crate::light::SectionLightKind;
+use crate::light::{
+    ChunkOrigin, SECTION_ALL_SKY_TRANSPARENT, SECTION_ANY_SHAPED, SectionOrigin, SkyScanRegion,
+    SkyTables, assert_chunk_layer_bounds, assert_section_bounds, assert_sky_scan_bounds,
+    eval_shaped_mask, initial_prev_shaped, or_byte_slice_scalar, record_stopped_lanes,
+};
 
 #[inline]
-pub(crate) fn pack_nibbles(
+pub(crate) fn or_byte_slice_neon(_tok: NeonToken, dst: &mut [u8], mask: u8) {
+    // SAFETY: `NeonToken` proves NEON support.
+    unsafe { or_byte_slice_neon_inner(dst, mask) }
+}
+
+#[inline]
+pub(crate) fn or_chunk_layers_16x16_neon(
     _tok: NeonToken,
-    light: &[u8; 4096],
-    high: bool,
-    rows_out: &mut [u64; 256],
+    dst: &mut [u8],
+    origin: ChunkOrigin,
+    y_range: core::ops::Range<usize>,
+    mask: u8,
 ) {
-    // SAFETY: `NeonToken` proves NEON support; fixed-size arrays guarantee exact lengths.
-    unsafe {
-        if high {
-            pack_nibbles_from_u8_rows_neon::<true>(light, rows_out);
-        } else {
-            pack_nibbles_from_u8_rows_neon::<false>(light, rows_out);
-        }
+    if y_range.start >= y_range.end {
+        return;
     }
+    assert_chunk_layer_bounds(dst.len(), origin, &y_range);
+    // SAFETY: `NeonToken` proves NEON support and checked bounds are asserted above.
+    unsafe { or_chunk_layers_16x16_neon_inner(dst, origin, y_range, mask) }
 }
 
 #[inline]
-pub(crate) fn pack_both(
+pub(crate) fn scatter_narrow_section_u32_to_u16_neon(
     _tok: NeonToken,
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    // SAFETY: `NeonToken` proves NEON support; fixed-size arrays guarantee exact lengths.
-    unsafe {
-        pack_both_nibbles_from_u8_rows_neon(light, sky_out, block_out);
-    }
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    assert_section_bounds(states.len(), origin);
+    // SAFETY: `NeonToken` proves NEON support and checked bounds are asserted above.
+    unsafe { scatter_narrow_section_u32_to_u16_neon_inner(src, states, origin, emit_masks) }
 }
 
 #[inline]
-pub(crate) fn classify_and_pack(
+pub(crate) fn scan_sky_chunk_16x16_neon(
     _tok: NeonToken,
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    // SAFETY: `NeonToken` proves NEON support; caller validated `1 <= valid_y <= 16` and `max_end`.
-    unsafe {
-        classify_and_pack_strided_section_neon(
-            light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
-        )
-    }
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
+) -> usize {
+    assert!(region.start_y > 0);
+    assert_sky_scan_bounds(states.len(), light.len(), lowest.len(), region);
+    // SAFETY: `NeonToken` proves NEON support and checked bounds are asserted above.
+    unsafe { scan_sky_chunk_16x16_neon_inner(states, light, lowest, region, tables) }
 }
 
-#[inline]
-pub(crate) fn unpack_rows(
-    _tok: NeonToken,
-    rows: &[u64],
-    out: &mut [u8],
-    high: bool,
-    rest: u8,
-    or: bool,
-) {
-    // SAFETY: `NeonToken` proves NEON support; caller asserted `rows.len() >= out.len().div_ceil(16)`.
-    unsafe {
-        dispatch_unpack_neon(rows, out, high, rest, or);
-    }
-}
+// ============================================================================
+// ARM64 NEON Backend (Little-Endian)
+// ============================================================================
 
-#[inline]
-pub(crate) fn merge_bytes(_tok: NeonToken, sky: &[u8], block: &[u8], out: &mut [u8]) {
-    // SAFETY: `NeonToken` proves NEON support; caller asserted `out.len() == sky.len() * 2`.
-    unsafe {
-        merge_nibble_bytes_neon(sky, block, out);
-    }
-}
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+const BIT_MASK_16_NEON: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
-#[inline]
-pub(crate) fn merge_rows(_tok: NeonToken, sky: &[u64], block: &[u64], out: &mut [u8]) {
-    let full_rows = out.len() / 16;
-    assert!(sky.len() >= full_rows && block.len() >= full_rows);
-    // SAFETY: Little-endian `&[u64]` has the exact byte layout of `full_rows * 8` packed nibble
-    // bytes; `NeonToken` proves NEON support and bounds are asserted above.
-    unsafe {
-        let sb = core::slice::from_raw_parts(sky.as_ptr().cast::<u8>(), full_rows * 8);
-        let bb = core::slice::from_raw_parts(block.as_ptr().cast::<u8>(), full_rows * 8);
-        merge_nibble_bytes_neon(sb, bb, &mut out[..full_rows * 16]);
-    }
-}
-
-#[target_feature(enable = "neon")]
-unsafe fn pack_nibbles_from_u8_rows_neon<const HIGH: bool>(
-    light: &[u8; 4096],
-    rows_out: &mut [u64; 256],
-) {
-    // 2× unrolled (64B -> 32B = 4 rows per iter) to hide 3-cycle NEON latency on Cortex-A53/A55.
-    let src_chunks = light.as_chunks::<64>().0;
-    let dst_chunks = rows_out.as_chunks_mut::<4>().0;
-    for (src, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-        // SAFETY: `src` is `[u8; 64]` (four 16B loads) and `dst` is `[u64; 4]` (two 16B stores);
-        // `neon` is enabled and all loads/stores are unaligned.
-        unsafe {
-            let sp = src.as_ptr();
-            let dp = dst.as_mut_ptr().cast::<u8>();
-
-            let v0 = vld1q_u8(sp);
-            let v1 = vld1q_u8(sp.add(16));
-            let v2 = vld1q_u8(sp.add(32));
-            let v3 = vld1q_u8(sp.add(48));
-
-            let e0 = vuzp1q_u8(v0, v1);
-            let o0 = vuzp2q_u8(v0, v1);
-            let e1 = vuzp1q_u8(v2, v3);
-            let o1 = vuzp2q_u8(v2, v3);
-
-            let (p0, p1) = if HIGH {
-                (vsriq_n_u8::<4>(o0, e0), vsriq_n_u8::<4>(o1, e1))
-            } else {
-                (vsliq_n_u8::<4>(e0, o0), vsliq_n_u8::<4>(e1, o1))
-            };
-            vst1q_u8(dp, p0);
-            vst1q_u8(dp.add(16), p1);
-        }
-    }
-}
-
-#[target_feature(enable = "neon")]
-unsafe fn pack_both_nibbles_from_u8_rows_neon(
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    let src_chunks = light.as_chunks::<64>().0;
-    let sky_chunks = sky_out.as_chunks_mut::<4>().0;
-    let blk_chunks = block_out.as_chunks_mut::<4>().0;
-    for ((src, sky_dst), blk_dst) in src_chunks
-        .iter()
-        .zip(sky_chunks.iter_mut())
-        .zip(blk_chunks.iter_mut())
-    {
-        // SAFETY: `src` is `[u8; 64]` and each destination is `[u64; 4]`; `neon` is enabled and
-        // all loads/stores are unaligned.
-        unsafe {
-            let sp = src.as_ptr();
-            let skp = sky_dst.as_mut_ptr().cast::<u8>();
-            let blp = blk_dst.as_mut_ptr().cast::<u8>();
-
-            let v0 = vld1q_u8(sp);
-            let v1 = vld1q_u8(sp.add(16));
-            let v2 = vld1q_u8(sp.add(32));
-            let v3 = vld1q_u8(sp.add(48));
-
-            let e0 = vuzp1q_u8(v0, v1);
-            let o0 = vuzp2q_u8(v0, v1);
-            let e1 = vuzp1q_u8(v2, v3);
-            let o1 = vuzp2q_u8(v2, v3);
-
-            vst1q_u8(skp, vsriq_n_u8::<4>(o0, e0));
-            vst1q_u8(blp, vsliq_n_u8::<4>(e0, o0));
-            vst1q_u8(skp.add(16), vsriq_n_u8::<4>(o1, e1));
-            vst1q_u8(blp.add(16), vsliq_n_u8::<4>(e1, o1));
-        }
-    }
-}
-
-#[target_feature(enable = "neon")]
-unsafe fn classify_and_pack_strided_section_neon(
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    let first = light[base];
-    let first_v = vdupq_n_u8(first);
-    let mut diff_a = vdupq_n_u8(0);
-    let mut diff_b = vdupq_n_u8(0);
-
-    let src_base = light.as_ptr();
-    let sky_base = sky_out.as_mut_ptr().cast::<u8>();
-    let blk_base = block_out.as_mut_ptr().cast::<u8>();
-    let z2 = z_stride * 2;
-    let z3 = z_stride * 3;
-
-    for ly in 0..valid_y {
-        let y_off = base + ly * y_stride;
-        let row_base = ly << 4;
-        for lz in (0..16).step_by(4) {
-            let p0 = y_off + lz * z_stride;
-            let dst_off = (row_base + lz) * 8;
-            // SAFETY: Caller asserted `base + (valid_y - 1)*y_stride + 15*z_stride + 16 <= light.len()`,
-            // so all four 16B loads are in bounds; `dst_off + 32 <= 2048`; `neon` is enabled.
-            unsafe {
-                let v0 = vld1q_u8(src_base.add(p0));
-                let v1 = vld1q_u8(src_base.add(p0 + z_stride));
-                let v2 = vld1q_u8(src_base.add(p0 + z2));
-                let v3 = vld1q_u8(src_base.add(p0 + z3));
-
-                diff_a = vorrq_u8(
-                    diff_a,
-                    vorrq_u8(veorq_u8(v0, first_v), veorq_u8(v1, first_v)),
-                );
-                diff_b = vorrq_u8(
-                    diff_b,
-                    vorrq_u8(veorq_u8(v2, first_v), veorq_u8(v3, first_v)),
-                );
-
-                let e0 = vuzp1q_u8(v0, v1);
-                let o0 = vuzp2q_u8(v0, v1);
-                let e1 = vuzp1q_u8(v2, v3);
-                let o1 = vuzp2q_u8(v2, v3);
-
-                vst1q_u8(sky_base.add(dst_off), vsriq_n_u8::<4>(o0, e0));
-                vst1q_u8(blk_base.add(dst_off), vsliq_n_u8::<4>(e0, o0));
-                vst1q_u8(sky_base.add(dst_off + 16), vsriq_n_u8::<4>(o1, e1));
-                vst1q_u8(blk_base.add(dst_off + 16), vsliq_n_u8::<4>(e1, o1));
-            }
-        }
-    }
-
-    let diff = vorrq_u8(diff_a, diff_b);
-    let d64 = vorr_u8(vget_low_u8(diff), vget_high_u8(diff));
-    let w = vget_lane_u64::<0>(vreinterpret_u64_u8(d64));
-    let d32 = (w | (w >> 32)) as u32;
-    let d16 = (d32 | (d32 >> 16)) as u16;
-    let mut diff_byte = (d16 | (d16 >> 8)) as u8;
-
-    if valid_y < 16 {
-        diff_byte |= fill_byte ^ first;
-        let fill_start = valid_y << 4;
-        sky_out[fill_start..].fill(crate::light::spread_nibble(fill_byte >> 4));
-        block_out[fill_start..].fill(crate::light::spread_nibble(fill_byte & 0x0F));
-    }
-
-    SectionLightKind {
-        first,
-        sky_varies: (diff_byte & 0xF0) != 0,
-        block_varies: (diff_byte & 0x0F) != 0,
-    }
-}
-
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline(always)]
-unsafe fn dispatch_unpack_neon(rows: &[u64], out: &mut [u8], high: bool, rest: u8, or: bool) {
-    // SAFETY: Caller verified `NeonToken` and slice bounds.
+unsafe fn movemask_u8_neon(mask_u8: uint8x16_t, bit_mask: uint8x16_t) -> u16 {
+    // SAFETY: Caller has NEON enabled.
     unsafe {
-        match (high, or) {
-            (true, false) => unpack_nibble_rows_to_u8_neon::<true, false>(rows, out, rest),
-            (true, true) => unpack_nibble_rows_to_u8_neon::<true, true>(rows, out, rest),
-            (false, false) => unpack_nibble_rows_to_u8_neon::<false, false>(rows, out, rest),
-            (false, true) => unpack_nibble_rows_to_u8_neon::<false, true>(rows, out, rest),
-        }
+        let bits = vandq_u8(mask_u8, bit_mask);
+        let lo = u16::from(vaddv_u8(vget_low_u8(bits)));
+        let hi = u16::from(vaddv_u8(vget_high_u8(bits)));
+        lo | (hi << 8)
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn expand_u16_mask_neon(bits: u16, bit_mask: uint8x16_t) -> uint8x16_t {
+    // SAFETY: Caller has NEON enabled.
+    unsafe {
+        let bytes = vcombine_u8(vdup_n_u8(bits as u8), vdup_n_u8((bits >> 8) as u8));
+        vtstq_u8(bytes, bit_mask)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
-unsafe fn unpack_nibble_rows_to_u8_neon<const HIGH: bool, const OR: bool>(
-    rows: &[u64],
-    out: &mut [u8],
-    rest: u8,
-) {
-    let mask_0f = vdupq_n_u8(0x0F);
-    let mask_f0 = vdupq_n_u8(0xF0);
-    let v_rest = vdupq_n_u8(rest);
-
-    // 2× unrolled (4 rows = 32B -> 64B per iter) for Cortex-A53/A55.
-    let (out_chunks4, rem) = out.as_chunks_mut::<64>();
-    let n4 = out_chunks4.len();
-    assert!(rows.len() >= n4 * 4);
-    let row_quads = rows[..n4 * 4].as_chunks::<4>().0;
-
-    for (r_quad, o_chunk) in row_quads.iter().zip(out_chunks4.iter_mut()) {
-        // SAFETY: `r_quad` is `[u64; 4]` (32 readable bytes) and `o_chunk` is `[u8; 64]`; `neon`
-        // is enabled and all loads/stores are unaligned.
+unsafe fn or_byte_slice_neon_inner(dst: &mut [u8], mask: u8) {
+    let vmask = vdupq_n_u8(mask);
+    let (chunks32, rem) = dst.as_chunks_mut::<32>();
+    for chunk in chunks32 {
+        // SAFETY: `chunk` is `[u8; 32]` (32 writable bytes); unaligned NEON loads/stores.
         unsafe {
-            let sp = r_quad.as_ptr().cast::<u8>();
-            let dp = o_chunk.as_mut_ptr();
-            let raw0 = vld1q_u8(sp);
-            let raw1 = vld1q_u8(sp.add(16));
-
-            let (lo0, hi0, lo1, hi1) = if HIGH {
-                (
-                    vshlq_n_u8::<4>(raw0),
-                    vandq_u8(raw0, mask_f0),
-                    vshlq_n_u8::<4>(raw1),
-                    vandq_u8(raw1, mask_f0),
-                )
-            } else {
-                (
-                    vandq_u8(raw0, mask_0f),
-                    vshrq_n_u8::<4>(raw0),
-                    vandq_u8(raw1, mask_0f),
-                    vshrq_n_u8::<4>(raw1),
-                )
-            };
-
-            let mut b0 = vorrq_u8(vzip1q_u8(lo0, hi0), v_rest);
-            let mut b1 = vorrq_u8(vzip2q_u8(lo0, hi0), v_rest);
-            let mut b2 = vorrq_u8(vzip1q_u8(lo1, hi1), v_rest);
-            let mut b3 = vorrq_u8(vzip2q_u8(lo1, hi1), v_rest);
-            if OR {
-                b0 = vorrq_u8(b0, vld1q_u8(dp));
-                b1 = vorrq_u8(b1, vld1q_u8(dp.add(16)));
-                b2 = vorrq_u8(b2, vld1q_u8(dp.add(32)));
-                b3 = vorrq_u8(b3, vld1q_u8(dp.add(48)));
-            }
-            vst1q_u8(dp, b0);
-            vst1q_u8(dp.add(16), b1);
-            vst1q_u8(dp.add(32), b2);
-            vst1q_u8(dp.add(48), b3);
+            let ptr = chunk.as_mut_ptr();
+            let a = vld1q_u8(ptr);
+            let b = vld1q_u8(ptr.add(16));
+            vst1q_u8(ptr, vorrq_u8(a, vmask));
+            vst1q_u8(ptr.add(16), vorrq_u8(b, vmask));
         }
     }
-
-    let mut row_idx = n4 * 4;
-    let (rem_rows, tail) = rem.as_chunks_mut::<16>();
-    assert!(rows.len() >= row_idx + rem_rows.len());
-    for o_row in rem_rows {
-        // SAFETY: `rows[row_idx]` provides 8 readable bytes (`vld1_u8`) and `o_row` is `[u8; 16]`;
-        // `neon` is enabled.
+    let (chunks16, tail) = rem.as_chunks_mut::<16>();
+    for chunk in chunks16 {
+        // SAFETY: `chunk` is `[u8; 16]` (16 writable bytes); unaligned NEON load/store.
         unsafe {
-            let raw8 = vld1_u8(rows.as_ptr().add(row_idx).cast());
-            let raw = vcombine_u8(raw8, raw8);
-            let (lo, hi) = if HIGH {
-                (vshlq_n_u8::<4>(raw), vandq_u8(raw, mask_f0))
-            } else {
-                (vandq_u8(raw, mask_0f), vshrq_n_u8::<4>(raw))
-            };
-            let mut b0 = vorrq_u8(vzip1q_u8(lo, hi), v_rest);
-            let dp = o_row.as_mut_ptr();
-            if OR {
-                b0 = vorrq_u8(b0, vld1q_u8(dp));
-            }
-            vst1q_u8(dp, b0);
+            let ptr = chunk.as_mut_ptr();
+            vst1q_u8(ptr, vorrq_u8(vld1q_u8(ptr), vmask));
         }
-        row_idx += 1;
     }
-
     if !tail.is_empty() {
-        crate::light::unpack_nibble_rows_to_u8_scalar(
-            &rows[row_idx..],
-            tail,
-            if HIGH { 4 } else { 0 },
-            rest,
-            OR,
-        );
+        or_byte_slice_scalar(tail, mask);
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
-unsafe fn merge_nibble_bytes_neon(sky: &[u8], block: &[u8], out: &mut [u8]) {
-    // 2× unrolled (32B sky + 32B block -> 64B out) for Cortex-A53/A55.
-    let (sky_chunks, sky_rem) = sky.as_chunks::<32>();
-    let n32 = sky_chunks.len();
-    assert!(block.len() >= n32 * 32 && out.len() >= n32 * 64);
-    let blk_chunks = block[..n32 * 32].as_chunks::<32>().0;
-    let (out_chunks, out_rem) = out.as_chunks_mut::<64>();
+unsafe fn or_chunk_layers_16x16_neon_inner(
+    dst: &mut [u8],
+    origin: ChunkOrigin,
+    y_range: core::ops::Range<usize>,
+    mask: u8,
+) {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = origin;
+    let (y_start, y_end) = (y_range.start, y_range.end);
+    let y_stride = region_w * region_w;
+    let vmask = vdupq_n_u8(mask);
+    let base_ptr = dst.as_mut_ptr();
 
-    for ((sc, bc), oc) in sky_chunks
-        .iter()
-        .zip(blk_chunks.iter())
-        .zip(out_chunks.iter_mut())
-    {
-        // SAFETY: `sc` and `bc` are `[u8; 32]` and `oc` is `[u8; 64]`; `neon` is enabled and all
-        // loads/stores are unaligned.
-        unsafe {
-            let sp = sc.as_ptr();
-            let bp = bc.as_ptr();
-            let dp = oc.as_mut_ptr();
+    for y in y_start..y_end {
+        let mut p = y * y_stride + z_base * region_w + x_base;
+        for _ in 0..16 {
+            // SAFETY: Caller asserted `dst` covers `(y_end - 1, z_base + 15, x_base + 16)`.
+            unsafe {
+                let ptr = base_ptr.add(p);
+                vst1q_u8(ptr, vorrq_u8(vld1q_u8(ptr), vmask));
+            }
+            p += region_w;
+        }
+    }
+}
 
-            let s0 = vld1q_u8(sp);
-            let b0 = vld1q_u8(bp);
-            let s1 = vld1q_u8(sp.add(16));
-            let b1 = vld1q_u8(bp.add(16));
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn scatter_narrow_section_u32_to_u16_neon_inner(
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    let SectionOrigin {
+        region_w,
+        x_base,
+        y_base,
+        z_base,
+    } = origin;
+    let y_stride = region_w * region_w;
+    let src_ptr = src.as_ptr();
+    let dst_base = states.as_mut_ptr();
+    let all_ones_u16 = vdupq_n_u16(0xFFFF);
+    // SAFETY: `BIT_MASK_16_NEON` is 16 readable bytes and `neon` is enabled.
+    let bit_mask = unsafe { vld1q_u8(BIT_MASK_16_NEON.as_ptr()) };
+    let mut any_emit = false;
 
-            let even0 = vsliq_n_u8::<4>(b0, s0);
-            let odd0 = vsriq_n_u8::<4>(s0, b0);
-            let even1 = vsliq_n_u8::<4>(b1, s1);
-            let odd1 = vsriq_n_u8::<4>(s1, b1);
+    for ly in 0..16 {
+        let mut p = (y_base + ly) * y_stride + z_base * region_w + x_base;
+        let row_base = ly << 4;
+        for lz in 0..16 {
+            let row_idx = row_base | lz;
+            // SAFETY: `row_idx < 256`, so `row_idx * 16 + 16 <= 4096`; caller asserted `states`
+            // covers `(y_base + 15, z_base + 15, x_base + 16)`.
+            unsafe {
+                let rptr = src_ptr.add(row_idx << 4);
+                let v0 = vld1q_u32(rptr);
+                let v1 = vld1q_u32(rptr.add(4));
+                let v2 = vld1q_u32(rptr.add(8));
+                let v3 = vld1q_u32(rptr.add(12));
 
-            vst1q_u8(dp, vzip1q_u8(even0, odd0));
-            vst1q_u8(dp.add(16), vzip2q_u8(even0, odd0));
-            vst1q_u8(dp.add(32), vzip1q_u8(even1, odd1));
-            vst1q_u8(dp.add(48), vzip2q_u8(even1, odd1));
+                let dptr = dst_base.add(p);
+                vst1q_u16(dptr, vcombine_u16(vmovn_u32(v0), vmovn_u32(v1)));
+                vst1q_u16(dptr.add(8), vcombine_u16(vmovn_u32(v2), vmovn_u32(v3)));
+
+                let h01 = vcombine_u16(vshrn_n_u32::<16>(v0), vshrn_n_u32::<16>(v1));
+                let h23 = vcombine_u16(vshrn_n_u32::<16>(v2), vshrn_n_u32::<16>(v3));
+                if vmaxvq_u16(vorrq_u16(h01, h23)) == 0 {
+                    emit_masks[row_idx] = 0;
+                } else {
+                    let m01 = vtstq_u16(h01, all_ones_u16);
+                    let m23 = vtstq_u16(h23, all_ones_u16);
+                    let m_u8 = vcombine_u8(vmovn_u16(m01), vmovn_u16(m23));
+                    emit_masks[row_idx] = movemask_u8_neon(m_u8, bit_mask);
+                    any_emit = true;
+                }
+            }
+            p += region_w;
+        }
+    }
+    any_emit
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn scan_sky_chunk_16x16_neon_inner(
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
+) -> usize {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = region.origin;
+    let start_y = region.start_y;
+    let section_flags = region.section_flags;
+    let y_stride = region_w * region_w;
+    let states_ptr = states.as_ptr();
+    let light_ptr = light.as_mut_ptr();
+    let init_prev_shaped = initial_prev_shaped(start_y, section_flags);
+
+    let mask_000f = vdupq_n_u16(0x000F);
+    let mask_fff0 = vdupq_n_u16(0xFFF0);
+    let sky_f0 = vdupq_n_u8(0xF0);
+    // SAFETY: `BIT_MASK_16_NEON` is 16 readable bytes and `neon` is enabled.
+    let bit_mask = unsafe { vld1q_u8(BIT_MASK_16_NEON.as_ptr()) };
+
+    let mut max_lowest = 0usize;
+
+    for lz in 0..16 {
+        let z = z_base + lz;
+        let col_base = z * region_w + x_base;
+        let lowest_row = &mut lowest[col_base..col_base + 16];
+        lowest_row.fill(0);
+
+        let mut active_bits: u16 = 0xFFFF;
+        let mut active_u8 = vdupq_n_u8(0xFF);
+        let mut sky_vec = sky_f0;
+        let mut y = start_y;
+        let mut p = start_y * y_stride + col_base;
+        let mut prev_shaped = init_prev_shaped;
+
+        while y > 0 && active_bits != 0 {
+            let si = (y - 1) >> 4;
+            let y_end = si << 4;
+            let flags = section_flags[si];
+
+            if (flags & SECTION_ALL_SKY_TRANSPARENT) != 0 {
+                if prev_shaped {
+                    let next_p = p - y_stride;
+                    // SAFETY: `p + 16 <= states.len()` and `next_p + 16 <= light.len()`.
+                    unsafe {
+                        let t0 = vld1q_u16(states_ptr.add(p));
+                        let t1 = vld1q_u16(states_ptr.add(p + 8));
+                        let sh0 = vtstq_u16(t0, mask_fff0);
+                        let sh1 = vtstq_u16(t1, mask_fff0);
+                        let shaped_u8 =
+                            vandq_u8(active_u8, vcombine_u8(vmovn_u16(sh0), vmovn_u16(sh1)));
+                        if vmaxvq_u8(shaped_u8) != 0 {
+                            let shaped_mask = movemask_u8_neon(shaped_u8, bit_mask);
+                            let stopped = eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            );
+                            if stopped != 0 {
+                                record_stopped_lanes(lowest_row, stopped, y);
+                                max_lowest = max_lowest.max(y);
+                                active_bits &= !stopped;
+                                if active_bits == 0 {
+                                    break;
+                                }
+                                active_u8 = expand_u16_mask_neon(active_bits, bit_mask);
+                                sky_vec = vandq_u8(active_u8, sky_f0);
+                            }
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        vst1q_u8(lp, vorrq_u8(vld1q_u8(lp), sky_vec));
+                    }
+                }
+                while y > y_end {
+                    y -= 1;
+                    p -= y_stride;
+                    // SAFETY: `p + 16 <= light.len()` by entry assertions.
+                    unsafe {
+                        let lp = light_ptr.add(p);
+                        vst1q_u8(lp, vorrq_u8(vld1q_u8(lp), sky_vec));
+                    }
+                }
+                prev_shaped = false;
+            } else if (flags & SECTION_ANY_SHAPED) == 0 {
+                if prev_shaped {
+                    let next_p = p - y_stride;
+                    // SAFETY: `p + 16` and `next_p + 16` are within `states` and `light`.
+                    unsafe {
+                        let t0 = vld1q_u16(states_ptr.add(p));
+                        let t1 = vld1q_u16(states_ptr.add(p + 8));
+                        let b0 = vld1q_u16(states_ptr.add(next_p));
+                        let b1 = vld1q_u16(states_ptr.add(next_p + 8));
+                        let d0 = vtstq_u16(b0, mask_000f);
+                        let d1 = vtstq_u16(b1, mask_000f);
+                        let damp_u8 = vcombine_u8(vmovn_u16(d0), vmovn_u16(d1));
+                        let damp_stopped_u8 = vandq_u8(active_u8, damp_u8);
+                        let mut stopped = if vmaxvq_u8(damp_stopped_u8) != 0 {
+                            movemask_u8_neon(damp_stopped_u8, bit_mask)
+                        } else {
+                            0
+                        };
+
+                        let surv_u8 = vbicq_u8(active_u8, damp_u8);
+                        let sh0 = vtstq_u16(vorrq_u16(t0, b0), mask_fff0);
+                        let sh1 = vtstq_u16(vorrq_u16(t1, b1), mask_fff0);
+                        let shaped_u8 =
+                            vandq_u8(surv_u8, vcombine_u8(vmovn_u16(sh0), vmovn_u16(sh1)));
+                        if vmaxvq_u8(shaped_u8) != 0 {
+                            let shaped_mask = movemask_u8_neon(shaped_u8, bit_mask);
+                            stopped |= eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            );
+                        }
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            active_u8 = expand_u16_mask_neon(active_bits, bit_mask);
+                            sky_vec = vandq_u8(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        vst1q_u8(lp, vorrq_u8(vld1q_u8(lp), sky_vec));
+                    }
+                }
+                while y > y_end {
+                    let next_p = p - y_stride;
+                    // SAFETY: `next_p + 16 <= states.len()` and `light.len()`.
+                    unsafe {
+                        let b0 = vld1q_u16(states_ptr.add(next_p));
+                        let b1 = vld1q_u16(states_ptr.add(next_p + 8));
+                        let d0 = vtstq_u16(b0, mask_000f);
+                        let d1 = vtstq_u16(b1, mask_000f);
+                        let damp_u8 = vcombine_u8(vmovn_u16(d0), vmovn_u16(d1));
+                        let stopped_u8 = vandq_u8(active_u8, damp_u8);
+                        if vmaxvq_u8(stopped_u8) != 0 {
+                            let stopped = movemask_u8_neon(stopped_u8, bit_mask);
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            active_u8 = vbicq_u8(active_u8, stopped_u8);
+                            sky_vec = vandq_u8(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        let lp = light_ptr.add(p);
+                        vst1q_u8(lp, vorrq_u8(vld1q_u8(lp), sky_vec));
+                    }
+                }
+                prev_shaped = false;
+            } else {
+                // SAFETY: `p + 16 <= states.len()`.
+                let (mut t0, mut t1) = unsafe {
+                    (
+                        vld1q_u16(states_ptr.add(p)),
+                        vld1q_u16(states_ptr.add(p + 8)),
+                    )
+                };
+                while y > y_end {
+                    let next_p = p - y_stride;
+                    // SAFETY: `next_p + 16 <= states.len()` and `light.len()`.
+                    unsafe {
+                        let b0 = vld1q_u16(states_ptr.add(next_p));
+                        let b1 = vld1q_u16(states_ptr.add(next_p + 8));
+                        let d0 = vtstq_u16(b0, mask_000f);
+                        let d1 = vtstq_u16(b1, mask_000f);
+                        let damp_u8 = vcombine_u8(vmovn_u16(d0), vmovn_u16(d1));
+                        let damp_stopped_u8 = vandq_u8(active_u8, damp_u8);
+                        let damp_stopped = if vmaxvq_u8(damp_stopped_u8) != 0 {
+                            movemask_u8_neon(damp_stopped_u8, bit_mask)
+                        } else {
+                            0
+                        };
+
+                        let surv_u8 = vbicq_u8(active_u8, damp_u8);
+                        let sh0 = vtstq_u16(vorrq_u16(t0, b0), mask_fff0);
+                        let sh1 = vtstq_u16(vorrq_u16(t1, b1), mask_fff0);
+                        let shaped_u8 =
+                            vandq_u8(surv_u8, vcombine_u8(vmovn_u16(sh0), vmovn_u16(sh1)));
+                        let shape_stopped = if vmaxvq_u8(shaped_u8) != 0 {
+                            let shaped_mask = movemask_u8_neon(shaped_u8, bit_mask);
+                            eval_shaped_mask(
+                                shaped_mask,
+                                &states[p..p + 16],
+                                &states[next_p..next_p + 16],
+                                tables,
+                            )
+                        } else {
+                            0
+                        };
+                        let stopped = damp_stopped | shape_stopped;
+                        if stopped != 0 {
+                            record_stopped_lanes(lowest_row, stopped, y);
+                            max_lowest = max_lowest.max(y);
+                            active_bits &= !stopped;
+                            if active_bits == 0 {
+                                break;
+                            }
+                            if shape_stopped != 0 {
+                                active_u8 = expand_u16_mask_neon(active_bits, bit_mask);
+                            } else {
+                                active_u8 = surv_u8;
+                            }
+                            sky_vec = vandq_u8(active_u8, sky_f0);
+                        }
+                        y -= 1;
+                        p = next_p;
+                        t0 = b0;
+                        t1 = b1;
+                        let lp = light_ptr.add(p);
+                        vst1q_u8(lp, vorrq_u8(vld1q_u8(lp), sky_vec));
+                    }
+                }
+                prev_shaped = true;
+            }
         }
     }
 
-    let blk_rem = &block[n32 * 32..];
-    let (s8, s_tail) = sky_rem.as_chunks::<8>();
-    let (b8, b_tail) = blk_rem.as_chunks::<8>();
-    let (o16, o_tail) = out_rem.as_chunks_mut::<16>();
-    for ((sc, bc), oc) in s8.iter().zip(b8.iter()).zip(o16.iter_mut()) {
-        // SAFETY: `sc` and `bc` are `[u8; 8]` (`vld1_u8`) and `oc` is `[u8; 16]`; `neon` is
-        // enabled.
-        unsafe {
-            let s = vld1_u8(sc.as_ptr());
-            let b = vld1_u8(bc.as_ptr());
-            let even = vsli_n_u8::<4>(b, s);
-            let odd = vsri_n_u8::<4>(s, b);
-            let e = vcombine_u8(even, even);
-            let o = vcombine_u8(odd, odd);
-            vst1q_u8(oc.as_mut_ptr(), vzip1q_u8(e, o));
-        }
-    }
-    if !s_tail.is_empty() {
-        crate::light::merge_nibble_bytes_scalar(s_tail, b_tail, o_tail);
-    }
+    max_lowest
 }

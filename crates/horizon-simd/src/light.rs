@@ -1,32 +1,16 @@
-//! Portable SIMD and SWAR kernels for 4-bit light nibble row packing, unpacking, strided section
-//! classification, and `DataLayer` merging.
+//! SIMD lighting primitives for sky visibility scanning, bulk byte-mask fills, and
+//! emitting-section narrowing (`u32 -> u16` with high-16-bit row bitmasks).
 //!
-//! # Architecture & Safety Invariants
-//! - **Zero `unsafe` in this module (`#![forbid(unsafe_code)]`):** All hardware intrinsics live in
-//!   architecture-specific submodules (`x86::light`, `neon::light`, `wasm::light`) gated by sealed
-//!   capability tokens ([`crate::Avx2Token`], [`crate::Sse41Token`], [`crate::Sse2Token`],
-//!   [`crate::NeonToken`], [`crate::Wasm128Token`]).
-//! - **Outer-boundary dispatch:** Every entry point dispatches once per section or bulk run — never
-//!   per block or per inner-loop row. Single-row callers in engine crates should use
-//!   [`crate::swar::Swar4x16::unpack_into_16`] / [`crate::swar::Swar4x16::merge_into_16`] inline
-//!   to avoid runtime dispatch per row altogether.
-//! - **Idiomatic SWAR scalar reference:** The `Scalar` backend uses branchless 64-bit SWAR
-//!   shift/mask/OR trees (`Swar4x16` / `Swar8x8`, zero division, zero `popcnt`/`lzcnt`), providing
-//!   both a fast portable baseline and a clean reference for cross-ISA parity tests.
-//! - **Explicit hardware shuffle/pack SIMD:**
-//!   - **AVX2 / AVX-512F:** 256-bit `vpmaddubsw` + `vpackuswb` + `vpermq` (4 rows = 64B/iter for
-//!     packing) and 256-bit `vpunpcklbw`/`vpunpckhbw` (4 rows = 64B/iter for unpacking/merging).
-//!     Short `unpack_nibble_rows_to_u8` spans (`< 4` rows, 16..63 bytes) route to 128-bit SSE2 to
-//!     skip the 256-bit loop setup and `vzeroupper` transitions.
-//!   - **SSE4.1:** 128-bit `pmaddubsw` + `packuswb` (2 rows = 32B/iter) and `punpcklbw`/`punpckhbw`.
-//!   - **SSE2:** 128-bit shift/mask/OR + `packuswb` (2 rows = 32B/iter) and `punpcklbw`/`punpckhbw`.
-//!   - **ARM64 NEON (little-endian):** 2× unrolled `vuzp1q`/`vuzp2q` + `vsriq_n_u8`/`vsliq_n_u8`
-//!     (no nibble masks needed) and 2× unrolled `vzip1q`/`vzip2q`, hiding 3-cycle NEON latency on
-//!     in-order Cortex-A53/A55 cores.
-//!   - **WASM SIMD128:** `u8x16_shuffle` deinterleave/interleave over 2 rows per iteration.
-//! - **Shift generality:** `shift ∈ {0, 4}` (block and sky light nibbles) take the specialized
-//!   SIMD paths; other shifts `< 8` fall back to the scalar reference for bit-exact generality.
-#![forbid(unsafe_code)]
+//! Every entry point dispatches **once per chunk or section** (never per row) across all 7
+//! backends (`Scalar`, `Sse2`, `Sse41`, `Avx2`, `Avx512F`, `Neon`, `Wasm128`). This module itself
+//! contains zero `unsafe` code; hardware kernels live in the architecture backend modules
+//! (`x86::light`, `neon::light`, `wasm::light`) behind sealed capability tokens.
+//!
+//! # Baseline ISA Safety
+//! Zero `popcnt` or `lzcnt` instructions are emitted on x86-64; sparse bitmask scans use
+//! `trailing_zeros()` (`rep bsf`, safe on every x86-64 CPU).
+
+use core::ops::Range;
 
 use crate::Isa;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -37,139 +21,71 @@ use crate::NeonToken;
     target_endian = "little"
 ))]
 use crate::Wasm128Token;
-use crate::swar::{Swar4x16, Swar8x8};
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
     target_endian = "little"
 ))]
 use crate::{Avx2Token, Avx512FToken, Sse2Token, Sse41Token};
 
-/// Classification summary produced by [`classify_and_pack_strided_section`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SectionLightKind {
-    /// Packed light byte at block `(0, 0, 0)` of the section.
-    pub first: u8,
-    /// Whether any block in the section has a high (sky) nibble differing from `first >> 4`.
-    pub sky_varies: bool,
-    /// Whether any block in the section has a low (block) nibble differing from `first & 15`.
-    pub block_varies: bool,
+/// Per-section flag: every cell in the section has `states[i] == 0`
+/// (`dampening == 0 && shape_type == 0`), so sky passes through without loading `states`.
+pub const SECTION_ALL_SKY_TRANSPARENT: u8 = 1 << 0;
+
+/// Per-section flag: at least one cell in the section has `(states[i] & 0xFFF0) != 0`
+/// (`shape_type != 0`), so sky edges must check directional face-occlusion masks.
+pub const SECTION_ANY_SHAPED: u8 = 1 << 1;
+
+/// Horizontal origin of a 16×16 chunk column inside a `region_w × region_w` lighting grid.
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkOrigin {
+    pub region_w: usize,
+    pub x_base: usize,
+    pub z_base: usize,
 }
 
-#[inline(always)]
-pub(crate) const fn spread_nibble(v: u8) -> u64 {
-    Swar4x16::splat(v).to_raw()
+/// Origin of a 16×16×16 section inside a `region_w × region_w` lighting grid.
+#[derive(Clone, Copy, Debug)]
+pub struct SectionOrigin {
+    pub region_w: usize,
+    pub x_base: usize,
+    pub y_base: usize,
+    pub z_base: usize,
+}
+
+/// Chunk bounds and per-section sky-scan flags passed to [`scan_sky_chunk_16x16`].
+#[derive(Clone, Copy, Debug)]
+pub struct SkyScanRegion<'a> {
+    pub origin: ChunkOrigin,
+    pub start_y: usize,
+    pub section_flags: &'a [u8],
+}
+
+/// Directional face-occlusion lookup table passed to [`scan_sky_chunk_16x16`].
+#[derive(Clone, Copy, Debug)]
+pub struct SkyTables<'a> {
+    pub block_masks: &'a [u8],
+    pub types: usize,
+    pub down_bit: u8,
 }
 
 // ============================================================================
 // Public Entry Points
 // ============================================================================
 
-/// Packs one 4-bit nibble (`(light[i] >> shift) & 15`) from each byte of a 4,096-block light
-/// section into 256 little-endian `u64` rows (16 nibbles per row, low nibble first) using the
-/// cached runtime-detected ISA (honoring `HORIZON_SIMD`).
-///
-/// # Panics
-/// Panics if `shift >= 8`.
+/// Bitwise-ORs `mask` into every byte of `dst` (`b |= mask`) using the cached runtime-detected
+/// ISA (honoring `HORIZON_SIMD`).
 #[inline]
-pub fn pack_nibbles_from_u8_rows(light: &[u8; 4096], shift: u32, rows_out: &mut [u64; 256]) {
-    pack_nibbles_from_u8_rows_with_isa(light, shift, rows_out, Isa::detect());
+pub fn or_byte_slice(dst: &mut [u8], mask: u8) {
+    or_byte_slice_with_isa(dst, mask, Isa::detect());
 }
 
-/// Packs one 4-bit nibble (`(light[i] >> shift) & 15`) from each byte of `light` into 256 `u64`
-/// rows using the requested `isa`.
-///
-/// # Panics
-/// Panics if `shift >= 8`.
+/// Bitwise-ORs `mask` into every byte of `dst` using the requested `isa`.
 #[inline]
-pub fn pack_nibbles_from_u8_rows_with_isa(
-    light: &[u8; 4096],
-    shift: u32,
-    rows_out: &mut [u64; 256],
-    isa: Isa,
-) {
-    assert!(shift < 8, "pack_nibbles_from_u8_rows: shift ({shift}) >= 8");
-
-    #[cfg(all(
-        target_endian = "little",
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        )
-    ))]
-    if shift == 0 || shift == 4 {
-        let high = shift == 4;
-        match isa {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Isa::Avx512F if Avx512FToken::try_new().is_some() => {
-                if let Some(tok) = Avx2Token::try_new() {
-                    crate::x86::light::pack_nibbles_avx2(tok, light, high, rows_out);
-                    return;
-                }
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Isa::Avx2 => {
-                if let Some(tok) = Avx2Token::try_new() {
-                    crate::x86::light::pack_nibbles_avx2(tok, light, high, rows_out);
-                    return;
-                }
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Isa::Sse41 => {
-                if let Some(tok) = Sse41Token::try_new() {
-                    crate::x86::light::pack_nibbles_sse41(tok, light, high, rows_out);
-                    return;
-                }
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Isa::Sse2 => {
-                if let Some(tok) = Sse2Token::try_new() {
-                    crate::x86::light::pack_nibbles_sse2(tok, light, high, rows_out);
-                    return;
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            Isa::Neon => {
-                if let Some(tok) = NeonToken::try_new() {
-                    crate::neon::light::pack_nibbles(tok, light, high, rows_out);
-                    return;
-                }
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            Isa::Wasm128 => {
-                if let Some(tok) = Wasm128Token::try_new() {
-                    crate::wasm::light::pack_nibbles(tok, light, high, rows_out);
-                    return;
-                }
-            }
-            _ => {}
-        }
+pub fn or_byte_slice_with_isa(dst: &mut [u8], mask: u8, isa: Isa) {
+    if dst.is_empty() || mask == 0 {
+        return;
     }
 
-    let _ = isa;
-    pack_nibbles_from_u8_rows_scalar(light, shift, rows_out);
-}
-
-/// Fused single-pass packing of both high (`>> 4`, sky) and low (`& 15`, block) nibbles from a
-/// 4,096-block light section into two 256-row `u64` arrays using the cached runtime-detected ISA.
-#[inline]
-pub fn pack_both_nibbles_from_u8_rows(
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    pack_both_nibbles_from_u8_rows_with_isa(light, sky_out, block_out, Isa::detect());
-}
-
-/// Fused single-pass packing of both high (sky) and low (block) nibbles using the requested `isa`.
-#[inline]
-pub fn pack_both_nibbles_from_u8_rows_with_isa(
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-    isa: Isa,
-) {
     #[cfg(all(
         target_endian = "little",
         any(
@@ -181,134 +97,179 @@ pub fn pack_both_nibbles_from_u8_rows_with_isa(
     ))]
     match isa {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Isa::Avx512F if Avx512FToken::try_new().is_some() => {
-            if let Some(tok) = Avx2Token::try_new() {
-                crate::x86::light::pack_both_avx2(tok, light, sky_out, block_out);
+        Isa::Avx512F => {
+            if let Some(tok) = Avx512FToken::try_new() {
+                crate::x86::light::or_byte_slice_avx512f(tok, dst, mask);
                 return;
             }
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Isa::Avx2 => {
             if let Some(tok) = Avx2Token::try_new() {
-                crate::x86::light::pack_both_avx2(tok, light, sky_out, block_out);
+                crate::x86::light::or_byte_slice_avx2(tok, dst, mask);
                 return;
             }
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Isa::Sse41 => {
-            if let Some(tok) = Sse41Token::try_new() {
-                crate::x86::light::pack_both_sse41(tok, light, sky_out, block_out);
+            if Sse41Token::try_new().is_some()
+                && let Some(tok) = Sse2Token::try_new()
+            {
+                crate::x86::light::or_byte_slice_sse2(tok, dst, mask);
                 return;
             }
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Isa::Sse2 => {
             if let Some(tok) = Sse2Token::try_new() {
-                crate::x86::light::pack_both_sse2(tok, light, sky_out, block_out);
+                crate::x86::light::or_byte_slice_sse2(tok, dst, mask);
                 return;
             }
         }
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => {
             if let Some(tok) = NeonToken::try_new() {
-                crate::neon::light::pack_both(tok, light, sky_out, block_out);
+                crate::neon::light::or_byte_slice_neon(tok, dst, mask);
                 return;
             }
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         Isa::Wasm128 => {
             if let Some(tok) = Wasm128Token::try_new() {
-                crate::wasm::light::pack_both(tok, light, sky_out, block_out);
+                crate::wasm::light::or_byte_slice_wasm128(tok, dst, mask);
                 return;
             }
         }
         _ => {}
     }
 
+    #[cfg(not(all(
+        target_endian = "little",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    )))]
     let _ = isa;
-    pack_both_nibbles_from_u8_rows_scalar(light, sky_out, block_out);
+
+    or_byte_slice_scalar(dst, mask);
 }
 
-/// Classifies a 16×16×16 light section directly from a strided 3D light buffer and packs both
-/// high (sky) and low (block) nibbles into 256 `u64` rows in a single pass using the cached
-/// runtime-detected ISA.
-///
-/// Reads `valid_y` Y-layers (`0..=16`) starting at `light[base]`, advancing `y_stride` bytes per
-/// Y-layer and `z_stride` bytes per Z-row (each row is 16 contiguous bytes along X). Any remaining
-/// Y-layers `valid_y..16` are treated as filled with `fill_byte`.
+/// Bitwise-ORs `mask` into every 16×16 horizontal layer `y in y_range` of a chunk column
+/// located at `origin` inside a `region_w × region_w` lighting buffer, dispatching once per chunk.
 ///
 /// # Panics
-/// Panics if `valid_y > 16`, or if `valid_y > 0` and the furthest accessed row exceeds
-/// `light.len()`.
+/// Panics if `origin.x_base + 16 > origin.region_w`, `origin.z_base + 16 > origin.region_w`, or
+/// `dst` cannot cover `y_range`.
 #[inline]
-pub fn classify_and_pack_strided_section(
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    classify_and_pack_strided_section_with_isa(
-        light,
-        base,
-        y_stride,
-        z_stride,
-        valid_y,
-        fill_byte,
-        sky_out,
-        block_out,
-        Isa::detect(),
-    )
+pub fn or_chunk_layers_16x16(dst: &mut [u8], origin: ChunkOrigin, y_range: Range<usize>, mask: u8) {
+    or_chunk_layers_16x16_with_isa(dst, origin, y_range, mask, Isa::detect());
 }
 
-/// Classifies and packs a strided 16×16×16 light section using the requested `isa`.
+/// Explicit-ISA variant of [`or_chunk_layers_16x16`].
 ///
 /// # Panics
-/// Panics if `valid_y > 16`, or if `valid_y > 0` and the furthest accessed row exceeds
-/// `light.len()`.
+/// Panics if `origin.x_base + 16 > origin.region_w`, `origin.z_base + 16 > origin.region_w`, or
+/// `dst` cannot cover `y_range`.
 #[inline]
-pub fn classify_and_pack_strided_section_with_isa(
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
+pub fn or_chunk_layers_16x16_with_isa(
+    dst: &mut [u8],
+    origin: ChunkOrigin,
+    y_range: Range<usize>,
+    mask: u8,
     isa: Isa,
-) -> SectionLightKind {
-    assert!(
-        valid_y <= 16,
-        "classify_and_pack_strided_section: valid_y ({valid_y}) > 16"
-    );
-    if valid_y == 0 {
-        sky_out.fill(spread_nibble(fill_byte >> 4));
-        block_out.fill(spread_nibble(fill_byte & 0x0F));
-        return SectionLightKind {
-            first: fill_byte,
-            sky_varies: false,
-            block_varies: false,
-        };
+) {
+    if y_range.start >= y_range.end || mask == 0 {
+        return;
+    }
+    assert_chunk_layer_bounds(dst.len(), origin, &y_range);
+
+    #[cfg(all(
+        target_endian = "little",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))]
+    match isa {
+        // Each chunk row is 16 bytes wide (one 128-bit vector), so AVX-512F, AVX2, and SSE4.1
+        // deliberately reuse the 128-bit SSE2 load-or-store kernel.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Isa::Avx512F | Isa::Avx2 | Isa::Sse41 | Isa::Sse2 => {
+            if let Some(tok) = Sse2Token::try_new() {
+                crate::x86::light::or_chunk_layers_16x16_sse2(tok, dst, origin, y_range, mask);
+                return;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon => {
+            if let Some(tok) = NeonToken::try_new() {
+                crate::neon::light::or_chunk_layers_16x16_neon(tok, dst, origin, y_range, mask);
+                return;
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        Isa::Wasm128 => {
+            if let Some(tok) = Wasm128Token::try_new() {
+                crate::wasm::light::or_chunk_layers_16x16_wasm128(tok, dst, origin, y_range, mask);
+                return;
+            }
+        }
+        _ => {}
     }
 
-    let max_end = base
-        .checked_add(
-            (valid_y - 1)
-                .checked_mul(y_stride)
-                .expect("y_stride overflow"),
+    #[cfg(not(all(
+        target_endian = "little",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
         )
-        .and_then(|v| v.checked_add(15usize.checked_mul(z_stride)?))
-        .and_then(|v| v.checked_add(16))
-        .expect("classify_and_pack_strided_section: offset overflow");
-    assert!(
-        max_end <= light.len(),
-        "classify_and_pack_strided_section: max_end ({max_end}) > light.len() ({})",
-        light.len()
-    );
+    )))]
+    let _ = isa;
+
+    or_chunk_layers_16x16_scalar(dst, origin, y_range, mask);
+}
+
+/// Narrows a 4,096-element `u32` section staging buffer (`ly << 8 | lz << 4 | lx`) into the
+/// region's `states: &mut [u16]` (`states[p + x] = src[i] as u16`) and records in
+/// `emit_masks[ly << 4 | lz]` a 16-bit mask with bit `x` set iff `src[i] > 0xFFFF`.
+///
+/// Dispatched **once per emitting section**. Returns `true` if any cell in the section had
+/// non-zero high 16 bits.
+///
+/// # Panics
+/// Panics if `origin.x_base + 16 > origin.region_w`, `origin.z_base + 16 > origin.region_w`, or
+/// `states` cannot hold the section at `origin`.
+#[inline]
+pub fn scatter_narrow_section_u32_to_u16(
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    scatter_narrow_section_u32_to_u16_with_isa(src, states, origin, emit_masks, Isa::detect())
+}
+
+/// Explicit-ISA variant of [`scatter_narrow_section_u32_to_u16`].
+///
+/// # Panics
+/// Panics if `origin.x_base + 16 > origin.region_w`, `origin.z_base + 16 > origin.region_w`, or
+/// `states` cannot hold the section at `origin`.
+#[inline]
+pub fn scatter_narrow_section_u32_to_u16_with_isa(
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+    isa: Isa,
+) -> bool {
+    assert_section_bounds(states.len(), origin);
 
     #[cfg(all(
         target_endian = "little",
@@ -321,98 +282,57 @@ pub fn classify_and_pack_strided_section_with_isa(
     ))]
     match isa {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Isa::Avx512F if Avx512FToken::try_new().is_some() => {
-            if let Some(tok) = Avx2Token::try_new() {
-                return crate::x86::light::classify_and_pack_avx2(
-                    tok, light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
+        Isa::Avx512F => {
+            if let Some(tok) = Avx512FToken::try_new() {
+                return crate::x86::light::scatter_narrow_section_u32_to_u16_avx512f(
+                    tok, src, states, origin, emit_masks,
                 );
             }
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Isa::Avx2 => {
             if let Some(tok) = Avx2Token::try_new() {
-                return crate::x86::light::classify_and_pack_avx2(
-                    tok, light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
+                return crate::x86::light::scatter_narrow_section_u32_to_u16_avx2(
+                    tok, src, states, origin, emit_masks,
                 );
             }
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Isa::Sse41 => {
             if let Some(tok) = Sse41Token::try_new() {
-                return crate::x86::light::classify_and_pack_sse41(
-                    tok, light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
+                return crate::x86::light::scatter_narrow_section_u32_to_u16_sse41(
+                    tok, src, states, origin, emit_masks,
                 );
             }
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Isa::Sse2 => {
             if let Some(tok) = Sse2Token::try_new() {
-                return crate::x86::light::classify_and_pack_sse2(
-                    tok, light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
+                return crate::x86::light::scatter_narrow_section_u32_to_u16_sse2(
+                    tok, src, states, origin, emit_masks,
                 );
             }
         }
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => {
             if let Some(tok) = NeonToken::try_new() {
-                return crate::neon::light::classify_and_pack(
-                    tok, light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
+                return crate::neon::light::scatter_narrow_section_u32_to_u16_neon(
+                    tok, src, states, origin, emit_masks,
                 );
             }
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         Isa::Wasm128 => {
             if let Some(tok) = Wasm128Token::try_new() {
-                return crate::wasm::light::classify_and_pack(
-                    tok, light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
+                return crate::wasm::light::scatter_narrow_section_u32_to_u16_wasm128(
+                    tok, src, states, origin, emit_masks,
                 );
             }
         }
         _ => {}
     }
 
-    let _ = isa;
-    classify_and_pack_strided_section_scalar(
-        light, base, y_stride, z_stride, valid_y, fill_byte, sky_out, block_out,
-    )
-}
-
-/// Unpacks 4-bit nibble rows (16 nibbles per `u64`, low nibble first) into `out`:
-/// `v = (nibble << shift) | rest`, storing `v` when `!or` or `out[k] | v` when `or`, using the
-/// cached runtime-detected ISA.
-///
-/// # Panics
-/// Panics if `shift >= 8` or `rows.len() < out.len().div_ceil(16)`.
-#[inline]
-pub fn unpack_nibble_rows_to_u8(rows: &[u64], out: &mut [u8], shift: u32, rest: u8, or: bool) {
-    unpack_nibble_rows_to_u8_with_isa(rows, out, shift, rest, or, Isa::detect());
-}
-
-/// Unpacks 4-bit nibble rows into `out` using the requested `isa`.
-///
-/// # Panics
-/// Panics if `shift >= 8` or `rows.len() < out.len().div_ceil(16)`.
-#[inline]
-pub fn unpack_nibble_rows_to_u8_with_isa(
-    rows: &[u64],
-    out: &mut [u8],
-    shift: u32,
-    rest: u8,
-    or: bool,
-    isa: Isa,
-) {
-    assert!(shift < 8, "unpack_nibble_rows_to_u8: shift ({shift}) >= 8");
-    let needed = out.len().div_ceil(16);
-    assert!(
-        rows.len() >= needed,
-        "unpack_nibble_rows_to_u8: rows.len() ({}) < required ({needed})",
-        rows.len()
-    );
-    if out.is_empty() {
-        return;
-    }
-
-    #[cfg(all(
+    #[cfg(not(all(
         target_endian = "little",
         any(
             target_arch = "x86",
@@ -420,186 +340,76 @@ pub fn unpack_nibble_rows_to_u8_with_isa(
             target_arch = "aarch64",
             all(target_arch = "wasm32", target_feature = "simd128")
         )
-    ))]
-    if shift == 0 || shift == 4 {
-        let high = shift == 4;
-        match isa {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Isa::Avx512F if out.len() >= 64 && Avx512FToken::try_new().is_some() => {
-                if let Some(tok) = Avx2Token::try_new() {
-                    crate::x86::light::unpack_rows_avx2(tok, rows, out, high, rest, or);
-                    return;
-                }
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Isa::Avx2 if out.len() >= 64 => {
-                if let Some(tok) = Avx2Token::try_new() {
-                    crate::x86::light::unpack_rows_avx2(tok, rows, out, high, rest, or);
-                    return;
-                }
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Isa::Avx512F | Isa::Avx2 | Isa::Sse41 | Isa::Sse2 if out.len() >= 16 => {
-                if let Some(tok) = Sse2Token::try_new() {
-                    crate::x86::light::unpack_rows_sse2(tok, rows, out, high, rest, or);
-                    return;
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            Isa::Neon if out.len() >= 16 => {
-                if let Some(tok) = NeonToken::try_new() {
-                    crate::neon::light::unpack_rows(tok, rows, out, high, rest, or);
-                    return;
-                }
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            Isa::Wasm128 if out.len() >= 16 => {
-                if let Some(tok) = Wasm128Token::try_new() {
-                    crate::wasm::light::unpack_rows(tok, rows, out, high, rest, or);
-                    return;
-                }
-            }
-            _ => {}
-        }
-    }
-
+    )))]
     let _ = isa;
-    unpack_nibble_rows_to_u8_scalar(rows, out, shift, rest, or);
+
+    scatter_narrow_section_u32_to_u16_scalar(src, states, origin, emit_masks)
 }
 
-/// Merges two 2,048-byte `DataLayer` arrays (`sky` and `block`, low nibble first) into 4,096
-/// packed bytes `out[i] = (sky_nibble(i) << 4) | block_nibble(i)` using the cached
-/// runtime-detected ISA.
+/// 16-wide row-parallel downward sky visibility sweep for one 16×16 chunk column inside a
+/// `region_w × region_w` lighting region, dispatched **once per chunk**.
+///
+/// Sweeps each column `(x_base + lx, z_base + lz)` downward from `region.start_y` toward `0`,
+/// setting `light[p] |= 0xF0` on every cell reached by direct sky light below `region.start_y`,
+/// recording the lowest direct-sky `y` into `lowest[z * region_w + x]`, and returning the maximum
+/// `lowest` across all 256 columns.
+///
+/// An edge `(top -> bottom)` is occluded iff:
+/// `(bottom & 0xF) != 0 || ((top | bottom) >= 16 && (block_masks[(top >> 4) * types + (bottom >> 4)] & down_bit) != 0)`.
+///
+/// # Correctness
+/// `region.section_flags` must conservatively describe the cells in `states` for this chunk:
+/// - If `section_flags[si]` sets [`SECTION_ALL_SKY_TRANSPARENT`], every cell in section `si`
+///   must have `states[p] == 0` (`dampening == 0 && shape_type == 0`).
+/// - If `section_flags[si]` clears [`SECTION_ANY_SHAPED`], every cell in section `si` must have
+///   `(states[p] & 0xFFF0) == 0` (`shape_type == 0`).
+/// - Row `start_y` must obey `section_flags[start_y >> 4]` (or have `(states[p] & 0xFFF0) == 0`
+///   when `(start_y >> 4) >= section_flags.len()`).
+///
+/// Violating these preconditions never causes undefined behavior, but may skip occlusion checks
+/// and produce inaccurate lighting results. All SIMD backends mirror
+/// `scan_sky_chunk_16x16_scalar`'s exact 3-way section branch structure.
+///
+/// # Panics
+/// Panics if slice dimensions cannot cover `[0..=region.start_y]` at `region.origin` or if
+/// `region.section_flags` is shorter than `((region.start_y - 1) >> 4) + 1` when `start_y > 0`.
 #[inline]
-pub fn merge_nibble_layers(sky: &[u8; 2048], block: &[u8; 2048], out: &mut [u8; 4096]) {
-    merge_nibble_layers_with_isa(sky, block, out, Isa::detect());
+pub fn scan_sky_chunk_16x16(
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
+) -> usize {
+    scan_sky_chunk_16x16_with_isa(states, light, lowest, region, tables, Isa::detect())
 }
 
-/// Merges two 2,048-byte `DataLayer` arrays into 4,096 packed bytes using the requested `isa`.
+/// Explicit-ISA variant of [`scan_sky_chunk_16x16`].
+///
+/// # Panics
+/// Panics if slice dimensions cannot cover `[0..=region.start_y]` at `region.origin` or if
+/// `region.section_flags` is shorter than `((region.start_y - 1) >> 4) + 1` when `start_y > 0`.
 #[inline]
-pub fn merge_nibble_layers_with_isa(
-    sky: &[u8; 2048],
-    block: &[u8; 2048],
-    out: &mut [u8; 4096],
+pub fn scan_sky_chunk_16x16_with_isa(
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
     isa: Isa,
-) {
-    merge_nibble_bytes_with_isa(sky, block, out, isa);
-}
-
-/// Merges paired 4-bit nibble rows (`sky` and `block`, 16 nibbles per `u64`, low nibble first)
-/// directly into packed light bytes `out[i] = (sky_nibble(i) << 4) | block_nibble(i)` in a single
-/// pass without read-modify-write on `out`, using the cached runtime-detected ISA.
-///
-/// # Panics
-/// Panics if `sky.len() < out.len().div_ceil(16)` or `block.len() < out.len().div_ceil(16)`.
-#[inline]
-pub fn merge_nibble_rows(sky: &[u64], block: &[u64], out: &mut [u8]) {
-    merge_nibble_rows_with_isa(sky, block, out, Isa::detect());
-}
-
-/// Merges paired 4-bit nibble rows into packed light bytes using the requested `isa`.
-///
-/// # Panics
-/// Panics if `sky.len() < out.len().div_ceil(16)` or `block.len() < out.len().div_ceil(16)`.
-#[inline]
-pub fn merge_nibble_rows_with_isa(sky: &[u64], block: &[u64], out: &mut [u8], isa: Isa) {
-    let needed = out.len().div_ceil(16);
-    assert!(
-        sky.len() >= needed && block.len() >= needed,
-        "merge_nibble_rows: row slices ({}, {}) < required ({needed})",
-        sky.len(),
-        block.len()
-    );
-    if out.is_empty() {
-        return;
-    }
-
-    let full_rows = out.len() / 16;
-    let full_bytes = full_rows * 16;
-    let mut handled_full = false;
-
-    #[cfg(all(
-        target_endian = "little",
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        )
-    ))]
-    if full_rows > 0 {
-        match isa {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Isa::Avx512F if full_rows >= 4 && Avx512FToken::try_new().is_some() => {
-                if let Some(tok) = Avx2Token::try_new() {
-                    crate::x86::light::merge_rows_avx2(tok, sky, block, &mut out[..full_bytes]);
-                    handled_full = true;
-                }
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Isa::Avx2 if full_rows >= 4 => {
-                if let Some(tok) = Avx2Token::try_new() {
-                    crate::x86::light::merge_rows_avx2(tok, sky, block, &mut out[..full_bytes]);
-                    handled_full = true;
-                }
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Isa::Avx512F | Isa::Avx2 | Isa::Sse41 | Isa::Sse2 => {
-                if let Some(tok) = Sse2Token::try_new() {
-                    crate::x86::light::merge_rows_sse2(tok, sky, block, &mut out[..full_bytes]);
-                    handled_full = true;
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            Isa::Neon => {
-                if let Some(tok) = NeonToken::try_new() {
-                    crate::neon::light::merge_rows(tok, sky, block, &mut out[..full_bytes]);
-                    handled_full = true;
-                }
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            Isa::Wasm128 if full_rows >= 2 => {
-                if let Some(tok) = Wasm128Token::try_new() {
-                    crate::wasm::light::merge_rows(tok, sky, block, &mut out[..full_bytes]);
-                    handled_full = true;
-                }
-            }
-            _ => {}
+) -> usize {
+    assert_sky_scan_bounds(states.len(), light.len(), lowest.len(), region);
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = region.origin;
+    if region.start_y == 0 {
+        for lz in 0..16 {
+            let start = (z_base + lz) * region_w + x_base;
+            lowest[start..start + 16].fill(0);
         }
-    }
-
-    let _ = isa;
-    if !handled_full && full_rows > 0 {
-        for (k, chunk) in out[..full_bytes]
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            Swar4x16::merge_into_16(
-                Swar4x16::from_raw(sky[k]),
-                Swar4x16::from_raw(block[k]),
-                chunk,
-            );
-        }
-    }
-    let tail = &mut out[full_bytes..];
-    if !tail.is_empty() {
-        let s = sky[full_rows];
-        let b = block[full_rows];
-        for (k, cell) in tail.iter_mut().enumerate() {
-            let sh = k << 2;
-            *cell = ((((s >> sh) & 0xF) as u8) << 4) | (((b >> sh) & 0xF) as u8);
-        }
-    }
-}
-
-#[inline]
-fn merge_nibble_bytes_with_isa(sky: &[u8], block: &[u8], out: &mut [u8], isa: Isa) {
-    assert_eq!(out.len(), sky.len() * 2);
-    assert_eq!(sky.len(), block.len());
-    if out.is_empty() {
-        return;
+        return 0;
     }
 
     #[cfg(all(
@@ -613,484 +423,522 @@ fn merge_nibble_bytes_with_isa(sky: &[u8], block: &[u8], out: &mut [u8], isa: Is
     ))]
     match isa {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Isa::Avx512F if sky.len() >= 32 && Avx512FToken::try_new().is_some() => {
-            if let Some(tok) = Avx2Token::try_new() {
-                crate::x86::light::merge_bytes_avx2(tok, sky, block, out);
-                return;
+        Isa::Avx512F => {
+            if Avx512FToken::try_new().is_some()
+                && let Some(tok) = Avx2Token::try_new()
+            {
+                return crate::x86::light::scan_sky_chunk_16x16_avx2(
+                    tok, states, light, lowest, region, tables,
+                );
             }
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Isa::Avx2 if sky.len() >= 32 => {
+        Isa::Avx2 => {
             if let Some(tok) = Avx2Token::try_new() {
-                crate::x86::light::merge_bytes_avx2(tok, sky, block, out);
-                return;
+                return crate::x86::light::scan_sky_chunk_16x16_avx2(
+                    tok, states, light, lowest, region, tables,
+                );
             }
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Isa::Avx512F | Isa::Avx2 | Isa::Sse41 | Isa::Sse2 if sky.len() >= 8 => {
+        Isa::Sse41 => {
+            if Sse41Token::try_new().is_some()
+                && let Some(tok) = Sse2Token::try_new()
+            {
+                return crate::x86::light::scan_sky_chunk_16x16_sse2(
+                    tok, states, light, lowest, region, tables,
+                );
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Isa::Sse2 => {
             if let Some(tok) = Sse2Token::try_new() {
-                crate::x86::light::merge_bytes_sse2(tok, sky, block, out);
-                return;
+                return crate::x86::light::scan_sky_chunk_16x16_sse2(
+                    tok, states, light, lowest, region, tables,
+                );
             }
         }
         #[cfg(target_arch = "aarch64")]
-        Isa::Neon if sky.len() >= 8 => {
+        Isa::Neon => {
             if let Some(tok) = NeonToken::try_new() {
-                crate::neon::light::merge_bytes(tok, sky, block, out);
-                return;
+                return crate::neon::light::scan_sky_chunk_16x16_neon(
+                    tok, states, light, lowest, region, tables,
+                );
             }
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        Isa::Wasm128 if sky.len() >= 16 => {
+        Isa::Wasm128 => {
             if let Some(tok) = Wasm128Token::try_new() {
-                crate::wasm::light::merge_bytes(tok, sky, block, out);
-                return;
+                return crate::wasm::light::scan_sky_chunk_16x16_wasm128(
+                    tok, states, light, lowest, region, tables,
+                );
             }
         }
         _ => {}
     }
 
+    #[cfg(not(all(
+        target_endian = "little",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    )))]
     let _ = isa;
-    merge_nibble_bytes_scalar(sky, block, out);
+
+    scan_sky_chunk_16x16_scalar(states, light, lowest, region, tables)
 }
 
 // ============================================================================
-// SWAR Scalar Reference Implementations (Portable, Endian-Neutral, Safe Rust)
+// Shared Helpers (used by scalar + arch backends)
+// ============================================================================
+
+#[inline(always)]
+pub(crate) fn assert_chunk_layer_bounds(
+    dst_len: usize,
+    origin: ChunkOrigin,
+    y_range: &Range<usize>,
+) {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = origin;
+    let x_end = x_base
+        .checked_add(16)
+        .expect("or_chunk_layers_16x16: x_base + 16 overflow");
+    let z_end = z_base
+        .checked_add(16)
+        .expect("or_chunk_layers_16x16: z_base + 16 overflow");
+    assert!(x_end <= region_w, "x_base + 16 > region_w");
+    assert!(z_end <= region_w, "z_base + 16 > region_w");
+    if y_range.start >= y_range.end {
+        return;
+    }
+    let y_stride = region_w
+        .checked_mul(region_w)
+        .expect("or_chunk_layers_16x16: region_w * region_w overflow");
+    let lowest_needed = (z_end - 1)
+        .checked_mul(region_w)
+        .and_then(|v| v.checked_add(x_end))
+        .expect("or_chunk_layers_16x16: horizontal offset overflow");
+    let needed = (y_range.end - 1)
+        .checked_mul(y_stride)
+        .and_then(|v| v.checked_add(lowest_needed))
+        .expect("or_chunk_layers_16x16: buffer size overflow");
+    assert!(
+        dst_len >= needed,
+        "or_chunk_layers_16x16: dst.len() ({dst_len}) < required ({needed})",
+    );
+}
+
+#[inline(always)]
+pub(crate) fn assert_section_bounds(states_len: usize, origin: SectionOrigin) {
+    let SectionOrigin {
+        region_w,
+        x_base,
+        y_base,
+        z_base,
+    } = origin;
+    let x_end = x_base
+        .checked_add(16)
+        .expect("scatter_narrow_section_u32_to_u16: x_base + 16 overflow");
+    let z_end = z_base
+        .checked_add(16)
+        .expect("scatter_narrow_section_u32_to_u16: z_base + 16 overflow");
+    let y_max = y_base
+        .checked_add(15)
+        .expect("scatter_narrow_section_u32_to_u16: y_base + 15 overflow");
+    assert!(x_end <= region_w, "x_base + 16 > region_w");
+    assert!(z_end <= region_w, "z_base + 16 > region_w");
+    let y_stride = region_w
+        .checked_mul(region_w)
+        .expect("scatter_narrow_section_u32_to_u16: region_w * region_w overflow");
+    let lowest_needed = (z_end - 1)
+        .checked_mul(region_w)
+        .and_then(|v| v.checked_add(x_end))
+        .expect("scatter_narrow_section_u32_to_u16: horizontal offset overflow");
+    let needed = y_max
+        .checked_mul(y_stride)
+        .and_then(|v| v.checked_add(lowest_needed))
+        .expect("scatter_narrow_section_u32_to_u16: buffer size overflow");
+    assert!(
+        states_len >= needed,
+        "scatter_narrow_section_u32_to_u16: states.len() ({states_len}) < required ({needed})",
+    );
+}
+
+#[inline(always)]
+pub(crate) fn assert_sky_scan_bounds(
+    states_len: usize,
+    light_len: usize,
+    lowest_len: usize,
+    region: SkyScanRegion<'_>,
+) {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = region.origin;
+    let x_end = x_base
+        .checked_add(16)
+        .expect("scan_sky_chunk_16x16: x_base + 16 overflow");
+    let z_end = z_base
+        .checked_add(16)
+        .expect("scan_sky_chunk_16x16: z_base + 16 overflow");
+    assert!(x_end <= region_w, "x_base + 16 > region_w");
+    assert!(z_end <= region_w, "z_base + 16 > region_w");
+    let lowest_needed = (z_end - 1)
+        .checked_mul(region_w)
+        .and_then(|v| v.checked_add(x_end))
+        .expect("scan_sky_chunk_16x16: lowest buffer size overflow");
+    assert!(
+        lowest_len >= lowest_needed,
+        "scan_sky_chunk_16x16: lowest.len() ({lowest_len}) < required ({lowest_needed})",
+    );
+    if region.start_y == 0 {
+        return;
+    }
+    let y_stride = region_w
+        .checked_mul(region_w)
+        .expect("scan_sky_chunk_16x16: region_w * region_w overflow");
+    let needed = region
+        .start_y
+        .checked_mul(y_stride)
+        .and_then(|v| v.checked_add(lowest_needed))
+        .expect("scan_sky_chunk_16x16: buffer size overflow");
+    assert!(
+        states_len >= needed,
+        "scan_sky_chunk_16x16: states.len() ({states_len}) < required ({needed})",
+    );
+    assert!(
+        light_len >= needed,
+        "scan_sky_chunk_16x16: light.len() ({light_len}) < required ({needed})",
+    );
+    let max_si = (region.start_y - 1) >> 4;
+    assert!(
+        region.section_flags.len() > max_si,
+        "scan_sky_chunk_16x16: section_flags.len() ({}) <= max_si ({max_si})",
+        region.section_flags.len()
+    );
+}
+
+#[inline(always)]
+pub(crate) fn eval_shaped_mask(
+    shaped_mask: u16,
+    top_row: &[u16],
+    below_row: &[u16],
+    tables: SkyTables<'_>,
+) -> u16 {
+    let SkyTables {
+        block_masks,
+        types,
+        down_bit,
+    } = tables;
+    let mut sm = shaped_mask;
+    let mut blocked = 0u16;
+    while sm != 0 {
+        let x = sm.trailing_zeros() as usize;
+        let t = top_row[x];
+        let b = below_row[x];
+        if block_masks[(t >> 4) as usize * types + (b >> 4) as usize] & down_bit != 0 {
+            blocked |= 1u16 << x;
+        }
+        sm &= sm - 1;
+    }
+    blocked
+}
+
+#[inline(always)]
+pub(crate) fn record_stopped_lanes(lowest_row: &mut [i32], stopped_mask: u16, y: usize) {
+    let mut m = stopped_mask;
+    let yi = y as i32;
+    while m != 0 {
+        let x = m.trailing_zeros() as usize;
+        lowest_row[x] = yi;
+        m &= m - 1;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn initial_prev_shaped(start_y: usize, section_flags: &[u8]) -> bool {
+    let top_si = start_y >> 4;
+    section_flags
+        .get(top_si)
+        .is_some_and(|&f| (f & SECTION_ANY_SHAPED) != 0)
+}
+
+// ============================================================================
+// Scalar Reference Implementations
 // ============================================================================
 
 #[inline]
-fn pack_nibbles_from_u8_rows_scalar(light: &[u8; 4096], shift: u32, rows_out: &mut [u64; 256]) {
-    if shift == 0 {
-        for (row, line) in rows_out.iter_mut().zip(light.as_chunks::<16>().0) {
-            *row = Swar4x16::pack_low_bytes(line).to_raw();
+pub(crate) fn or_byte_slice_scalar(dst: &mut [u8], mask: u8) {
+    let mask64 = u64::from_ne_bytes([mask; 8]);
+    let (chunks, tail) = dst.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let v = u64::from_ne_bytes(*chunk) | mask64;
+        *chunk = v.to_ne_bytes();
+    }
+    for b in tail {
+        *b |= mask;
+    }
+}
+
+#[inline]
+fn or_chunk_layers_16x16_scalar(
+    dst: &mut [u8],
+    origin: ChunkOrigin,
+    y_range: Range<usize>,
+    mask: u8,
+) {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = origin;
+    let y_stride = region_w * region_w;
+    let mask64 = u64::from_ne_bytes([mask; 8]);
+    for y in y_range {
+        let y_off = y * y_stride;
+        for lz in 0..16 {
+            let p = y_off + (z_base + lz) * region_w + x_base;
+            let row = &mut dst[p..p + 16];
+            let lo = u64::from_ne_bytes(row[0..8].try_into().unwrap()) | mask64;
+            let hi = u64::from_ne_bytes(row[8..16].try_into().unwrap()) | mask64;
+            row[0..8].copy_from_slice(&lo.to_ne_bytes());
+            row[8..16].copy_from_slice(&hi.to_ne_bytes());
         }
-    } else if shift == 4 {
-        for (row, line) in rows_out.iter_mut().zip(light.as_chunks::<16>().0) {
-            *row = Swar4x16::pack_high_bytes(line).to_raw();
+    }
+}
+
+#[inline]
+fn scatter_narrow_section_u32_to_u16_scalar(
+    src: &[u32; 4096],
+    states: &mut [u16],
+    origin: SectionOrigin,
+    emit_masks: &mut [u16; 256],
+) -> bool {
+    let SectionOrigin {
+        region_w,
+        x_base,
+        y_base,
+        z_base,
+    } = origin;
+    let y_stride = region_w * region_w;
+    let mut any_emit = 0u16;
+    let (rows, _) = src.as_chunks::<16>();
+    for ly in 0..16 {
+        let mut p = (y_base + ly) * y_stride + z_base * region_w + x_base;
+        let row_base = ly << 4;
+        for lz in 0..16 {
+            let row_idx = row_base | lz;
+            let row = &rows[row_idx];
+            let dst = &mut states[p..p + 16];
+            let mut mask = 0u16;
+            for x in 0..16 {
+                let v = row[x];
+                dst[x] = v as u16;
+                if v > 0xFFFF {
+                    mask |= 1u16 << x;
+                }
+            }
+            emit_masks[row_idx] = mask;
+            any_emit |= mask;
+            p += region_w;
+        }
+    }
+    any_emit != 0
+}
+
+#[inline]
+fn apply_active_sky_scalar(light_row: &mut [u8], active: u16) {
+    if active == 0xFFFF {
+        for cell in light_row {
+            *cell |= 0xF0;
         }
     } else {
-        for (row, line) in rows_out.iter_mut().zip(light.as_chunks::<16>().0) {
-            let mut out = [0u8; 8];
-            for (dst, pair) in out.iter_mut().zip(line.as_chunks::<2>().0) {
-                let lo = (pair[0] >> shift) & 0x0F;
-                let hi = (pair[1] >> shift) & 0x0F;
-                *dst = lo | (hi << 4);
+        let mut m = active;
+        while m != 0 {
+            let x = m.trailing_zeros() as usize;
+            light_row[x] |= 0xF0;
+            m &= m - 1;
+        }
+    }
+}
+
+#[inline]
+fn scan_sky_chunk_16x16_scalar(
+    states: &[u16],
+    light: &mut [u8],
+    lowest: &mut [i32],
+    region: SkyScanRegion<'_>,
+    tables: SkyTables<'_>,
+) -> usize {
+    let ChunkOrigin {
+        region_w,
+        x_base,
+        z_base,
+    } = region.origin;
+    let start_y = region.start_y;
+    let section_flags = region.section_flags;
+    let y_stride = region_w * region_w;
+    let mut max_lowest = 0usize;
+    let init_prev_shaped = initial_prev_shaped(start_y, section_flags);
+
+    for lz in 0..16 {
+        let z = z_base + lz;
+        let col_base = z * region_w + x_base;
+        let lowest_row = &mut lowest[col_base..col_base + 16];
+        lowest_row.fill(0);
+
+        let mut active: u16 = 0xFFFF;
+        let mut y = start_y;
+        let mut p = start_y * y_stride + col_base;
+        let mut prev_shaped = init_prev_shaped;
+
+        while y > 0 && active != 0 {
+            let si = (y - 1) >> 4;
+            let y_end = si << 4;
+            let flags = section_flags[si];
+
+            if (flags & SECTION_ALL_SKY_TRANSPARENT) != 0 {
+                if prev_shaped {
+                    let next_p = p - y_stride;
+                    let top_row = &states[p..p + 16];
+                    let below_row = &states[next_p..next_p + 16];
+                    let mut shaped_mask = 0u16;
+                    let mut m = active;
+                    while m != 0 {
+                        let x = m.trailing_zeros() as usize;
+                        if (top_row[x] | below_row[x]) >= 16 {
+                            shaped_mask |= 1u16 << x;
+                        }
+                        m &= m - 1;
+                    }
+                    let stopped = if shaped_mask != 0 {
+                        eval_shaped_mask(shaped_mask, top_row, below_row, tables)
+                    } else {
+                        0
+                    };
+                    if stopped != 0 {
+                        record_stopped_lanes(lowest_row, stopped, y);
+                        max_lowest = max_lowest.max(y);
+                        active &= !stopped;
+                        if active == 0 {
+                            break;
+                        }
+                    }
+                    y -= 1;
+                    p = next_p;
+                    apply_active_sky_scalar(&mut light[p..p + 16], active);
+                }
+                while y > y_end {
+                    y -= 1;
+                    p -= y_stride;
+                    apply_active_sky_scalar(&mut light[p..p + 16], active);
+                }
+                prev_shaped = false;
+            } else if (flags & SECTION_ANY_SHAPED) == 0 {
+                if prev_shaped {
+                    let next_p = p - y_stride;
+                    let top_row = &states[p..p + 16];
+                    let below_row = &states[next_p..next_p + 16];
+                    let mut stopped = 0u16;
+                    let mut shaped_mask = 0u16;
+                    let mut m = active;
+                    while m != 0 {
+                        let x = m.trailing_zeros() as usize;
+                        let b = below_row[x];
+                        if (b & 0xF) != 0 {
+                            stopped |= 1u16 << x;
+                        } else if (top_row[x] | b) >= 16 {
+                            shaped_mask |= 1u16 << x;
+                        }
+                        m &= m - 1;
+                    }
+                    if shaped_mask != 0 {
+                        stopped |= eval_shaped_mask(shaped_mask, top_row, below_row, tables);
+                    }
+                    if stopped != 0 {
+                        record_stopped_lanes(lowest_row, stopped, y);
+                        max_lowest = max_lowest.max(y);
+                        active &= !stopped;
+                        if active == 0 {
+                            break;
+                        }
+                    }
+                    y -= 1;
+                    p = next_p;
+                    apply_active_sky_scalar(&mut light[p..p + 16], active);
+                }
+                while y > y_end {
+                    let next_p = p - y_stride;
+                    let below_row = &states[next_p..next_p + 16];
+                    let mut stopped = 0u16;
+                    let mut m = active;
+                    while m != 0 {
+                        let x = m.trailing_zeros() as usize;
+                        if (below_row[x] & 0xF) != 0 {
+                            stopped |= 1u16 << x;
+                        }
+                        m &= m - 1;
+                    }
+                    if stopped != 0 {
+                        record_stopped_lanes(lowest_row, stopped, y);
+                        max_lowest = max_lowest.max(y);
+                        active &= !stopped;
+                        if active == 0 {
+                            break;
+                        }
+                    }
+                    y -= 1;
+                    p = next_p;
+                    apply_active_sky_scalar(&mut light[p..p + 16], active);
+                }
+                prev_shaped = false;
+            } else {
+                while y > y_end {
+                    let next_p = p - y_stride;
+                    let top_row = &states[p..p + 16];
+                    let below_row = &states[next_p..next_p + 16];
+                    let mut stopped = 0u16;
+                    let mut shaped_mask = 0u16;
+                    let mut m = active;
+                    while m != 0 {
+                        let x = m.trailing_zeros() as usize;
+                        let b = below_row[x];
+                        if (b & 0xF) != 0 {
+                            stopped |= 1u16 << x;
+                        } else if (top_row[x] | b) >= 16 {
+                            shaped_mask |= 1u16 << x;
+                        }
+                        m &= m - 1;
+                    }
+                    if shaped_mask != 0 {
+                        stopped |= eval_shaped_mask(shaped_mask, top_row, below_row, tables);
+                    }
+                    if stopped != 0 {
+                        record_stopped_lanes(lowest_row, stopped, y);
+                        max_lowest = max_lowest.max(y);
+                        active &= !stopped;
+                        if active == 0 {
+                            break;
+                        }
+                    }
+                    y -= 1;
+                    p = next_p;
+                    apply_active_sky_scalar(&mut light[p..p + 16], active);
+                }
+                prev_shaped = true;
             }
-            *row = u64::from_le_bytes(out);
-        }
-    }
-}
-
-#[inline]
-fn pack_both_nibbles_from_u8_rows_scalar(
-    light: &[u8; 4096],
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) {
-    for ((sky, block), line) in sky_out
-        .iter_mut()
-        .zip(block_out.iter_mut())
-        .zip(light.as_chunks::<16>().0)
-    {
-        *sky = Swar4x16::pack_high_bytes(line).to_raw();
-        *block = Swar4x16::pack_low_bytes(line).to_raw();
-    }
-}
-
-#[inline]
-fn classify_and_pack_strided_section_scalar(
-    light: &[u8],
-    base: usize,
-    y_stride: usize,
-    z_stride: usize,
-    valid_y: usize,
-    fill_byte: u8,
-    sky_out: &mut [u64; 256],
-    block_out: &mut [u64; 256],
-) -> SectionLightKind {
-    let first = light[base];
-    let first_u64 = Swar8x8::splat(first).to_raw();
-    let mut diff_u64 = 0u64;
-
-    for ly in 0..valid_y {
-        let y_off = base + ly * y_stride;
-        for lz in 0..16 {
-            let p = y_off + lz * z_stride;
-            let row = &light[p..p + 16];
-            let s0 = Swar8x8::from_le_bytes([
-                row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7],
-            ]);
-            let s1 = Swar8x8::from_le_bytes([
-                row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15],
-            ]);
-            diff_u64 |= (s0.to_raw() ^ first_u64) | (s1.to_raw() ^ first_u64);
-            let r = (ly << 4) | lz;
-            sky_out[r] =
-                u64::from(s0.pack_high_nibbles()) | (u64::from(s1.pack_high_nibbles()) << 32);
-            block_out[r] =
-                u64::from(s0.pack_low_nibbles()) | (u64::from(s1.pack_low_nibbles()) << 32);
         }
     }
 
-    let d32 = (diff_u64 | (diff_u64 >> 32)) as u32;
-    let d16 = (d32 | (d32 >> 16)) as u16;
-    let mut diff_byte = (d16 | (d16 >> 8)) as u8;
-
-    if valid_y < 16 {
-        diff_byte |= fill_byte ^ first;
-        let fill_start = valid_y << 4;
-        sky_out[fill_start..].fill(spread_nibble(fill_byte >> 4));
-        block_out[fill_start..].fill(spread_nibble(fill_byte & 0x0F));
-    }
-
-    SectionLightKind {
-        first,
-        sky_varies: (diff_byte & 0xF0) != 0,
-        block_varies: (diff_byte & 0x0F) != 0,
-    }
+    max_lowest
 }
-
-#[inline]
-pub(crate) fn unpack_nibble_rows_to_u8_scalar(
-    rows: &[u64],
-    out: &mut [u8],
-    shift: u32,
-    rest: u8,
-    or: bool,
-) {
-    let (chunks, tail) = out.as_chunks_mut::<16>();
-    for (&row, chunk) in rows.iter().zip(chunks.iter_mut()) {
-        Swar4x16::from_raw(row).unpack_into_16(chunk, shift, rest, or);
-    }
-    if !tail.is_empty() {
-        let mut w = rows[chunks.len()];
-        for cell in tail {
-            let v = (((w & 0xF) as u8) << shift) | rest;
-            *cell = if or { *cell | v } else { v };
-            w >>= 4;
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn merge_nibble_bytes_scalar(sky: &[u8], block: &[u8], out: &mut [u8]) {
-    let (sky_chunks, sky_tail) = sky.as_chunks::<4>();
-    let (blk_chunks, blk_tail) = block.as_chunks::<4>();
-    let (out_chunks, out_tail) = out.as_chunks_mut::<8>();
-    for ((sc, bc), oc) in sky_chunks
-        .iter()
-        .zip(blk_chunks.iter())
-        .zip(out_chunks.iter_mut())
-    {
-        let s = Swar8x8::unpack_nibbles(u32::from_le_bytes(*sc)).to_raw();
-        let b = Swar8x8::unpack_nibbles(u32::from_le_bytes(*bc)).to_raw();
-        *oc = ((s << 4) | b).to_le_bytes();
-    }
-    for (pair, (&s, &b)) in out_tail
-        .as_chunks_mut::<2>()
-        .0
-        .iter_mut()
-        .zip(sky_tail.iter().zip(blk_tail))
-    {
-        pair[0] = (s << 4) | (b & 0x0F);
-        pair[1] = (s & 0xF0) | (b >> 4);
-    }
-}
-
-// ============================================================================
-// Exhaustive Cross-ISA Bit-Exact Unit Tests
-// ============================================================================
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn next_u64(state: &mut u64) -> u64 {
-        *state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *state
-    }
-
-    fn ref_pack_rows(light: &[u8; 4096], shift: u32) -> [u64; 256] {
-        let mut rows = [0u64; 256];
-        for (row, line) in rows.iter_mut().zip(light.as_chunks::<16>().0) {
-            let mut r = 0u64;
-            for (k, &v) in line.iter().enumerate() {
-                r |= u64::from((v >> shift) & 15) << (k * 4);
-            }
-            *row = r;
-        }
-        rows
-    }
-
-    #[test]
-    fn pack_nibbles_from_u8_rows_all_isas_bit_exact() {
-        let mut s = 0x1234_5678_9ABC_DEF0u64;
-        let light: [u8; 4096] = core::array::from_fn(|_| (next_u64(&mut s) >> 56) as u8);
-
-        for shift in [0u32, 1, 3, 4, 7] {
-            let expected = ref_pack_rows(&light, shift);
-            for isa in Isa::supported_list() {
-                let mut got = [0xDEAD_BEEF_CAFE_BABEu64; 256];
-                pack_nibbles_from_u8_rows_with_isa(&light, shift, &mut got, isa);
-                assert_eq!(
-                    got, expected,
-                    "pack_nibbles_from_u8_rows mismatch on {isa:?} shift={shift}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn pack_both_nibbles_from_u8_rows_all_isas_bit_exact() {
-        let mut s = 0xCAFE_BABE_1357_9BDFu64;
-        let light: [u8; 4096] = core::array::from_fn(|_| (next_u64(&mut s) >> 56) as u8);
-        let expected_sky = ref_pack_rows(&light, 4);
-        let expected_blk = ref_pack_rows(&light, 0);
-
-        for isa in Isa::supported_list() {
-            let mut sky = [0xAAAA_AAAA_AAAA_AAAAu64; 256];
-            let mut blk = [0x5555_5555_5555_5555u64; 256];
-            pack_both_nibbles_from_u8_rows_with_isa(&light, &mut sky, &mut blk, isa);
-            assert_eq!(sky, expected_sky, "pack_both sky mismatch on {isa:?}");
-            assert_eq!(blk, expected_blk, "pack_both block mismatch on {isa:?}");
-        }
-    }
-
-    #[test]
-    fn classify_and_pack_strided_section_all_isas_and_patterns() {
-        const W: usize = 48;
-        const Y_STRIDE: usize = W * W;
-        const BASE: usize = 16 * W + 16;
-
-        let mut s = 0x9E37_79B9_7F4A_7C15u64;
-        // Exercise uniform, sky-only, block-only, full, single-cell diff at last byte,
-        // and partial valid_y (0, 1, 7, 15, 16) with different fill bytes.
-        for case in 0..9usize {
-            let mut buf = vec![0xA5u8; 18 * Y_STRIDE];
-            let (valid_y, fill_byte) = match case {
-                0 => (0, 0xF0),
-                1 => (16, 0xF0), // uniform 0x37
-                2 => (16, 0x00), // sky-only varies
-                3 => (16, 0xF0), // block-only varies
-                4 => (16, 0xF0), // both vary
-                5 => (16, 0x00), // single cell at (15, 15, 15) differs in sky only
-                6 => (7, 0xF0),  // partial valid_y, uniform 0x00 in valid layers vs fill 0xF0
-                7 => (15, 0x00), // partial valid_y, random data
-                _ => (1, 0xF0),  // single valid Y-layer, random data
-            };
-            let base = BASE + (case % 2) * Y_STRIDE;
-
-            for ly in 0..valid_y {
-                for lz in 0..16 {
-                    let row_off = base + ly * Y_STRIDE + lz * W;
-                    for lx in 0..16 {
-                        buf[row_off + lx] = match case {
-                            1 => 0x37,
-                            2 => (((next_u64(&mut s) >> 56) as u8) & 0xF0) | 0x05,
-                            3 => 0xE0 | (((next_u64(&mut s) >> 56) as u8) & 0x0F),
-                            4 | 7 | 8 => (next_u64(&mut s) >> 56) as u8,
-                            5 => {
-                                if ly == 15 && lz == 15 && lx == 15 {
-                                    0x72
-                                } else {
-                                    0x32
-                                }
-                            }
-                            6 => 0x00,
-                            _ => 0x00,
-                        };
-                    }
-                }
-            }
-
-            let mut flat = [fill_byte; 4096];
-            for ly in 0..valid_y {
-                for lz in 0..16 {
-                    let src = base + ly * Y_STRIDE + lz * W;
-                    let dst = (ly << 8) | (lz << 4);
-                    flat[dst..dst + 16].copy_from_slice(&buf[src..src + 16]);
-                }
-            }
-            let first = flat[0];
-            let exp_kind = SectionLightKind {
-                first,
-                sky_varies: flat.iter().any(|&v| (v >> 4) != (first >> 4)),
-                block_varies: flat.iter().any(|&v| (v & 0xF) != (first & 0xF)),
-            };
-            let exp_sky = ref_pack_rows(&flat, 4);
-            let exp_blk = ref_pack_rows(&flat, 0);
-
-            for isa in Isa::supported_list() {
-                let mut sky = [0xDEADu64; 256];
-                let mut blk = [0xBEEFu64; 256];
-                let kind = classify_and_pack_strided_section_with_isa(
-                    &buf, base, Y_STRIDE, W, valid_y, fill_byte, &mut sky, &mut blk, isa,
-                );
-                assert_eq!(
-                    kind, exp_kind,
-                    "classify kind mismatch on {isa:?} case={case}"
-                );
-                assert_eq!(sky, exp_sky, "classify sky mismatch on {isa:?} case={case}");
-                assert_eq!(
-                    blk, exp_blk,
-                    "classify block mismatch on {isa:?} case={case}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn classify_and_pack_strided_section_tight_exact_buffer_all_isas() {
-        const W: usize = 48;
-        const Y_STRIDE: usize = W * W;
-        const BASE: usize = 16 * W + 16;
-
-        let mut s = 0xD1B5_4A32_D192_ED03u64;
-        for valid_y in [1usize, 7, 16] {
-            let max_end = BASE + (valid_y - 1) * Y_STRIDE + 15 * W + 16;
-            let buf: Vec<u8> = (0..max_end)
-                .map(|_| (next_u64(&mut s) >> 56) as u8)
-                .collect();
-            assert_eq!(buf.len(), max_end);
-
-            let mut exp_sky = [0u64; 256];
-            let mut exp_blk = [0u64; 256];
-            let exp_kind = classify_and_pack_strided_section_with_isa(
-                &buf,
-                BASE,
-                Y_STRIDE,
-                W,
-                valid_y,
-                0xF0,
-                &mut exp_sky,
-                &mut exp_blk,
-                Isa::Scalar,
-            );
-            for isa in Isa::supported_list() {
-                let mut sky = [0xBEEFu64; 256];
-                let mut blk = [0xCAFEu64; 256];
-                let kind = classify_and_pack_strided_section_with_isa(
-                    &buf, BASE, Y_STRIDE, W, valid_y, 0xF0, &mut sky, &mut blk, isa,
-                );
-                assert_eq!(
-                    kind, exp_kind,
-                    "tight buffer kind mismatch on {isa:?} y={valid_y}"
-                );
-                assert_eq!(
-                    sky, exp_sky,
-                    "tight buffer sky mismatch on {isa:?} y={valid_y}"
-                );
-                assert_eq!(
-                    blk, exp_blk,
-                    "tight buffer blk mismatch on {isa:?} y={valid_y}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "valid_y")]
-    fn classify_and_pack_strided_section_panics_on_valid_y_gt_16() {
-        let buf = vec![0u8; 20 * 48 * 48];
-        let mut sky = [0u64; 256];
-        let mut blk = [0u64; 256];
-        classify_and_pack_strided_section(&buf, 0, 48 * 48, 48, 17, 0xF0, &mut sky, &mut blk);
-    }
-
-    #[test]
-    #[should_panic(expected = "max_end")]
-    fn classify_and_pack_strided_section_panics_on_short_buffer() {
-        const W: usize = 48;
-        const Y_STRIDE: usize = W * W;
-        const BASE: usize = 16 * W + 16;
-        let max_end = BASE + 15 * Y_STRIDE + 15 * W + 16;
-        let buf = vec![0u8; max_end - 1];
-        let mut sky = [0u64; 256];
-        let mut blk = [0u64; 256];
-        classify_and_pack_strided_section(&buf, BASE, Y_STRIDE, W, 16, 0xF0, &mut sky, &mut blk);
-    }
-
-    #[test]
-    fn unpack_nibble_rows_to_u8_all_isas_bit_exact() {
-        let mut s = 0xFACE_B00C_DEAD_BEEFu64;
-        let rows: Vec<u64> = (0..260).map(|_| next_u64(&mut s)).collect();
-        let lengths = [
-            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 80, 96, 127, 128, 129, 4096,
-        ];
-
-        for &len in &lengths {
-            let init: Vec<u8> = (0..len).map(|i| ((i * 37) & 0xFF) as u8).collect();
-            for shift in [0u32, 2, 4] {
-                for rest in [0u8, 0x05, 0xA0] {
-                    for or in [false, true] {
-                        let mut expected = init.clone();
-                        for (i, cell) in expected.iter_mut().enumerate() {
-                            let nib = ((rows[i >> 4] >> ((i & 15) << 2)) & 15) as u8;
-                            let v = (nib << shift) | rest;
-                            *cell = if or { *cell | v } else { v };
-                        }
-
-                        for isa in Isa::supported_list() {
-                            let mut got = init.clone();
-                            unpack_nibble_rows_to_u8_with_isa(
-                                &rows[..len.div_ceil(16)],
-                                &mut got,
-                                shift,
-                                rest,
-                                or,
-                                isa,
-                            );
-                            assert_eq!(
-                                got, expected,
-                                "unpack mismatch on {isa:?} len={len} shift={shift} rest={rest:#x} or={or}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn merge_nibble_layers_and_rows_all_isas_bit_exact() {
-        let mut s = 0x0123_4567_89AB_CDEFu64;
-        let sky: [u8; 2048] = core::array::from_fn(|_| (next_u64(&mut s) >> 56) as u8);
-        let blk: [u8; 2048] = core::array::from_fn(|_| (next_u64(&mut s) >> 56) as u8);
-
-        let mut expected = [0u8; 4096];
-        for (i, dst) in expected.iter_mut().enumerate() {
-            let sn = (sky[i >> 1] >> ((i & 1) * 4)) & 15;
-            let bn = (blk[i >> 1] >> ((i & 1) * 4)) & 15;
-            *dst = (sn << 4) | bn;
-        }
-
-        for isa in Isa::supported_list() {
-            let mut got = [0xCCu8; 4096];
-            merge_nibble_layers_with_isa(&sky, &blk, &mut got, isa);
-            assert_eq!(got, expected, "merge_nibble_layers mismatch on {isa:?}");
-        }
-
-        let sky_rows: [u64; 256] =
-            core::array::from_fn(|r| u64::from_le_bytes(sky[r * 8..r * 8 + 8].try_into().unwrap()));
-        let blk_rows: [u64; 256] =
-            core::array::from_fn(|r| u64::from_le_bytes(blk[r * 8..r * 8 + 8].try_into().unwrap()));
-        for &len in &[0usize, 1, 7, 15, 16, 17, 32, 48, 63, 64, 65, 128, 4096] {
-            for isa in Isa::supported_list() {
-                let mut got = vec![0xAAu8; len];
-                merge_nibble_rows_with_isa(
-                    &sky_rows[..len.div_ceil(16)],
-                    &blk_rows[..len.div_ceil(16)],
-                    &mut got,
-                    isa,
-                );
-                assert_eq!(
-                    &got[..],
-                    &expected[..len],
-                    "merge_nibble_rows mismatch on {isa:?} len={len}"
-                );
-            }
-        }
-    }
-}
+mod tests;
