@@ -18,7 +18,7 @@ Zero-dependency, Google Highway-inspired portable SIMD and FFTW3-style CPU dispa
 
 All arithmetic enforces strict IEEE-754 separate multiply and add (never contracted to FMA, and `fma` is deliberately not enabled on x86 thunks) so vectorized kernels remain bit-exact with scalar Rust and vanilla Java.
 
-`Simd` + `F32<S>` + `Mask32<S>` provide `splat`, `load`, `store`, `add`, `sub`, `mul`, `div`, `abs`, `neg`, `lerp`, ordered quiet comparisons (`lt`, `le`, `gt`, `ge`, `eq`), mask combinators (`&`, `|`, `!`, `bitmask`, `any`, `all`), lane-wise `select`, and hardware 16-entry `Lut16F32` lookups. Vector `min`/`max` is intentionally omitted in favor of `cmp` + `select` so callers keep exact Java/Rust `NaN` and `-0.0` semantics across x86 and ARM64 NEON.
+`Simd` + `F32<S>` + `U32<S>` + `Mask32<S>` provide `splat`, `load`, `store`, `add`, `sub`, `mul`, `div`, `abs`, `neg`, `lerp`, ordered quiet comparisons (`lt`, `le`, `gt`, `ge`, `eq`), mask combinators (`&`, `|`, `!`, `bitmask`, `any`, `all`), lane-wise `select`, in-register `u32` mask counting (`add_mask_u32`), and hardware 16-entry `Lut16F32` lookups (`lookup_lut16_u8` and in-register `lookup_lut16_u32`). Vector `min`/`max` is intentionally omitted in favor of `cmp` + `select` so callers keep exact Java/Rust `NaN` and `-0.0` semantics across x86 and ARM64 NEON.
 
 ## Writing a kernel
 
