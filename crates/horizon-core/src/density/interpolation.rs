@@ -1258,127 +1258,129 @@ horizon_simd::kernel! {
     }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn fill_cell_simd<S: Simd>(
-    s: S,
-    output: &mut [f32],
-    volume: DensityVolume,
-    coarse: DensityVolume,
-    cell_size: [i32; 3],
-    inv_y: f32,
-    cell: [usize; 3],
-    corners: [f32; 8],
-    aligned: [bool; 3],
-) -> Result<(), SampleError> {
-    let coarse_min = coarse.minimum();
-    let vol_min = volume.minimum();
-    let vol_sizes = volume.sizes();
-    let offset = [
-        coarse_min[0]
-            .wrapping_add((cell[0] as i32).wrapping_mul(cell_size[0]))
-            .wrapping_sub(vol_min[0]),
-        coarse_min[1]
-            .wrapping_add((cell[1] as i32).wrapping_mul(cell_size[1]))
-            .wrapping_sub(vol_min[1]),
-        coarse_min[2]
-            .wrapping_add((cell[2] as i32).wrapping_mul(cell_size[2]))
-            .wrapping_sub(vol_min[2]),
-    ];
-    let start = [
-        offset[0].wrapping_neg().max(0),
-        offset[1].wrapping_neg().max(0),
-        offset[2].wrapping_neg().max(0),
-    ];
-    let end = [
-        cell_size[0]
-            .min((vol_sizes[0] as i32).wrapping_sub(offset[0]))
-            .wrapping_sub(1),
-        cell_size[1]
-            .min((vol_sizes[1] as i32).wrapping_sub(offset[1]))
-            .wrapping_sub(1),
-        cell_size[2]
-            .min((vol_sizes[2] as i32).wrapping_sub(offset[2]))
-            .wrapping_sub(1),
-    ];
-    if end[0] < start[0] || end[1] < start[1] || end[2] < start[2] {
-        return Ok(());
-    }
-    let length = (end[1] - start[1] + 1) as usize;
-    let y_out = offset[1].wrapping_add(start[1]) as usize;
-    let y_aligned = aligned[1];
-    let zero_short_circuit = y_aligned && start[1] == 0;
-    let coarse_z_is_one = coarse.sizes()[2] == 1;
-    let inv_z = 1.0 / cell_size[2] as f32;
-    let single_aligned_y = length == 1 && zero_short_circuit;
+impl InterpolatedSampler {
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_cell<S: Simd>(
+        s: S,
+        output: &mut [f32],
+        volume: DensityVolume,
+        coarse: DensityVolume,
+        cell_size: [i32; 3],
+        inv_y: f32,
+        cell: [usize; 3],
+        corners: [f32; 8],
+        aligned: [bool; 3],
+    ) -> Result<(), SampleError> {
+        let coarse_min = coarse.minimum();
+        let vol_min = volume.minimum();
+        let vol_sizes = volume.sizes();
+        let offset = [
+            coarse_min[0]
+                .wrapping_add((cell[0] as i32).wrapping_mul(cell_size[0]))
+                .wrapping_sub(vol_min[0]),
+            coarse_min[1]
+                .wrapping_add((cell[1] as i32).wrapping_mul(cell_size[1]))
+                .wrapping_sub(vol_min[1]),
+            coarse_min[2]
+                .wrapping_add((cell[2] as i32).wrapping_mul(cell_size[2]))
+                .wrapping_sub(vol_min[2]),
+        ];
+        let start = [
+            offset[0].wrapping_neg().max(0),
+            offset[1].wrapping_neg().max(0),
+            offset[2].wrapping_neg().max(0),
+        ];
+        let end = [
+            cell_size[0]
+                .min((vol_sizes[0] as i32).wrapping_sub(offset[0]))
+                .wrapping_sub(1),
+            cell_size[1]
+                .min((vol_sizes[1] as i32).wrapping_sub(offset[1]))
+                .wrapping_sub(1),
+            cell_size[2]
+                .min((vol_sizes[2] as i32).wrapping_sub(offset[2]))
+                .wrapping_sub(1),
+        ];
+        if end[0] < start[0] || end[1] < start[1] || end[2] < start[2] {
+            return Ok(());
+        }
+        let length = (end[1] - start[1] + 1) as usize;
+        let y_out = offset[1].wrapping_add(start[1]) as usize;
+        let y_aligned = aligned[1];
+        let zero_short_circuit = y_aligned && start[1] == 0;
+        let coarse_z_is_one = coarse.sizes()[2] == 1;
+        let inv_z = 1.0 / cell_size[2] as f32;
+        let single_aligned_y = length == 1 && zero_short_circuit;
 
-    // Hoist X-lerps outside `z in start[2]..=end[2]` and vectorize along contiguous Y.
-    for x in start[0]..=end[0] {
-        let alpha_x = x as f32 / cell_size[0] as f32;
-        // Along an exactly aligned axis every output point is a lattice vertex:
-        // the near corner is taken directly so the far corner never poisons via `0 * inf`.
-        let (near_low, near_high, far_low, far_high) = if aligned[0] && x == 0 {
-            (corners[0], corners[2], corners[4], corners[6])
-        } else if single_aligned_y {
-            (
-                lerp(alpha_x, corners[0], corners[1]),
-                0.0,
-                lerp(alpha_x, corners[4], corners[5]),
-                0.0,
-            )
-        } else {
-            (
-                lerp(alpha_x, corners[0], corners[1]),
-                lerp(alpha_x, corners[2], corners[3]),
-                lerp(alpha_x, corners[4], corners[5]),
-                lerp(alpha_x, corners[6], corners[7]),
-            )
-        };
-        let x_out = offset[0].wrapping_add(x) as usize;
-        for z in start[2]..=end[2] {
-            let z_out = offset[2].wrapping_add(z) as usize;
-            let index = volume
-                .index([x_out, y_out, z_out])
-                .ok_or(DensityError::VolumeTooLarge)?;
-            let end_idx = index
-                .checked_add(length)
-                .ok_or(DensityError::VolumeTooLarge)?;
-            let dst = output
-                .get_mut(index..end_idx)
-                .ok_or(DensityError::VolumeTooLarge)?;
-            // Bulk Z evaluation is affine from the near layer when `y_aligned` is true
-            // (except when the coarse grid has a single Z sample at z == 0).
-            if single_aligned_y {
-                let low = if aligned[2] && z == 0 {
-                    near_low
-                } else if !y_aligned || (z == 0 && coarse_z_is_one) {
-                    let alpha_z = z as f32 / cell_size[2] as f32;
-                    lerp(alpha_z, near_low, far_low)
-                } else {
-                    near_low + (far_low - near_low) * inv_z * z as f32
-                };
-                dst[0] = low;
-                continue;
-            }
-            let (low, high) = if aligned[2] && z == 0 {
-                (near_low, near_high)
-            } else if !y_aligned || (z == 0 && coarse_z_is_one) {
-                let alpha_z = z as f32 / cell_size[2] as f32;
+        // Hoist X-lerps outside `z in start[2]..=end[2]` and vectorize along contiguous Y.
+        for x in start[0]..=end[0] {
+            let alpha_x = x as f32 / cell_size[0] as f32;
+            // Along an exactly aligned axis every output point is a lattice vertex:
+            // the near corner is taken directly so the far corner never poisons via `0 * inf`.
+            let (near_low, near_high, far_low, far_high) = if aligned[0] && x == 0 {
+                (corners[0], corners[2], corners[4], corners[6])
+            } else if single_aligned_y {
                 (
-                    lerp(alpha_z, near_low, far_low),
-                    lerp(alpha_z, near_high, far_high),
+                    lerp(alpha_x, corners[0], corners[1]),
+                    0.0,
+                    lerp(alpha_x, corners[4], corners[5]),
+                    0.0,
                 )
             } else {
                 (
-                    near_low + (far_low - near_low) * inv_z * z as f32,
-                    near_high + (far_high - near_high) * inv_z * z as f32,
+                    lerp(alpha_x, corners[0], corners[1]),
+                    lerp(alpha_x, corners[2], corners[3]),
+                    lerp(alpha_x, corners[4], corners[5]),
+                    lerp(alpha_x, corners[6], corners[7]),
                 )
             };
-            let increment = (high - low) * inv_y;
-            fill_y_run(s, dst, low, increment, start[1], zero_short_circuit);
+            let x_out = offset[0].wrapping_add(x) as usize;
+            for z in start[2]..=end[2] {
+                let z_out = offset[2].wrapping_add(z) as usize;
+                let index = volume
+                    .index([x_out, y_out, z_out])
+                    .ok_or(DensityError::VolumeTooLarge)?;
+                let end_idx = index
+                    .checked_add(length)
+                    .ok_or(DensityError::VolumeTooLarge)?;
+                let dst = output
+                    .get_mut(index..end_idx)
+                    .ok_or(DensityError::VolumeTooLarge)?;
+                // Bulk Z evaluation is affine from the near layer when `y_aligned` is true
+                // (except when the coarse grid has a single Z sample at z == 0).
+                if single_aligned_y {
+                    let low = if aligned[2] && z == 0 {
+                        near_low
+                    } else if !y_aligned || (z == 0 && coarse_z_is_one) {
+                        let alpha_z = z as f32 / cell_size[2] as f32;
+                        lerp(alpha_z, near_low, far_low)
+                    } else {
+                        near_low + (far_low - near_low) * inv_z * z as f32
+                    };
+                    dst[0] = low;
+                    continue;
+                }
+                let (low, high) = if aligned[2] && z == 0 {
+                    (near_low, near_high)
+                } else if !y_aligned || (z == 0 && coarse_z_is_one) {
+                    let alpha_z = z as f32 / cell_size[2] as f32;
+                    (
+                        lerp(alpha_z, near_low, far_low),
+                        lerp(alpha_z, near_high, far_high),
+                    )
+                } else {
+                    (
+                        near_low + (far_low - near_low) * inv_z * z as f32,
+                        near_high + (far_high - near_high) * inv_z * z as f32,
+                    )
+                };
+                let increment = (high - low) * inv_y;
+                fill_y_run(s, dst, low, increment, start[1], zero_short_circuit);
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 horizon_simd::kernel! {
@@ -1418,7 +1420,7 @@ horizon_simd::kernel! {
                         samples[col01 + y1],
                         samples[col11 + y1],
                     ];
-                    fill_cell_simd(
+                    InterpolatedSampler::fill_cell(
                         s,
                         output,
                         volume,
