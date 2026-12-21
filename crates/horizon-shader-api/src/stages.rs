@@ -1979,7 +1979,6 @@ impl StageKind {
     /// functions, `names_lights`) the light sources are there. With `step` (the pack has
     /// `[ray_tracing] step = true` and the stage's files name one of `STEP_NAMES`, `names_step`)
     /// so is `trace_step` with its names.
-    #[allow(clippy::too_many_arguments)]
     fn prelude_rays(
         self,
         tracing: Tracing,
@@ -2215,6 +2214,9 @@ pub const POST_OPAQUE_COLOR_BINDING: u32 = 15;
 
 /// The solid terrain's albedo in post and compute stages under `[material] surface_albedo`.
 pub const POST_ALBEDO_BINDING: u32 = 12;
+
+/// Where the first-person hand drew in post and compute stages under `[entity] hand = "scene"`.
+pub const POST_HAND_MASK_BINDING: u32 = 64;
 
 /// The motion guide's declarations, at `MOTION_BINDING`. The raw texture holds the engine's
 /// objects (`frame_gen/motion.wgsl`): z 1 a matched one with xy its delta, w 1 one with nothing
@@ -2848,6 +2850,11 @@ pub(crate) fn compose_traced(
         if m.surface_albedo {
             prelude += &format!(
                 "@group({GROUP}) @binding({POST_ALBEDO_BINDING}) var scene_albedo: texture_2d<u32>;\n"
+            );
+        }
+        if m.entity_hand == crate::manifest::Hand::Scene {
+            prelude += &format!(
+                "@group({GROUP}) @binding({POST_HAND_MASK_BINDING}) var hand_mask: texture_2d<f32>;\n"
             );
         }
         // `horizon_` is reserved. Unchanged stages that don't use the helper keep the old WGSL.

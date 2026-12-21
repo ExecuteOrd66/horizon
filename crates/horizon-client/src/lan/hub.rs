@@ -984,10 +984,17 @@ impl AwayInbox {
             let Some(queue) = inbox.get_mut(conn) else {
                 continue;
             };
+            // An emptied queue stays: the connection's next event reuses its buffer instead of growing a new one
+            // every tick. `take_all` (the player leaving the regions) removes it, and so does the end of the
+            // connection here: nothing more comes for it.
+            let mut ended = false;
             while queue.front().is_some_and(|(e, _)| handles(e)) {
-                out.extend(queue.pop_front());
+                if let Some(held) = queue.pop_front() {
+                    ended |= matches!(held.0, NetEvent::Left(..) | NetEvent::Kicked { .. });
+                    out.push(held);
+                }
             }
-            if queue.is_empty() {
+            if ended && queue.is_empty() {
                 inbox.remove(conn);
             }
         }
@@ -1040,7 +1047,7 @@ impl Hub {
 
     /// What a region's hub reads of the server's each tick: the rules and settings the game set on it.
     pub fn copy_region_settings(&mut self, from: &Hub) {
-        self.ticks = from.ticks;
+        self.ticks = self.ticks.max(from.ticks);
         self.movement_checks = from.movement_checks;
         self.immediate_respawn = from.immediate_respawn;
         self.reduced_debug_info = from.reduced_debug_info;
@@ -1187,6 +1194,7 @@ impl Hub {
     /// A region's hub that is merged into this one: its guests and what its tick left. They were never home,
     /// so unlike [`Hub::take_guests_back`] nothing of the server's roster changes hands.
     pub fn take_peer_guests(&mut self, peer: &mut Hub) {
+        self.ticks = self.ticks.max(peer.ticks);
         for guest in peer.guests.iter() {
             guest.trace_handoff("merge");
         }
@@ -1211,6 +1219,7 @@ impl Hub {
 
     /// A region hub's guests back, with what its tick left for this hub.
     pub fn take_guests_back(&mut self, region: &mut Hub) {
+        self.ticks = self.ticks.max(region.ticks);
         // What the server sent their clients of the scoreboard meanwhile.
         let mut guests = region.guests.take_rows();
         for g in &mut guests {
@@ -1539,11 +1548,9 @@ impl Hub {
     }
     /// Whether players are in other hubs.
     pub fn has_roster_others(&self) -> bool {
-        !self
-            .lan
+        self.lan
             .shared
-            .roster_others(|c| self.guest(c).is_some())
-            .is_empty()
+            .has_roster_others(|c| self.guest(c).is_some())
     }
     /// Puts this hub's placed players in the shared roster (or refreshes their entries).
     pub fn publish_roster(&self) {
@@ -3560,14 +3567,13 @@ impl Hub {
         self.finish_fake_kicks(&mut events);
         self.expire_arrivals(&mut events);
         let mut credits = Vec::new();
-        let mut polled = std::mem::take(&mut self.replay);
-        polled.extend(
-            self.lan
-                .poll()
-                .into_iter()
-                .map(|receipt| receipt.into_parts()),
-        );
-        for (event, credit) in polled {
+        // The events held over come first, then this tick's: read in turn, not gathered into one more Vec.
+        let held_over = std::mem::take(&mut self.replay);
+        let received = self.lan.poll();
+        for (event, credit) in held_over
+            .into_iter()
+            .chain(received.into_iter().map(|receipt| receipt.into_parts()))
+        {
             let for_away = match &event {
                 NetEvent::Packet(conn, ..)
                 | NetEvent::Left(conn, _)
@@ -3614,7 +3620,10 @@ impl Hub {
                 self.kick(conn, translatable("disconnect.timeout", &[]));
             }
         }
-        events.push(HostEvent::InputCredits(credits));
+        // The event only releases the credits: with none to release there is nothing to send.
+        if !credits.is_empty() {
+            events.push(HostEvent::InputCredits(credits));
+        }
         events
     }
 
@@ -4411,7 +4420,10 @@ impl Hub {
         for (event, credit) in std::mem::take(&mut self.replay) {
             self.handle_net_event(event, credit, ctx, &mut events, &mut credits);
         }
-        events.push(HostEvent::InputCredits(credits));
+        // The event only releases the credits: with none to release there is nothing to send.
+        if !credits.is_empty() {
+            events.push(HostEvent::InputCredits(credits));
+        }
         events
     }
 
@@ -4644,6 +4656,9 @@ impl Hub {
                     if g.negotiated_attachment_sync() {
                         g.far_sent_chunks.extend(far_keys.clone());
                     }
+                }
+                if self.singleplayer_owner == Some(g.uuid) {
+                    super::handoff::sent(g.dimension, near_keys.clone().chain(far_keys.clone()));
                 }
                 g.sent_chunks.extend(near_keys.chain(far_keys));
                 g.far_cursor -= far.partition_point(|&idx| idx < g.far_cursor);
@@ -5447,6 +5462,7 @@ impl Hub {
     /// held by a recycled region shell without touching shared terrain view definitions or player
     /// assignments.
     pub fn reset_region_shell(&mut self) {
+        self.ticks = 0;
         self.encoder.forget_cache();
         self.clear_terrain_cache();
         self.entities.clear();
@@ -6279,6 +6295,7 @@ impl Hub {
                 self.guests
                     .update(i, |guest| guest.last_action_tick = value);
             }
+            self.anticheat_packets_heard(i, &packet, events);
             match packet {
                 // hasClientLoaded: these handlers ignore the player's actions until
                 // the client says the level around it is loaded (or 60 ticks pass),
