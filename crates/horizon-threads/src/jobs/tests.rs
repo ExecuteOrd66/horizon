@@ -534,42 +534,33 @@ fn worker_slots_and_parkers_are_cache_line_padded() {
 }
 
 #[test]
-fn quiet_source_scan_is_throttled_under_high_job_rate() {
-    struct CountingIdle {
-        next_calls: AtomicUsize,
-    }
-    impl Source for CountingIdle {
+fn quiet_source_scan_is_throttled() {
+    struct Idled(AtomicBool);
+    impl Source for Idled {
         fn next(&self) -> Option<Rank> {
-            self.next_calls.fetch_add(1, Ordering::Relaxed);
             None
         }
         fn run(&self, _worker: usize) -> bool {
             false
         }
+        fn idle(&self, _worker: usize) {
+            self.0.store(true, Ordering::SeqCst);
+        }
     }
+    // Times handed in, well past the 5 s release delay the workers themselves wait.
     let pool = Pool::with_idle_release(2, "test-throttle", Duration::from_secs(5));
-    let idle = Arc::new(CountingIdle {
-        next_calls: AtomicUsize::new(0),
-    });
-    let busy = Arc::new(Counter {
-        left: Mutex::new(2_000),
-        done: AtomicUsize::new(0),
-        per_worker: PerWorker::new(pool.threads()),
-        idle: AtomicBool::new(false),
-        all_idle: AtomicBool::new(false),
-    });
-    let _idle_reg = pool.register(idle.clone());
-    let busy_reg = pool.register(busy.clone());
-    busy_reg.notify_all();
-    wait_until("busy jobs did not finish", || {
-        busy.done.load(Ordering::Relaxed) == 2_000
-    });
-    // Each job completion used to call `release_quiet_sources`, polling `idle.next()`
-    // in addition to `choose_job` (total ~4000+ calls). With 1 s throttling, a sub-second
-    // burst triggers at most one quiet scan, keeping `next_calls` close to 1 per job.
-    let calls = idle.next_calls.load(Ordering::Relaxed);
+    let first = Arc::new(Idled(AtomicBool::new(false)));
+    let second = Arc::new(Idled(AtomicBool::new(false)));
+    let _first = pool.register(first.clone());
+    let scan = pool.inner.now_nanos() + Duration::from_secs(10).as_nanos() as u64;
+    release_quiet_sources(&pool.inner, scan);
+    assert!(first.0.load(Ordering::SeqCst));
+    let _second = pool.register(second.clone());
+    release_quiet_sources(&pool.inner, scan + pool.inner.quiet_check_nanos - 1);
     assert!(
-        calls < 2_500,
-        "expected throttled quiet scans (<2500 next() polls for 2000 jobs), got {calls}"
+        !second.0.load(Ordering::SeqCst),
+        "scanned twice in one window"
     );
+    release_quiet_sources(&pool.inner, scan + pool.inner.quiet_check_nanos);
+    assert!(second.0.load(Ordering::SeqCst));
 }
