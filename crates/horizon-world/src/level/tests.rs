@@ -4365,6 +4365,34 @@ fn torch_survives_on_a_box_opening_down_but_not_on_an_open_lid() {
 
 #[test]
 #[ignore = "daily"]
+fn destroying_a_no_loot_block_still_reports_drop_resources() {
+    let mut w = world!();
+    let head_pos = BlockPos::new(0, 5, 0);
+    let head = w.id("piston_head", &[("facing", "north")]);
+    assert!(
+        w.b().data(head).no_loot,
+        "piston_head is built with noLootTable"
+    );
+    let stone = w.id("stone", &[]);
+    assert!(!w.b().data(stone).no_loot, "stone has a loot table");
+    w.put(head_pos, head);
+    w.level.events.clear();
+    assert!(
+        w.f.behaviours
+            .destroy_block(&mut w.level, &mut w.ticks, head_pos, true)
+    );
+    assert_eq!(w.get(head_pos), w.b().air());
+    assert!(
+        w.level
+            .events
+            .iter()
+            .any(|e| matches!(e, LevelEvent::DropResources { pos, state } if *pos == head_pos && *state == head)),
+        "the drop event still reaches listeners for a no-loot block"
+    );
+}
+
+#[test]
+#[ignore = "daily"]
 fn creative_breaking_piston_head_does_not_drop_piston() {
     for (piston_name, head_type) in [("piston", "normal"), ("sticky_piston", "sticky")] {
         let mut w = world!();
@@ -4557,6 +4585,45 @@ fn wire_uses_the_positioned_face_of_an_open_shulker_beside_it() {
     assert_eq!(east(&mut w), "up", "a shut box is a full cube");
     w.put(relative, w.id("stone", &[]));
     assert_eq!(east(&mut w), "up", "a plain neighbour is unchanged");
+}
+
+#[test]
+#[ignore = "daily"]
+fn wire_down_shape_update_reads_the_given_neighbour_state() {
+    // VanillaBlockUpdateOracle mode "shape" on redstone_wire, direction down:
+    // the neighbour state supplied with the queued update decides whether the
+    // wire survives, even when it differs from the live block below. The
+    // expectation is the vanilla oracle's `shape 6727` (kept) / `shape 0`
+    // (air) output.
+    let mut w = world!();
+    let origin = BlockPos::new(0, 3, 0);
+    let below = origin.offset(0, -1, 0);
+    let wire = w.id("redstone_wire", &[]);
+    let stone = w.id("stone", &[]);
+    let hopper = w.id("hopper", &[("facing", "down")]);
+    let air = w.b().air();
+    w.put(origin, wire);
+    let shape = |w: &mut World<'_>, neighbour| {
+        w.f.behaviours.update_shape(
+            &mut w.level,
+            &mut w.ticks,
+            wire,
+            origin,
+            Direction::Down,
+            below,
+            neighbour,
+        )
+    };
+    assert_eq!(shape(&mut w, stone), wire, "queued stone support");
+    assert_eq!(shape(&mut w, hopper), wire, "queued hopper support");
+    assert_eq!(shape(&mut w, air), air, "queued air support");
+    w.put(below, hopper);
+    assert_eq!(
+        shape(&mut w, stone),
+        wire,
+        "queued stone wins over live hopper"
+    );
+    assert_eq!(shape(&mut w, air), air, "queued air wins over live hopper");
 }
 
 #[test]
