@@ -44,6 +44,7 @@ mod wasm;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86;
 
+pub mod closest;
 pub mod light;
 pub mod swar;
 pub mod unpack;
