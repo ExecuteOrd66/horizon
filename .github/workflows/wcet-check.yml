@@ -1,0 +1,179 @@
+name: wcet-check
+# Fast contributor-facing WCET, hot-loop stall, and thread-hygiene regression gate.
+# - `thread-hygiene` runs on EVERY pull request touching any crate under `crates/**` or `Cargo.lock`.
+# - `wcet-asm-mca` runs only when hot SIMD/core/world/render crates or WCET tooling change, building
+#   both x86-64 examples and AArch64 object archives (`--target aarch64-unknown-linux-gnu`, no linker)
+#   and gating >5% llvm-mca regressions against `HEAD^1` across ARM Cortex-A55/A53 and desktop x86-64.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'tools/wcet_thread_check.py'
+      - 'tools/wcet_manifest.json'
+      - 'tools/wcet_thread_baseline.json'
+      - 'tools/test_wcet_thread_check.py'
+      - '.github/workflows/wcet-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wcet-check-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  HORIZON_TELEMETRY_URL: "off"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  thread-hygiene:
+    name: wcet (thread & cache-line hygiene)
+    runs-on: ${{ vars.SELF_HOSTED_CI == 'all' && fromJSON('["self-hosted", "linux", "horizon-checks"]') || 'blacksmith-2vcpu-ubuntu-2404' }}
+    timeout-minutes: 10
+    outputs:
+      run_asm_mca: ${{ steps.scope.outputs.run_asm_mca }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: startsWith(runner.name, 'blacksmith-')
+        with:
+          python-version: '3.12'
+      - name: Decide whether hot-kernel asm/mca checks should run
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ] || ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            echo "run_asm_mca=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only HEAD^1 HEAD | grep -Eq '^(crates/(horizon-simd|horizon-core|horizon-world|horizon-client-render)/|tools/wcet_|tools/test_wcet_thread_check\.py|\.github/workflows/wcet-check\.yml)'; then
+            echo "run_asm_mca=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_asm_mca=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check thread-boundary and cache-line hygiene
+        run: python3 tools/wcet_thread_check.py threads --github-summary
+      - name: Test WCET & thread-hygiene gate tooling
+        run: python3 -m unittest tools/test_wcet_thread_check.py
+
+  wcet-asm-mca:
+    name: wcet (hot-kernel asm & ARM64/x86-64 llvm-mca)
+    needs: thread-hygiene
+    if: needs.thread-hygiene.outputs.run_asm_mca == 'true'
+    runs-on: ${{ vars.SELF_HOSTED_CI == 'all' && fromJSON('["self-hosted", "linux", "horizon-checks"]') || 'blacksmith-8vcpu-ubuntu-2404' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: startsWith(runner.name, 'blacksmith-')
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: startsWith(runner.name, 'blacksmith-')
+        with:
+          shared-key: wcet-check-fast
+          save-if: false
+      - name: Ensure matching LLVM 18 toolchain (llvm-objdump + llvm-mca)
+        run: |
+          set -euo pipefail
+          if [ ! -x /usr/lib/llvm-18/bin/llvm-mca ] || [ ! -x /usr/lib/llvm-18/bin/llvm-objdump ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends llvm-18
+          fi
+          test -x /usr/lib/llvm-18/bin/llvm-mca
+          test -x /usr/lib/llvm-18/bin/llvm-objdump
+          {
+            echo "LLVM_MCA=/usr/lib/llvm-18/bin/llvm-mca"
+            echo "LLVM_OBJDUMP=/usr/lib/llvm-18/bin/llvm-objdump"
+          } >> "$GITHUB_ENV"
+      - name: Build hot-kernel head artifacts (x86-64 + AArch64 object archive)
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile fast \
+            -p horizon-simd --example unpack_bench \
+            -p horizon-core --example perlin_volume_bench
+          # AArch64 library archive compiles NEON object code with zero cross-linker required.
+          cargo build --locked --profile fast \
+            -p horizon-simd --lib --target aarch64-unknown-linux-gnu
+      - name: Run disassembly stall and baseline ISA checks (x86-64 + AArch64)
+        run: |
+          set -euo pipefail
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          unpack_bin="$target_dir/fast/examples/unpack_bench"
+          perlin_bin="$target_dir/fast/examples/perlin_volume_bench"
+          arm_simd_rlib="$target_dir/aarch64-unknown-linux-gnu/fast/libhorizon_simd.rlib"
+          # Strict gate on x86-64 unpack_bench + AArch64 NEON horizon-simd archive.
+          python3 tools/wcet_thread_check.py asm \
+            --manifest tools/wcet_manifest.json \
+            --require-kernel server.simd_unpack \
+            --github-summary \
+            "$unpack_bin" "$arm_simd_rlib"
+          # Advisory report on perlin_volume_bench while pre-existing in-loop vzeroupper calls are tracked.
+          python3 tools/wcet_thread_check.py asm \
+            --manifest tools/wcet_manifest.json \
+            --require-kernel worldgen.perlin_noise \
+            --report-only \
+            --github-summary \
+            "$perlin_bin"
+      - name: Run cross-architecture llvm-mca throughput analysis (ARM Cortex-A55/A53 + desktop x86-64)
+        run: |
+          set -euo pipefail
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          unpack_bin="$target_dir/fast/examples/unpack_bench"
+          perlin_bin="$target_dir/fast/examples/perlin_volume_bench"
+          arm_simd_rlib="$target_dir/aarch64-unknown-linux-gnu/fast/libhorizon_simd.rlib"
+          python3 tools/wcet_thread_check.py mca \
+            --manifest tools/wcet_manifest.json \
+            --require-kernel server.simd_unpack \
+            --require-kernel worldgen.perlin_noise \
+            --json "$RUNNER_TEMP/wcet-mca-head.json" \
+            --github-summary \
+            "$arm_simd_rlib" "$unpack_bin" "$perlin_bin"
+      - name: Compare llvm-mca against base commit (flag >5% regressions on any target CPU)
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            echo "::warning::HEAD^1 not available; skipping base vs head diff-mca"
+            exit 0
+          fi
+          base_wt="$RUNNER_TEMP/wcet-base-wt"
+          base_target="$RUNNER_TEMP/wcet-base-target"
+          git worktree remove --force "$base_wt" 2>/dev/null || rm -rf "$base_wt"
+          git worktree add --detach "$base_wt" HEAD^1
+          trap 'git worktree remove --force "$base_wt" 2>/dev/null || rm -rf "$base_wt"' EXIT
+          (
+            cd "$base_wt"
+            CARGO_TARGET_DIR="$base_target" cargo build --locked --profile fast \
+              -p horizon-simd --example unpack_bench \
+              -p horizon-core --example perlin_volume_bench
+            CARGO_TARGET_DIR="$base_target" cargo build --locked --profile fast \
+              -p horizon-simd --lib --target aarch64-unknown-linux-gnu
+          )
+          python3 tools/wcet_thread_check.py mca \
+            --manifest tools/wcet_manifest.json \
+            --allow-empty \
+            --json "$RUNNER_TEMP/wcet-mca-base.json" \
+            --markdown /dev/null \
+            "$base_target/aarch64-unknown-linux-gnu/fast/libhorizon_simd.rlib" \
+            "$base_target/fast/examples/unpack_bench" \
+            "$base_target/fast/examples/perlin_volume_bench"
+          python3 tools/wcet_thread_check.py diff-mca \
+            --threshold 5.0 \
+            --github-summary \
+            "$RUNNER_TEMP/wcet-mca-base.json" \
+            "$RUNNER_TEMP/wcet-mca-head.json"
