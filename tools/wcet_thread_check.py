@@ -239,6 +239,8 @@ def load_manifest(path: str | Path | None = None, *, domain: str = "all") -> tup
     """Load declarative WCET manifest JSON and compile kernel matchers."""
     manifest_path = Path(path) if path else DEFAULT_MANIFEST_PATH
     if not manifest_path.exists():
+        if path:
+            raise FileNotFoundError(f"manifest not found: {manifest_path}")
         return {}, []
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     specs: list[KernelSpec] = []
@@ -774,7 +776,8 @@ def _base_lock_mnemonic(mnemonic: str) -> str:
 
 def _is_masked_store(operands: str, intel_syntax: bool) -> bool:
     """In AT&T syntax `vmaskmovps %ymm_src, %ymm_mask, (%mem)` has memory as the final operand."""
-    ops = [part.strip() for part in operands.split(",")]
+    # Split on operand commas only, not those inside `(%rdi,%rax,4)` / `[..]`.
+    ops = [part.strip() for part in re.split(r",(?![^()\[\]]*[)\]])", operands)]
     if not ops:
         return True
     if intel_syntax:
@@ -1746,6 +1749,9 @@ def cmd_mca(args: argparse.Namespace) -> int:
     mca_attempts = 0
     mca_errors = 0
     has_compiled_input = any(Path(p).suffix.lower() not in (".s", ".asm") for p in args.inputs)
+    # Address-independent loop_rank per (arch, kernel_id|canonical_symbol), shared by all inputs
+    # so two symbols of one kernel never get the same diff-mca key.
+    rank_counters: dict[tuple[str, str], int] = {}
 
     for input_path in args.inputs:
         p = Path(input_path)
@@ -1762,7 +1768,7 @@ def cmd_mca(args: argparse.Namespace) -> int:
             if spec is not None:
                 matched_kernel_ids.add(spec.id)
 
-            if not is_asm_file and not args.all_symbols:
+            if not args.all_symbols and (compiled_custom or not is_asm_file):
                 if compiled_custom:
                     if not any(rx.search(sym.name) for rx in compiled_custom):
                         continue
@@ -1810,8 +1816,6 @@ def cmd_mca(args: argparse.Namespace) -> int:
         )
         selected = candidate_loops[: args.max_loops]
 
-        # Assign stable, address-independent loop_rank per (arch, kernel_id|canonical_symbol).
-        rank_counters: dict[tuple[str, str], int] = {}
         for lp in selected:
             seen_arches.add(lp.arch)
             canon_sym = canonical_symbol(lp.symbol)
@@ -2083,6 +2087,8 @@ THREAD_SPAWN_RE = re.compile(
 THREAD_BUILDER_IMPORT_RE = re.compile(r"\buse\s+std::thread::(?:Builder|\{[^}]*\bBuilder\b)")
 THREAD_SPAWN_IMPORT_RE = re.compile(r"\buse\s+std::thread::(?:spawn|\{[^}]*\bspawn\b)")
 THREAD_SCOPE_IMPORT_RE = re.compile(r"\buse\s+std::thread::(?:scope|\{[^}]*\bscope\b)")
+THREAD_USE_RE = re.compile(r"\buse\s+std::thread::([^;]*);")
+THREAD_ALIAS_RE = re.compile(r"\b(spawn|scope|Builder)\s+as\s+(\w+)")
 THREAD_BUILDER_BARE_RE = re.compile(r"\bBuilder::new\s*\(")
 THREAD_SPAWN_BARE_RE = re.compile(r"(?<![A-Za-z0-9_.:])spawn\s*\(")
 THREAD_SCOPE_BARE_RE = re.compile(r"(?<![A-Za-z0-9_.:])scope\s*\(")
@@ -2101,7 +2107,10 @@ UNPADDED_ARRAY_RE = re.compile(
 PADDED_HINT_RE = re.compile(r"\b(?:Cache)?Padded\s*<|#\s*\[\s*repr\s*\([^)]*align\s*\(\s*(?:64|128)\s*\)")
 
 # Only skip pure `#[cfg(test)]` or `#[cfg(all(test, ...))]` (NOT `cfg(any(test, feature = ...))`).
-CFG_TEST_ATTR_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b[^)]*\))\s*\)")
+# `test` must be a direct conjunct, so `all(unix, not(test))` is production code.
+CFG_TEST_ATTR_RE = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*(?:[\w\s=,]*,)?\s*test\s*(?:,[^\]]*)?\))\s*\)"
+)
 
 # C-speed regexes for stripping Rust comments, strings, and char literals while preserving newlines.
 _RUST_LEX_FAST_RE = re.compile(
@@ -2180,6 +2189,11 @@ def scan_rust_source_threads(source: str, rel_posix: str) -> list[ThreadViolatio
     has_bare_builder_import = bool(THREAD_BUILDER_IMPORT_RE.search(clean_full))
     has_bare_spawn_import = bool(THREAD_SPAWN_IMPORT_RE.search(clean_full))
     has_bare_scope_import = bool(THREAD_SCOPE_IMPORT_RE.search(clean_full))
+    alias_res = [
+        re.compile(rf"\b{alias}::new\s*\(" if item == "Builder" else rf"(?<![A-Za-z0-9_.:]){alias}\s*\(")
+        for use in THREAD_USE_RE.findall(clean_full)
+        for item, alias in THREAD_ALIAS_RE.findall(use)
+    ]
     allow_thread = _is_horizon_threads_path(rel_posix)
     allow_rayon = _is_rayon_allowed_path(rel_posix)
 
@@ -2246,6 +2260,7 @@ def scan_rust_source_threads(source: str, rel_posix: str) -> list[ThreadViolatio
             or (has_bare_builder_import and THREAD_BUILDER_BARE_RE.search(clean))
             or (has_bare_spawn_import and THREAD_SPAWN_BARE_RE.search(clean))
             or (has_bare_scope_import and THREAD_SCOPE_BARE_RE.search(clean))
+            or any(rx.search(clean) for rx in alias_res)
         ):
             violations.append(
                 ThreadViolation(
@@ -2722,6 +2737,9 @@ def cmd_tail_diff(args: argparse.Namespace) -> int:
     )
     if diff["tail_regression_count"] > 0 or diff["wcet_breach_count"] > 0:
         return 1
+    if not args.allow_empty and not any(row["metrics"] for row in diff["rows"]):
+        print("::error::tail-diff: base and head share no tail metrics (--allow-empty to accept)", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -2838,6 +2856,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=round(WCET_TICK_BUDGET_MS, 2),
         help="Single-tick WCET budget in ms (default: 38.46).",
     )
+    p_tail.add_argument("--allow-empty", action="store_true", help="Accept reports with no shared tail metrics.")
     p_tail.add_argument("--min-delta-ms", type=float, default=0.1, help="Minimum absolute ms increase to flag (default: 0.1).")
     p_tail.add_argument("--json", default=None, help="Write JSON diff to path (or '-' for stdout).")
     p_tail.add_argument("--markdown", default=None, help="Write Markdown diff to path (or '-' for stdout).")

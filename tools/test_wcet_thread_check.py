@@ -496,6 +496,33 @@ pub fn compiled_in_non_test_feature_too() {
         self.assertEqual(len(res_ratchet["ratchet_candidates"]), 1)
 
 
+class ReviewRegressionTests(unittest.TestCase):
+    def test_not_test_cfg_and_renamed_thread_imports_are_scanned(self):
+        source = (
+            "use std::thread::{spawn as start};\n"
+            "#[cfg(all(unix, not(test)))]\nfn run() {\n    start(|| {});\n}\n"
+            "#[cfg(all(unix, test))]\nfn check() {\n    start(|| {});\n}\n"
+        )
+        found = wtc.scan_rust_source_threads(source, "crates/horizon-core/src/x.rs")
+        self.assertEqual([v.line for v in found], [4])
+
+    def test_masked_store_with_indexed_address_is_a_store(self):
+        self.assertTrue(wtc._is_masked_store("%ymm4, %ymm3, (%rdi,%rax,4)", False))
+        self.assertFalse(wtc._is_masked_store("(%rdi,%rax,4), %ymm3, %ymm4", False))
+
+    def test_missing_explicit_manifest_is_an_error(self):
+        with self.assertRaises(FileNotFoundError):
+            wtc.load_manifest("no-such-manifest.json")
+
+    def test_tail_diff_without_shared_metrics_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "empty.json"
+            report.write_text(json.dumps({"kind": "horizon-server-benchmark", "runs": []}))
+            args = ["tail-diff", str(report), str(report), "--json", str(Path(tmp) / "out.json")]
+            self.assertEqual(wtc.main(args), 1)
+            self.assertEqual(wtc.main(args + ["--allow-empty"]), 0)
+
+
 class TailDiffTests(unittest.TestCase):
     def test_perf_schema_detects_tail_regression_and_wcet_breach(self):
         base = {
