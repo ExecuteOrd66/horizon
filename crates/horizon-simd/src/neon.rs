@@ -8,6 +8,8 @@
 
 use core::arch::aarch64::*;
 
+pub(crate) mod light;
+
 use crate::{Isa, Simd, WithSimd, private};
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +81,14 @@ impl Simd for NeonToken {
         assert!(slice.len() >= 4);
         // SAFETY: `slice` has at least 4 readable `f32` elements and `vld1q_f32` is unaligned.
         unsafe { vld1q_f32(slice.as_ptr()) }
+    }
+    #[inline(always)]
+    fn load_repeat4_f32(self, slice: &[f32]) -> float32x4_t {
+        self.splat_f32(slice[0])
+    }
+    #[inline(always)]
+    fn load_repeat8_f32(self, slice: &[f32]) -> float32x4_t {
+        self.splat_f32(slice[0])
     }
     #[inline(always)]
     fn store_f32(self, slice: &mut [f32], value: float32x4_t) {

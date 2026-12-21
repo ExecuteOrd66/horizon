@@ -7,6 +7,8 @@
 
 use core::arch::wasm32::*;
 
+pub(crate) mod light;
+
 use crate::{Isa, Simd, WithSimd, private};
 
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +61,14 @@ impl Simd for Wasm128Token {
         assert!(slice.len() >= 4);
         // SAFETY: `slice` has at least 4 readable `f32` elements and `v128_load` is unaligned.
         unsafe { v128_load(slice.as_ptr().cast()) }
+    }
+    #[inline(always)]
+    fn load_repeat4_f32(self, slice: &[f32]) -> v128 {
+        self.splat_f32(slice[0])
+    }
+    #[inline(always)]
+    fn load_repeat8_f32(self, slice: &[f32]) -> v128 {
+        self.splat_f32(slice[0])
     }
     #[inline(always)]
     fn store_f32(self, slice: &mut [f32], value: v128) {
