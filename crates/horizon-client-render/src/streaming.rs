@@ -1763,7 +1763,13 @@ impl<G: ChunkGenerator> Jobs<G> {
                 Done::Lit(
                     x,
                     z,
-                    light_chunk_with_scratch(&borrow(&region), light, sky, scratch),
+                    light_chunk_with_scratch(
+                        &borrow(&region),
+                        light,
+                        sky,
+                        scratch,
+                        horizon_simd::Isa::detect(),
+                    ),
                     seq,
                 )
             }
