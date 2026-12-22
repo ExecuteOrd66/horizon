@@ -83,7 +83,7 @@ members = [
     "crates/horizon-mod-api-gen/dispatch-tests",
     "crates/horizon-mod-wasm/wire-loopback",
     "crates/cargo-horizon-mod",
-    "crates/horizon-wcet-core",
+    "crates/horizon-timing-analysis-core",
     "crates/horizon-port-pack",
     "crates/horizon-port-pack-cli",
     "crates/horizon-shaders",

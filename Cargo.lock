@@ -754,7 +754,7 @@ dependencies = [
  "horizon-mod-vocab",
  "horizon-port-pack",
  "horizon-release-sign",
- "horizon-wcet-core",
+ "horizon-timing-analysis-core",
  "libc",
  "ring",
  "rustc-demangle",
@@ -3592,7 +3592,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "horizon-wcet-core"
+name = "horizon-timing-analysis-core"
 version = "0.1.0"
 dependencies = [
  "serde",

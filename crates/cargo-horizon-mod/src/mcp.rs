@@ -1,13 +1,13 @@
 //! `cargo horizon-mod mcp`: offline MCP server (`2026-07-28` + `2025-06-18`) via `horizon_mcp`.
 
 use crate::wcet::analyze_path;
-use horizon_wcet_core::asm_mca::analyze_asm;
-use horizon_wcet_core::budgets::{Domain, resolve_targets};
-use horizon_wcet_core::cadence::{HookCadenceInfo, KNOWN_HOOK_CADENCES, classify_hook};
-use horizon_wcet_core::diff::diff_reports;
-use horizon_wcet_core::explain::{RULES, explain};
-use horizon_wcet_core::schema::WcetReport;
-use horizon_wcet_core::{AnalyzeOptions, trim_for_token_budget};
+use horizon_timing_analysis_core::asm_mca::analyze_asm;
+use horizon_timing_analysis_core::budgets::{Domain, resolve_targets};
+use horizon_timing_analysis_core::cadence::{HookCadenceInfo, KNOWN_HOOK_CADENCES, classify_hook};
+use horizon_timing_analysis_core::diff::diff_reports;
+use horizon_timing_analysis_core::explain::{RULES, explain};
+use horizon_timing_analysis_core::schema::WcetReport;
+use horizon_timing_analysis_core::{AnalyzeOptions, trim_for_token_budget};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

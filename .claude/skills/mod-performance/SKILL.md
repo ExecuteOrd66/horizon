@@ -1,11 +1,11 @@
 ---
 name: mod-performance
-description: Analyze and optimize Horizon code mods (native or WASM) using the advisory WCET SDK tools (`cargo horizon-mod wcet` and `cargo horizon-mod mcp`). Use when choosing hooks, fixing HW1001–HW1801 findings on per-tick/per-entity/per-block-entity/per-frame hooks, inspecting loop assembly with `llvm-mca`, or verifying changes with `mod_wcet_diff`.
+description: Analyze and optimize Horizon code mods (native or WASM) using the advisory static timing analysis / worst-case tick timing (WCET) SDK tools (`cargo horizon-mod wcet` and `cargo horizon-mod mcp`, backed by `horizon-timing-analysis-core`). Use when choosing hooks, fixing HW1001–HW1801 findings on per-tick/per-entity/per-block-entity/per-frame hooks, inspecting loop assembly with `llvm-mca`, or verifying changes with `mod_wcet_diff`.
 ---
 
-# Horizon Mod Performance & Advisory WCET
+# Horizon Mod Performance & Advisory Timing Analysis (WCET)
 
-Use Horizon's advisory WCET tooling before finishing any code mod. All results are **advisory only** — they never change exit codes of `build`, `check`, `fits`, `registry`, or packaging, never mutate shipped `.wasm`/`.hmod` artifacts, and never refuse, throttle, or unload a mod at runtime.
+Use Horizon's advisory static timing analysis — worst-case tick timing / worst-case execution time (WCET) tooling, powered by `horizon-timing-analysis-core` — before finishing any code mod. All results are **advisory only** — they never change exit codes of `build`, `check`, `fits`, `registry`, or packaging, never mutate shipped `.wasm`/`.hmod` artifacts, and never refuse, throttle, or unload a mod at runtime.
 
 Full human-readable reference: `docs/modding/src/how-to/performance.md`.
 

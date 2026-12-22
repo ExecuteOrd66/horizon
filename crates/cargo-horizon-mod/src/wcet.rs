@@ -1,11 +1,11 @@
 //! `cargo horizon-mod wcet`: advisory-only static WCET & performance guidance (P1 never-block, P4 read-only).
 
 use crate::cli::{Flag, Positionals, Spec};
-use horizon_wcet_core::budgets::{Domain, resolve_targets};
-use horizon_wcet_core::diff::diff_reports;
-use horizon_wcet_core::explain::{RULES, explain};
-use horizon_wcet_core::schema::{ReportStatus, SkippedItem, WcetReport};
-use horizon_wcet_core::{
+use horizon_timing_analysis_core::budgets::{Domain, resolve_targets};
+use horizon_timing_analysis_core::diff::diff_reports;
+use horizon_timing_analysis_core::explain::{RULES, explain};
+use horizon_timing_analysis_core::schema::{ReportStatus, SkippedItem, WcetReport};
+use horizon_timing_analysis_core::{
     AnalyzeOptions, analyze_content_mod, analyze_mod_dir, analyze_wasm_bytes, degraded_report,
     one_line_advisory, render_text_summary,
 };
@@ -274,7 +274,8 @@ fn read_hmod(path: &Path) -> Hmod {
     if let Ok(mut e) = arc.by_name("horizon-mod.toml") {
         let mut text = String::new();
         if e.read_to_string(&mut text).is_ok() {
-            let (mid, mver, _) = horizon_wcet_core::source_scan::parse_manifest_meta(&text);
+            let (mid, mver, _) =
+                horizon_timing_analysis_core::source_scan::parse_manifest_meta(&text);
             if let Some(s) = mid {
                 id = s;
             }

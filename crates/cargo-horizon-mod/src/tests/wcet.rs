@@ -7,7 +7,9 @@ use horizon_mcp::{
     VERSION_KEY,
 };
 use horizon_mod_package::{Package, index::Kind, manifest::sha512_of};
-use horizon_wcet_core::schema::{FORMAT, ReportStatus, SCHEMA_VERSION, Severity, WcetReport};
+use horizon_timing_analysis_core::schema::{
+    FORMAT, ReportStatus, SCHEMA_VERSION, Severity, WcetReport,
+};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;

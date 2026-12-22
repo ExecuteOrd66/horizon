@@ -49,7 +49,7 @@
     "horizon-guest-stack": "engine",
     "horizon-world": "engine",
     "cargo-horizon-mod": "tool",
-    "horizon-wcet-core": "tool",
+    "horizon-timing-analysis-core": "tool",
     "horizon-anticheat": "platform",
     "horizon-antidupe": "platform",
     "horizon-chat-filter": "platform",

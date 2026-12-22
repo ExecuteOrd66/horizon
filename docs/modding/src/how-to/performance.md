@@ -1,6 +1,6 @@
 # Performance and advisory WCET
 
-Horizon ships static worst-case execution time (WCET) guidance in `cargo horizon-mod` so you can spot expensive hot-path patterns on both entry-level ARM hardware and desktop x86-64 CPUs before players hit tick lag.
+Horizon ships static timing analysis — worst-case tick timing / worst-case execution time (WCET) guidance, powered by `horizon-timing-analysis-core` — in `cargo horizon-mod` so you can spot expensive hot-path patterns on both entry-level ARM hardware and desktop x86-64 CPUs before players hit tick lag.
 
 ## Advisory-only guarantee
 

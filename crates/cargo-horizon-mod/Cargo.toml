@@ -26,7 +26,7 @@ horizon-mod-vocab = { path = "../horizon-mod-vocab" }
 # The uses scan, the fit test, the surface search and its diff, over the fetched SDK's `surface.json`.
 horizon-mod-surface = { path = "../horizon-mod-surface" }
 horizon-mcp = { path = "../horizon-mcp" }
-horizon-wcet-core = { path = "../horizon-wcet-core" }
+horizon-timing-analysis-core = { path = "../horizon-timing-analysis-core" }
 horizon-release-sign = { path = "../horizon-release-sign" }
 horizon-port-pack = { path = "../horizon-port-pack" }
 # Horizon's hosts over https only, redirects included (already a dependency of `horizon-port-pack`).

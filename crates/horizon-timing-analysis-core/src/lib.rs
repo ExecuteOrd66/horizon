@@ -1,4 +1,5 @@
-//! Advisory-only WCET & performance guidance core for Horizon mods.
+//! Advisory-only static timing analysis (worst-case tick timing / WCET) and performance
+//! guidance core for Horizon mods.
 //!
 //! Hard invariants: `advisory_only: true`, severities strictly `Info | Notice | Warn`,
 //! `#![forbid(unsafe_code)]`, and zero mutation of mod artifacts.
