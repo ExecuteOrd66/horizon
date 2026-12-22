@@ -12,6 +12,7 @@ mod leaf_culling;
 mod lighting;
 pub mod meshlet;
 mod mod_geometry;
+mod mod_sprites;
 mod mod_tint;
 pub mod packed;
 mod pane;
@@ -39,6 +40,8 @@ use horizon_world::{
     registry::BlockStateId,
 };
 pub use mod_geometry::{ModelData, has_section_geometry, register_section_geometry};
+pub(crate) use mod_sprites::face_sprite_picker_sprites;
+pub use mod_sprites::{has_face_sprite_pickers, register_face_sprite_pickers};
 use mod_tint::ModLayer;
 pub use mod_tint::{
     ModTintValues, has_custom_block_tint_sources, register_block_tint_sources,
@@ -100,9 +103,7 @@ pub struct TerrainVertex {
 /// result), the fraction is exact below 2^23, and every float above is whole.
 #[inline]
 fn round_to_u16(v: f32) -> u16 {
-    let v = v.clamp(0.0, f32::from(u16::MAX));
-    let whole = v as u32;
-    (whole + u32::from(v - whole as f32 >= 0.5)) as u16
+    crate::fast_round::round_f32_to_u16(v)
 }
 /// Fixed-point steps per unit of `TerrainVertex` UVs, which span `[0, 2)`.
 pub const UV_STEPS: f32 = 32768.0;
@@ -574,7 +575,7 @@ impl QuadLook {
         let ao = |i: usize| (self.0[1] >> (8 * i) & 255) as f32;
         let corners = at.map(|(s, t)| {
             let w = bilinear_weights(s, t);
-            (0..4).map(|i| w[i] * ao(i)).sum::<f32>().round() as u32
+            crate::fast_round::round_f32_to_u32((0..4).map(|i| w[i] * ao(i)).sum::<f32>())
         });
         let ao = corners
             .iter()
@@ -938,6 +939,8 @@ fn visibility_rows(open: &[u16; 256]) -> u64 {
 #[cfg(test)]
 mod mod_geometry_tests;
 #[cfg(test)]
+mod mod_sprites_tests;
+#[cfg(test)]
 mod mod_tint_tests;
 #[cfg(test)]
 mod particle_tests;
@@ -1137,6 +1140,8 @@ pub struct MeshTables {
     mod_tints: mod_tint::ModTints,
     /// The mods' section geometry renderers (`add_section_geometry`), in registration order.
     section_geometry: Arc<[mod_geometry::Renderer]>,
+    /// The states mods pick face sprites for (`register_face_sprite_pickers`).
+    face_pickers: mod_sprites::FacePickers,
     /// Resource packs' Polytone block and fluid colormaps (#11486), and the water's.
     colormaps: Vec<Arc<crate::environment::Colormap>>,
     water_colormap: Option<u16>,
@@ -1448,12 +1453,19 @@ impl MeshTables {
             water_colormap: None,
             mod_tints: mod_tint::ModTints::default(),
             section_geometry: mod_geometry::registered(),
+            face_pickers: mod_sprites::FacePickers::new(
+                assets.registry,
+                &render.sprite_layers,
+                mod_sprites::registered(),
+            ),
         };
         if let Some(registered) = mod_tint::registered() {
             tables.apply_tint_layers(assets.registry, registered, mod_tint_values)?;
-        } else if !tables.section_geometry.is_empty() {
+        } else if !tables.section_geometry.is_empty() || !tables.face_pickers.is_empty() {
             tables.mod_tints.values =
-                Some(mod_tint_values.ok_or("section geometry needs game-prepared metadata")?);
+                Some(mod_tint_values.ok_or(
+                    "section geometry or a face sprite picker needs game-prepared metadata",
+                )?);
         }
         Ok(tables)
     }
@@ -3378,10 +3390,23 @@ impl Mesher<'_> {
                 count += 1;
             }
         };
+        // A mod's face sprite picker first: its faces skip the packs' connected textures.
+        let modded = if better_grass.is_none() && !self.tables.face_pickers.is_empty() {
+            self.tables.face_pickers.pick(
+                self.tables,
+                tints,
+                (id, face.layer as u16),
+                q.facing,
+                [world.x, world.y, world.z],
+                self.nether_shading,
+            )
+        } else {
+            None
+        };
         let neighbour = |n: [i32; 3]| pad.blocks[(cell as isize + step_index(n)) as usize];
         let fused = face
             .fusion
-            .filter(|_| better_grass.is_none())
+            .filter(|_| better_grass.is_none() && modded.is_none())
             .and_then(|rule| {
                 fusion.pick(
                     rule,
@@ -3410,6 +3435,8 @@ impl Mesher<'_> {
                 });
             }
             Pick::Tile(side.tile)
+        } else if let Some((tile, _)) = modded {
+            Pick::Tile(tile)
         } else if let Some(pick) = fused {
             pick
         } else if connected.is_empty() {
@@ -3442,7 +3469,7 @@ impl Mesher<'_> {
             };
             let p = q.positions[i];
             let color = if self.separate_ao {
-                let ao_byte = (ao_factor[i] * 255.0).round().clamp(0.0, 255.0) as u32;
+                let ao_byte = u32::from(crate::fast_round::round_f32_to_u8(ao_factor[i] * 255.0));
                 ao_byte << 24 | (pack_rgb(rgb) & 0x00FF_FFFF)
             } else if self.shader_pack {
                 for_shaders_format(emitting(pack_rgb(rgb), tier), None)
@@ -3465,7 +3492,10 @@ impl Mesher<'_> {
         // land where the neighbours are: on a pane, tiles take the cube's own UVs.
         let standard = || q.positions.map(|p| standard_uv(q.facing, p));
         let tiled = !matches!(pick, Pick::Keep);
-        let corners = if better_grass.is_some() || state.pane && tiled {
+        let corners = if let Some((_, rect)) = modded {
+            // The face's own texture, squeezed into the rectangle of the picked sprite.
+            vertices(tint, q.uv.map(|uv| mod_sprites::squeeze(uv, rect)))
+        } else if better_grass.is_some() || state.pane && tiled {
             vertices(tint, standard())
         } else {
             // The face's own UVs, already packed: no per-vertex rounding.
@@ -3725,7 +3755,10 @@ fn bilinear(c: &[(TerrainVertex, [f32; 2]); 4], s: f32, t: f32) -> (TerrainVerte
     // Packed bytes (colour, light) blend one by one.
     let bytes = |field: fn(&TerrainVertex) -> u32, count: u32| {
         (0..count)
-            .map(|k| (mix(&|c| (field(&c.0) >> (8 * k) & 255) as f32).round() as u32) << (8 * k))
+            .map(|k| {
+                crate::fast_round::round_f32_to_u32(mix(&|c| (field(&c.0) >> (8 * k) & 255) as f32))
+                    << (8 * k)
+            })
             .sum::<u32>()
     };
     let color = bytes(|v| v.color, 4);

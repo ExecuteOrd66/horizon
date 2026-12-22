@@ -4,7 +4,7 @@
 use horizon_core::nbt::{Compound, Tag};
 use horizon_core::paletted::{Kind, PalettedContainer, Strategy};
 use horizon_world::registry::BlockStateId;
-use std::sync::atomic::{AtomicI16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub mod block_entity;
@@ -404,18 +404,15 @@ fn global_any_at_least(blocks: &PalettedContainer, limit: u64) -> bool {
         })
 }
 
-/// Frees `columns` (`count` of them) on a short-lived thread of its own
-/// when there are many: a teleport or a dimension change drops a few
-/// thousand columns at once, and freeing their sections took the frame
-/// 15-20 ms. A few are freed here.
+/// Frees `columns` (`count` of them) on the persistent background freeing
+/// worker when there are many: a teleport, dimension change, or high render
+/// distance border crossing drops dozens to thousands of columns at once, and
+/// freeing their sections took the frame 15-20 ms. A few are freed inline here.
 pub fn free_columns<T: Send + 'static>(columns: T, count: usize) {
     if count < 64 {
         return;
     }
-    // Should the thread not start, the closure drops `columns` here.
-    let _ = std::thread::Builder::new()
-        .name("Chunk freeing".into())
-        .spawn(move || drop(columns));
+    crate::background_free::defer(columns);
 }
 
 /// Sizes the block states' global palette for a registry of `states`.
@@ -613,10 +610,8 @@ impl Light {
     }
     /// Both kinds kept per block, whether or not they vary (tests and fixtures that need the form).
     pub fn full(light: &[u8; 4096]) -> Self {
-        Self::Full(Box::new(FullLight {
-            sky: NibbleRows::from_high(light),
-            block: NibbleRows::from_low(light),
-        }))
+        let (sky, block) = NibbleRows::from_high_and_low(light);
+        Self::Full(Box::new(FullLight { sky, block }))
     }
     fn classify(light: &[u8; 4096]) -> (bool, bool, u8) {
         let first = light[0];
@@ -646,10 +641,7 @@ impl Light {
             Self::Uniform(v) => out.fill(*v),
             Self::Sky(rows, block) => rows.copy_run(at, out, 4, *block, false),
             Self::Block(rows, sky) => rows.copy_run(at, out, 0, *sky << 4, false),
-            Self::Full(full) => {
-                full.sky.copy_run(at, out, 4, 0, false);
-                full.block.copy_run(at, out, 0, 0, true);
-            }
+            Self::Full(full) => NibbleRows::copy_both_runs(&full.sky, &full.block, at, out),
         }
     }
     /// The packed light of every block, in index order.
@@ -663,23 +655,30 @@ impl Light {
             }
         }
     }
-    /// One kind of light as `DataLayer` bytes appended to `out` (2,048 of them).
-    pub fn extend_layer(&self, sky: bool, out: &mut Vec<u8>) {
+    /// One kind of light as `DataLayer` bytes into `out` (2,048 bytes, zero allocation).
+    pub fn write_layer(&self, sky: bool, out: &mut [u8; 2048]) {
         let rows = match (self, sky) {
             (Self::Sky(rows, _), true) | (Self::Block(rows, _), false) => rows,
             (Self::Full(full), true) => &full.sky,
             (Self::Full(full), false) => &full.block,
             (Self::Uniform(v), _) => {
                 let v = if sky { v >> 4 } else { v & 15 };
-                out.resize(out.len() + 2048, v | v << 4);
+                out.fill(v | (v << 4));
                 return;
             }
             (Self::Sky(_, v), false) | (Self::Block(_, v), true) => {
-                out.resize(out.len() + 2048, v | v << 4);
+                out.fill(v | (v << 4));
                 return;
             }
         };
-        rows.extend_layer(out);
+        rows.write_layer(out);
+    }
+    /// One kind of light as `DataLayer` bytes appended to `out` (2,048 of them).
+    pub fn extend_layer(&self, sky: bool, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.resize(start + 2048, 0);
+        let dst: &mut [u8; 2048] = (&mut out[start..]).try_into().expect("resized by 2048");
+        self.write_layer(sky, dst);
     }
     /// Whether any block's packed light has a bit of `mask` set.
     pub fn any(&self, mask: u8) -> bool {
@@ -769,6 +768,11 @@ const MAX_PENDING_WRITES: usize = 4096;
 struct Heights {
     heights: OnceLock<Box<[AtomicI16; 256]>>,
     stale: [AtomicU64; 4],
+    /// The height all 256 columns hold, as `UNIFORM | height as u16`, or 0: not known to be
+    /// one height. It answers a read from the chunk record alone, where reading `heights` for
+    /// a random column is a cache miss (every natural spawn attempt's). Set only along with
+    /// `heights`, and dropped by any write that can move a column.
+    uniform: AtomicU32,
     /// The heights came from a chunk packet rather than the sections.
     packet: bool,
     /// The packet log overflowed and was dropped (`write`): stale columns derive
@@ -798,6 +802,7 @@ impl Heights {
             return;
         }
         *self.stale[i >> 6].get_mut() |= 1 << (i & 63);
+        *self.uniform.get_mut() = 0;
         if self.packet {
             let overflow = {
                 let pending = self.pending_mut();
@@ -823,6 +828,7 @@ impl Heights {
     /// them by `Heightmap.update`.
     fn install(&mut self, heights: [i16; 256], dimension_min_y: i32) {
         self.heights = OnceLock::new();
+        *self.uniform.get_mut() = uniform_height(heights.iter().copied());
         let _ = self.heights.set(Box::new(heights.map(AtomicI16::new)));
         for stale in &mut self.stale {
             *stale.get_mut() = 0;
@@ -861,11 +867,25 @@ impl Clone for Heights {
             let _ = copy.heights.set(Box::new(std::array::from_fn(|i| {
                 AtomicI16::new(heights[i].load(Ordering::Relaxed))
             })));
+            // Only along with the heights: a copy without them would take writes without
+            // dropping it (another reader may be building them now).
+            copy.uniform = AtomicU32::new(self.uniform.load(Ordering::Relaxed));
         }
         if let Some(pending) = pending {
             *copy.pending_mut() = pending.clone();
         }
         copy
+    }
+}
+/// Marks [`Heights::uniform`] as holding a height.
+const UNIFORM: u32 = 1 << 16;
+/// [`Heights::uniform`] for a map of these heights.
+fn uniform_height(mut heights: impl Iterator<Item = i16>) -> u32 {
+    let first = heights.next().unwrap_or_default();
+    if heights.all(|h| h == first) {
+        UNIFORM | u32::from(first as u16)
+    } else {
+        0
     }
 }
 #[inline(always)]
@@ -1370,9 +1390,22 @@ impl Chunk {
     }
     /// One column's height in `map`: the whole map built on its first read, a column a write
     /// marked found again down that column alone.
+    #[inline]
     fn height(&self, map: &Heights, x: i32, z: i32, counts: impl Fn(u32) -> bool) -> i32 {
-        let heights = map.heights.get_or_init(|| self.prime(&counts));
-        let i = column(x, z);
+        let uniform = map.uniform.load(Ordering::Relaxed);
+        if uniform != 0 {
+            return i32::from(uniform as u16 as i16);
+        }
+        self.column_of(map, column(x, z), counts)
+    }
+    /// [`Self::height`] of column `i` from `map`'s heights.
+    fn column_of(&self, map: &Heights, i: usize, counts: impl Fn(u32) -> bool) -> i32 {
+        let heights = map.heights.get_or_init(|| {
+            let heights = self.prime(&counts);
+            let uniform = uniform_height(heights.iter().map(|h| h.load(Ordering::Relaxed)));
+            map.uniform.store(uniform, Ordering::Relaxed);
+            heights
+        });
         let (word, bit) = (i >> 6, 1u64 << (i & 63));
         if map.stale[word].load(Ordering::Acquire) & bit != 0 {
             if map.packet {
@@ -1939,6 +1972,24 @@ mod tests {
             Some(150)
         );
         assert_eq!(Chunk::empty(0, 0).highest(air, |_| unreachable!()), None);
+    }
+    /// A map of one height answers without its columns; writes must still show.
+    #[test]
+    fn one_height_maps_follow_writes() {
+        let air = |v: u32| v == 0;
+        let surface = |c: &Chunk| (c.world_surface(3, 5, air), c.world_surface(4, 5, air));
+        let mut chunk = Chunk::empty(0, 0);
+        assert_eq!(surface(&chunk), (MIN_Y, MIN_Y));
+        chunk.set(3, 10, 5, 1);
+        assert_eq!(surface(&chunk), (11, MIN_Y));
+        chunk.set(3, 10, 5, 0);
+        assert_eq!(surface(&chunk), (MIN_Y, MIN_Y));
+
+        chunk.install_packet_heightmaps(Some([20; 256]), None, MIN_Y);
+        let snapshot = chunk.clone();
+        chunk.set(3, 30, 5, 1);
+        assert_eq!(surface(&chunk), (31, 20));
+        assert_eq!(surface(&snapshot), (20, 20));
     }
     /// The kept WORLD_SURFACE heights match a scan of every column after
     /// each of a few thousand writes (air, cave air, stone, whole sections).

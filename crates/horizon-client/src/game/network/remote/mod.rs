@@ -133,10 +133,12 @@ pub(super) fn remote_text(tag: &Tag) -> horizon_client::text::Text {
 
 /// `Player.getVoicePitch`: a constant 1.0
 /// (`javap -p -c -constants net.minecraft.world.entity.player.Player`:
-/// `0: fconst_1  1: freturn`), so a player's own hurt and death sounds are
-/// neither raised for a baby nor jittered - `LivingEntity.getVoicePitch`, which
-/// the mobs port, does both. It takes no random, so it draws nothing from the
-/// level random either.
+/// `0: fconst_1  1: freturn`). `LivingEntity.getVoicePitch`, which the mobs
+/// port, raises it for a baby and jitters it; a player's does neither. The
+/// server-side copy of a player's hurt or death sound (`LivingEntity.makeSound`
+/// through `playHurtSound`, and the death sound on the killing blow) plays at
+/// it, while the hurt player's own client plays `handleDamageEvent`'s jittered
+/// pitch instead. It takes no random, so it draws nothing from any random.
 pub(super) fn player_voice_pitch() -> f32 {
     1.0
 }
@@ -720,6 +722,14 @@ pub(super) struct Remote {
     /// A mod menu's extra data, kept for the `OpenScreen` of its window that
     /// follows (`horizon:menu_extra`).
     pub(in crate::game) menu_extra: Option<horizon_protocol::menu_extra::Message>,
+    /// Mod inventory slots shown on the survival inventory screen (`horizon:menu_extra` rev 2).
+    pub(in crate::game) inventory_extra_slots:
+        Vec<super::native_inventory_slots::ClientInventoryExtraSlot>,
+    /// Server generation attached to the current inventory slot bindings.
+    pub(in crate::game) inventory_extra_generation: i64,
+    pub(in crate::game) inventory_extra_press: Option<(String, i64)>,
+    /// Bumped whenever `inventory_extra_slots` geometry (count, id, position) changes.
+    pub(in crate::game) inventory_extra_geometry_rev: u64,
     pub(super) entities: HashMap<i32, Tracked>,
     /// Per-tick remote entity scratch retained between frames.
     tick_fluids: Vec<Option<horizon_client::mobs::living::Fluids>>,
