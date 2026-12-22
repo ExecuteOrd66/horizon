@@ -992,7 +992,7 @@ impl<'g, H: LevelHost> Level<'g, H> {
     /// whenever all eight quart corners stay in chunk `(x >> 4, z >> 4)` and
     /// the reachable Y section(s) share a single uniform biome.
     #[inline]
-    fn zoomed_biome_id(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+    fn zoomed(&self, x: i32, y: i32, z: i32) -> Option<u16> {
         let pos = BlockPos::new(x, y, z);
         if BiomeZoom::stays_in_column(pos) {
             let chunk = self.chunk_at(x >> 4, z >> 4)?;
@@ -1012,7 +1012,7 @@ impl<'g, H: LevelHost> Level<'g, H> {
         result
     }
     fn zoomed_biome(&self, x: i32, y: i32, z: i32) -> Option<&BiomeInfo> {
-        Some(self.w.biomes.get(self.zoomed_biome_id(x, y, z)?))
+        Some(self.w.biomes.get(self.zoomed(x, y, z)?))
     }
     /// A provisional id, distinct within the pass and mapped to a real one
     /// by [`Game::add_spawned`].
