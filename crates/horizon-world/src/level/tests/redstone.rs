@@ -993,6 +993,36 @@ fn redstone_wire_connects_to_each_neighbour_by_that_blocks_own_rule() {
     }
 }
 
+/// `SignalGetter.getBestOwnOrNeighbourSignal`: the block at the queried
+/// position can emit its own signal (here a powered redstone wire on glass),
+/// not only neighbouring blocks. `SulfurCube.primeWhenOnPoweredPosition` reads
+/// this at the block containing the cube's position.
+#[test]
+#[ignore = "daily"]
+fn best_own_or_neighbor_signal_reads_the_block_at_the_position() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 3, 0);
+    w.put(pos.offset(0, -1, 0), w.id("glass", &[]));
+    w.put(pos, w.id("redstone_wire", &[("power", "15")]));
+    let b = w.b();
+    assert_eq!(
+        b.best_neighbor_signal(&mut w.level, &mut w.ticks, pos),
+        0,
+        "no neighboring block emits power"
+    );
+    assert_eq!(
+        b.best_own_or_neighbor_signal(&mut w.level, &mut w.ticks, pos),
+        15,
+        "the powered wire at the position is its own signal"
+    );
+    w.put(pos.offset(1, 0, 0), w.id("redstone_block", &[]));
+    assert_eq!(
+        b.best_own_or_neighbor_signal(&mut w.level, &mut w.ticks, pos),
+        15,
+        "a neighboring power source still counts"
+    );
+}
+
 /// `RedStoneWireBlock.getConnectingSide`: a wire climbs onto a block beside it
 /// (`UP`) only if nothing conductive sits on top of the wire itself, and steps down
 /// to a wire below a gap (`SIDE`) only if the block beside it is not conductive: a
@@ -1774,4 +1804,43 @@ fn a_client_neither_bends_nor_drops_a_rail_on_its_own() {
         server.b().air(),
         "the server drops an unsupported rail"
     );
+}
+
+/// `BasePressurePlateBlock`, `DetectorRailBlock`, `ButtonBlock` and `TripWireBlock`
+/// all begin `entityInside` with `if (level.isClientSide) return;`: a client keeps
+/// the sensor state the server sent and schedules no tick for a mob or arrow the
+/// server has not processed.
+#[test]
+#[ignore = "daily"]
+fn a_client_does_not_run_the_entity_sensing_blocks_entity_inside() {
+    let cases: [(&str, &[(&str, &str)]); 4] = [
+        ("stone_pressure_plate", &[]),
+        ("detector_rail", &[]),
+        ("oak_button", &[("face", "floor"), ("facing", "north")]),
+        ("tripwire", &[]),
+    ];
+    for (name, props) in cases {
+        let mut w = world!();
+        w.floor(0, 4, "stone");
+        w.level.client_side = true;
+        let pos = BlockPos::new(0, 1, 0);
+        let state = w.id(name, props);
+        w.put(pos, state);
+        w.level.entity_boxes.push(horizon_core::geometry::Aabb::new(
+            horizon_core::geometry::Vec3::new(0.0, 1.0, 0.0),
+            horizon_core::geometry::Vec3::new(1.0, 2.0, 1.0),
+        ));
+        w.f.behaviours
+            .entity_inside(&mut w.level, &mut w.ticks, pos);
+        assert_eq!(
+            w.get(pos),
+            state,
+            "{name} stays as the server sent it on a client"
+        );
+        assert!(
+            w.level.events.is_empty(),
+            "{name} posts no client sound or game event"
+        );
+        assert_eq!(w.ticks.blocks.count(), 0, "{name} schedules no client tick");
+    }
 }

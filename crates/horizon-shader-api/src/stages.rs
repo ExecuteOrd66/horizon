@@ -598,21 +598,31 @@ fn post_surface(packed: bool) -> String {
     }
 }
 
-const POST_SURFACE: &str = "\
-// The solid terrain's surface at a pixel, as the material stage's `set_surface` left it.
-struct SurfaceData {
-    // False where the sky, an entity, water, glass or a particle shows instead.
-    present: bool,
-    // A unit vector in world axes.
-    normal: vec3<f32>,
-    smoothness: f32,
-    // The pack's own value, passed through.
-    data: f32,
+/// The post prelude's `translucent_surface_at`, under `[material] translucent_surface`: the
+/// same decoder as `surface_at`, over the translucent layer's target.
+fn post_translucent_surface(packed: bool) -> &'static str {
+    if packed {
+        POST_TRANSLUCENT_SURFACE_PACKED
+    } else {
+        POST_TRANSLUCENT_SURFACE
+    }
 }
-fn surface_at(texel: vec2<i32>) -> SurfaceData {
-    let size = vec2<i32>(textureDimensions(scene_surface));
+
+/// A reader of the surface target `$texture` called `$name`, for the full float layout: the
+/// text of `surface_at` and `translucent_surface_at`, so the two decode alike.
+macro_rules! surface_reader {
+    ($name:literal, $texture:literal) => {
+        concat!(
+            "fn ",
+            $name,
+            "(texel: vec2<i32>) -> SurfaceData {
+    let size = vec2<i32>(textureDimensions(",
+            $texture,
+            "));
     let t = clamp(texel, vec2<i32>(0), size - 1);
-    let s = bitcast<vec4<f32>>(textureLoad(scene_surface, t, 0));
+    let s = bitcast<vec4<f32>>(textureLoad(",
+            $texture,
+            ", t, 0));
     let depth_size = vec2<i32>(textureDimensions(scene_depth));
     let depth = textureLoad(scene_depth, clamp(texel, vec2<i32>(0), depth_size - 1), 0);
     // The terrain's own depth is stored with it: anything drawn nearer since hides it. The
@@ -627,24 +637,25 @@ fn surface_at(texel: vec2<i32>) -> SurfaceData {
     return SurfaceData(present, select(vec3<f32>(0.0), normalize(n), present),
         select(0.0, s.y, present), select(0.0, s.z, present));
 }
-";
-
-const POST_SURFACE_PACKED: &str = "\
-// The solid terrain's surface at a pixel, as the material stage's `set_surface` left it.
-struct SurfaceData {
-    present: bool,
-    normal: vec3<f32>,
-    smoothness: f32,
-    data: f32,
-    reflectance: f32,
-    porosity: f32,
-    emission: f32,
-    id: u32,
+"
+        )
+    };
 }
-fn surface_at(texel: vec2<i32>) -> SurfaceData {
-    let size = vec2<i32>(textureDimensions(scene_surface));
+
+/// `surface_reader!` for `[material] surface_material`'s packed layout.
+macro_rules! surface_reader_packed {
+    ($name:literal, $texture:literal) => {
+        concat!(
+            "fn ",
+            $name,
+            "(texel: vec2<i32>) -> SurfaceData {
+    let size = vec2<i32>(textureDimensions(",
+            $texture,
+            "));
     let t = clamp(texel, vec2<i32>(0), size - 1);
-    let s = textureLoad(scene_surface, t, 0);
+    let s = textureLoad(",
+            $texture,
+            ", t, 0);
     let depth_size = vec2<i32>(textureDimensions(scene_depth));
     let depth = textureLoad(scene_depth, clamp(texel, vec2<i32>(0), depth_size - 1), 0);
     let z = bitcast<f32>(s.w);
@@ -660,7 +671,64 @@ fn surface_at(texel: vec2<i32>) -> SurfaceData {
         select(0.0, material.y, present), select(0.0, material.z, present),
         select(0.0, material.w, present), select(0u, s.z >> 16u, present));
 }
-";
+"
+        )
+    };
+}
+
+const POST_SURFACE: &str = concat!(
+    "\
+// The solid terrain's surface at a pixel, as the material stage's `set_surface` left it.
+struct SurfaceData {
+    // False where the sky, an entity, water, glass or a particle shows instead.
+    present: bool,
+    // A unit vector in world axes.
+    normal: vec3<f32>,
+    smoothness: f32,
+    // The pack's own value, passed through.
+    data: f32,
+}
+",
+    surface_reader!("surface_at", "scene_surface")
+);
+
+const POST_SURFACE_PACKED: &str = concat!(
+    "\
+// The solid terrain's surface at a pixel, as the material stage's `set_surface` left it.
+struct SurfaceData {
+    present: bool,
+    normal: vec3<f32>,
+    smoothness: f32,
+    data: f32,
+    reflectance: f32,
+    porosity: f32,
+    emission: f32,
+    id: u32,
+}
+",
+    surface_reader_packed!("surface_at", "scene_surface")
+);
+
+/// What `translucent_surface_at` is, above it in both layouts.
+macro_rules! translucent_surface_comment {
+    () => {
+        "\
+// The frontmost translucent terrain's (water, glass, ice) surface at a pixel, as the material
+// stage's `set_surface` left it for that fragment. `present` where it is the frontmost thing
+// in `scene_depth`, which then holds its depth.
+"
+    };
+}
+
+const POST_TRANSLUCENT_SURFACE: &str = concat!(
+    translucent_surface_comment!(),
+    surface_reader!("translucent_surface_at", "scene_translucent_surface")
+);
+
+const POST_TRANSLUCENT_SURFACE_PACKED: &str = concat!(
+    translucent_surface_comment!(),
+    surface_reader_packed!("translucent_surface_at", "scene_translucent_surface")
+);
 
 const POST_ALBEDO: &str = "\
 struct AlbedoData {
@@ -1951,6 +2019,7 @@ impl StageKind {
             false,
             false,
             false,
+            false,
         )
     }
 
@@ -2001,6 +2070,7 @@ impl StageKind {
         step: bool,
         surface_material: bool,
         surface_albedo: bool,
+        translucent_surface: bool,
     ) -> String {
         let rays = rays && tracing != Tracing::None;
         let mut out = match tracing {
@@ -2051,6 +2121,9 @@ impl StageKind {
             StageKind::Post | StageKind::Compute => {
                 out += POST_HELPERS;
                 out += &post_surface(surface_material);
+                if translucent_surface {
+                    out += post_translucent_surface(surface_material);
+                }
                 if surface_albedo {
                     out += POST_ALBEDO;
                 }
@@ -2215,6 +2288,9 @@ pub const POST_OPAQUE_COLOR_BINDING: u32 = 15;
 /// The solid terrain's albedo in post and compute stages under `[material] surface_albedo`.
 pub const POST_ALBEDO_BINDING: u32 = 12;
 
+/// The frontmost translucent terrain's surface in post and compute stages under `[material]
+/// translucent_surface`, past the LabPBR maps' 82 and 83 (binding 12 is `scene_albedo`'s).
+pub const POST_TRANSLUCENT_SURFACE_BINDING: u32 = 84;
 /// Where the first-person hand drew in post and compute stages under `[entity] hand = "scene"`.
 pub const POST_HAND_MASK_BINDING: u32 = 64;
 
@@ -2329,24 +2405,48 @@ pub fn kept_bindings(
 }
 
 /// The declarations of `kept_bindings`, part of the pass's prelude: a buffer as
-/// `array<element>`, read-write where written (an `atomic<u32>` read as `u32` where only read);
+/// `array<element>`, read-write where written (an atomic read as its plain type where only
+/// read, and an `atomic<f32>` written through its functions, `float_atomic_functions`);
 /// this frame's texture a storage texture where written, else read as `texture_2d`; last
 /// frame's (`_previous`) read only.
-pub fn kept_declarations(manifest: &crate::manifest::Manifest, stage: &crate::Stage) -> String {
+fn kept_declarations(
+    manifest: &crate::manifest::Manifest,
+    stage: &crate::Stage,
+    float_atomics: bool,
+) -> String {
     use crate::kept::{Element, Shape};
     let mut out = String::new();
+    let mut functions = String::new();
     for b in kept_bindings(manifest, stage) {
         let r = &manifest.kept.resources[b.resource];
         let name = &r.name;
         let texel = r.format().map_or("f32", |f| f.texel());
         let ty = match (r.shape, b.access) {
             (_, KeptAccess::Previous) => format!("var {name}_previous: texture_2d<{texel}>"),
+            (
+                Shape::Buffer {
+                    element: element @ Element::AtomicF32,
+                    ..
+                },
+                KeptAccess::Write,
+            ) => {
+                functions += &float_atomic_functions(name, float_atomics);
+                let element = match float_atomics {
+                    true => element,
+                    false => Element::AtomicU32,
+                };
+                format!(
+                    "var<storage, read_write> horizon_{name}: array<{}>",
+                    element.wgsl()
+                )
+            }
             (Shape::Buffer { element, .. }, KeptAccess::Write) => {
                 format!("var<storage, read_write> {name}: array<{}>", element.wgsl())
             }
             (Shape::Buffer { element, .. }, KeptAccess::Read) => {
                 let element = match element {
                     Element::AtomicU32 => Element::U32,
+                    Element::AtomicF32 => Element::F32,
                     e => e,
                 };
                 format!("var<storage, read> {name}: array<{}>", element.wgsl())
@@ -2358,7 +2458,38 @@ pub fn kept_declarations(manifest: &crate::manifest::Manifest, stage: &crate::St
         };
         out += &format!("@group({GROUP}) @binding({}) {ty};\n", b.binding);
     }
-    out
+    out + &functions
+}
+
+/// The functions (`kept::float_atomic_names`) through which a pass uses the `atomic<f32>` buffer
+/// `name` it writes: on the GPU's float atomics, or without them on the values' bits in an
+/// `atomic<u32>`, adding by compare and swap. Both leave an index past the end alone.
+fn float_atomic_functions(name: &str, native: bool) -> String {
+    let array = format!("horizon_{name}");
+    let (load, store, add) = match native {
+        true => (
+            format!("atomicLoad(&{array}[i])"),
+            "value",
+            format!("    atomicAdd(&{array}[i], value);\n"),
+        ),
+        false => (
+            format!("bitcast<f32>(atomicLoad(&{array}[i]))"),
+            "bitcast<u32>(value)",
+            format!(
+                "    var old = atomicLoad(&{array}[i]);\n    loop {{\n        \
+                 let sum = bitcast<u32>(bitcast<f32>(old) + value);\n        \
+                 let swap = atomicCompareExchangeWeak(&{array}[i], old, sum);\n        \
+                 if swap.exchanged {{ return; }}\n        old = swap.old_value;\n    }}\n"
+            ),
+        ),
+    };
+    let past = format!("if i >= arrayLength(&{array})");
+    format!(
+        "fn {name}_add(i: u32, value: f32) {{\n    {past} {{ return; }}\n{add}}}\n\
+         fn {name}_load(i: u32) -> f32 {{\n    {past} {{ return 0.0; }}\n    return {load};\n}}\n\
+         fn {name}_store(i: u32, value: f32) {{\n    {past} {{ return; }}\n    \
+         atomicStore(&{array}[i], {store});\n}}\n"
+    )
 }
 
 /// A compute pass's entry point: its workgroup size, every invocation calling `compute`, with
@@ -2383,7 +2514,7 @@ fn compute_entries(stage: &crate::Stage) -> String {
 /// pack with `[ray_tracing]` gets `trace` without the scene (`Tracing::Stub`), which every
 /// device takes.
 pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
-    compose_traced(pack, kind, file, None, false)
+    compose_traced(pack, kind, file, None, Build::default())
 }
 
 /// `compose` for a pack with `[ray_tracing]` where the renderer binds the scene: its post
@@ -2391,7 +2522,11 @@ pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
 /// function (`TRACE_NAMES`).
 /// Such a module needs a device with ray queries.
 pub fn compose_scene(pack: &Pack, kind: StageKind, file: &str) -> Composed {
-    compose_traced(pack, kind, file, None, true)
+    let build = Build {
+        scene: true,
+        ..Build::default()
+    };
+    compose_traced(pack, kind, file, None, build)
 }
 
 /// The manifest entry of the stage `kind` whose file is `file`: with `at`, the entry at that
@@ -2693,15 +2828,24 @@ fn traces<'a>(mut texts: impl Iterator<Item = &'a str>, lights: bool, step: bool
     texts.any(|text| identifiers(text).iter().any(ray))
 }
 
-/// `compose` (`scene`: `compose_scene`) of the entry `at` of the stage's list (`entry`).
+/// What a device has that a stage is built for; by default nothing, which every device takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Build {
+    /// The ray-traced scene (`compose_scene`).
+    pub scene: bool,
+    /// Atomic adds to an `f32` in a storage buffer.
+    pub float_atomics: bool,
+}
+
+/// `compose`, for `build`, of the entry `at` of the stage's list (`entry`).
 pub(crate) fn compose_traced(
     pack: &Pack,
     kind: StageKind,
     file: &str,
     at: Option<usize>,
-    scene: bool,
+    build: Build,
 ) -> Composed {
-    let tracing = match (&pack.manifest.ray_tracing, scene) {
+    let tracing = match (&pack.manifest.ray_tracing, build.scene) {
         (None, _) => Tracing::None,
         (Some(_), false) => Tracing::Stub,
         (Some(_), true) => Tracing::Scene,
@@ -2798,6 +2942,7 @@ pub(crate) fn compose_traced(
         held_item: files_name(pack, &["held_item"]),
         selection: files_name(pack, &["selected_block", "selected_block_material"]),
         biome_key: !pack.manifest.biomes.is_empty(),
+        float_atomics: (m.kept.resources.iter()).any(crate::kept::Resource::is_float_atomic),
     };
     let lit = names_lit_tint(pack);
     // Only the stages whose own files name them: a pass that doesn't has no binding 80.
@@ -2816,7 +2961,10 @@ pub(crate) fn compose_traced(
     // Read off the stage as the stub builds it, which has the same files and `RayHit`.
     let looks = rays
         && tracing == Tracing::Scene
-        && crate::check::reads_hit_looks(&compose_traced(pack, kind, file, at, false).text, step);
+        && crate::check::reads_hit_looks(
+            &compose_traced(pack, kind, file, at, Build::default()).text,
+            step,
+        );
     let mut prelude = kind.prelude_rays(
         tracing,
         rays,
@@ -2838,6 +2986,7 @@ pub(crate) fn compose_traced(
         step,
         m.surface_material,
         m.surface_albedo,
+        m.translucent_surface,
     ) + &texture_declarations(&pack.manifest.textures);
     if matches!(kind, StageKind::Post | StageKind::Compute) {
         prelude += &post_target_declarations(&pack.manifest);
@@ -2850,6 +2999,11 @@ pub(crate) fn compose_traced(
         if m.surface_albedo {
             prelude += &format!(
                 "@group({GROUP}) @binding({POST_ALBEDO_BINDING}) var scene_albedo: texture_2d<u32>;\n"
+            );
+        }
+        if m.translucent_surface {
+            prelude += &format!(
+                "@group({GROUP}) @binding({POST_TRANSLUCENT_SURFACE_BINDING}) var scene_translucent_surface: texture_2d<u32>;\n"
             );
         }
         if m.entity_hand == crate::manifest::Hand::Scene {
@@ -2876,7 +3030,7 @@ pub(crate) fn compose_traced(
         prelude += ENTITY_MAPS;
     }
     if let Some(stage) = stage {
-        prelude += &kept_declarations(m, stage);
+        prelude += &kept_declarations(m, stage, build.float_atomics);
     }
     push("<prelude>", &prelude);
     for f in &files {

@@ -613,17 +613,27 @@ impl PalettedContainer {
     pub fn is_compressed(&self) -> bool {
         self.packed.is_some()
     }
-    /// The stored id of entry `i`. The widths a resident section carries
-    /// (block list palettes 4-8, biome list palettes 1-3, and the 15/16-bit
-    /// global palette) are specialised: with `bits` and the entries per word
-    /// compile-time constants the word index is a shift or a constant
-    /// multiply and the mask an immediate, where [`locate`] tests the width
-    /// for a power of two, loads its multiply-shift pair from a table and
-    /// shifts by a run-time mask. Other widths keep the general path. A warm
-    /// container's `words` are empty (packed), so it keeps the general path
-    /// through [`Self::word`], which decodes cold.
-    #[inline]
+    /// The stored id of entry `i`. Four bits, what most block sections carry, is read in line:
+    /// the rest is a call. A warm container's `words` are empty (packed), so it never takes the
+    /// inline read.
+    #[inline(always)]
     fn raw(&self, i: usize) -> usize {
+        if self.bits == 4
+            && let Some(&word) = self.words.get(i / 16)
+        {
+            return ((word >> (i % 16 * 4)) & 15) as usize;
+        }
+        self.raw_other(i)
+    }
+    /// [`Self::raw`] of the other widths and of packed words. The widths a resident section
+    /// carries (block list palettes 5-8, biome list palettes 1-3, and the 15/16-bit global
+    /// palette) are specialised: with `bits` and the entries per word compile-time constants the
+    /// word index is a shift or a constant multiply and the mask an immediate, where [`locate`]
+    /// tests the width for a power of two, loads its multiply-shift pair from a table and shifts
+    /// by a run-time mask. Other widths keep the general path, as does a warm container, through
+    /// [`Self::word`], which decodes cold.
+    #[inline(never)]
+    fn raw_other(&self, i: usize) -> usize {
         #[inline(always)]
         fn read_fixed<const BITS: u32, const PER: usize>(words: &[u64], i: usize) -> usize {
             let word = i / PER;
@@ -634,7 +644,6 @@ impl PalettedContainer {
             return ((self.word(word) >> shift) & mask(self.bits)) as usize;
         }
         match self.bits {
-            4 => read_fixed::<4, 16>(&self.words, i),
             8 => read_fixed::<8, 8>(&self.words, i),
             5 => read_fixed::<5, 12>(&self.words, i),
             6 => read_fixed::<6, 10>(&self.words, i),
@@ -710,6 +719,16 @@ impl PalettedContainer {
                     *cell = self.raw(start + k) as u32;
                 }
             }
+        }
+    }
+    /// The single stored value when the palette holds only one entry, without
+    /// scanning packed words.
+    #[inline]
+    pub fn single_value(&self) -> Option<u32> {
+        match &self.palette {
+            Palette::Single(value) => Some(*value),
+            Palette::List(list) if list.len() == 1 => Some(list[0]),
+            _ => None,
         }
     }
     /// The value when every entry is equal, without the palette having to be
@@ -1041,6 +1060,18 @@ impl PalettedContainer {
             4 => {
                 let words = self.words_cow();
                 horizon_simd::unpack::unpack_u4_mapped_u32(&words, map, out)
+            }
+            _ => self.unpack_ids_mapped(out, map),
+        }
+    }
+    /// Specialized `u16` version of [`Self::unpack_ids_mapped`] that uses SIMD for 4-bit storage.
+    pub fn unpack_ids_mapped_u16(&self, out: &mut [u16], map: &[u16]) {
+        assert_eq!(out.len(), self.strategy.entries());
+        match self.bits {
+            0 => {}
+            4 => {
+                let words = self.words_cow();
+                horizon_simd::unpack::unpack_u4_mapped_u16(&words, map, out)
             }
             _ => self.unpack_ids_mapped(out, map),
         }

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 pub struct RecorderConfig {
     pub enabled: bool,
+    /// Only start incident windows on alerts or kicks. Retain the independent baseline sample.
+    pub alerts_only: bool,
     /// Where the windows go, relative to the server's folder.
     pub dir: String,
     /// Seconds kept before a flag, and recorded after it; a flag in a window still open makes it
@@ -21,14 +23,20 @@ pub struct RecorderConfig {
     /// windows reach `max_mb_per_day` megabytes.
     pub min_free_gb: f64,
     pub max_mb_per_day: f64,
+    /// Hard cap across all kept windows in `dir`, in megabytes; oldest windows are evicted first
+    /// to stay within this limit.
+    pub max_total_mb: f64,
     /// Windows older than this many days are deleted.
     pub retention_days: u32,
+    /// Also persist involved participants' windows on PvP deaths (evidence collection only).
+    pub record_pvp_deaths: bool,
 }
 
 impl Default for RecorderConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            alerts_only: false,
             dir: "anticheat-windows".into(),
             before_seconds: 30,
             after_seconds: 10,
@@ -36,7 +44,9 @@ impl Default for RecorderConfig {
             sample_rate: 0.01,
             min_free_gb: 5.0,
             max_mb_per_day: 500.0,
+            max_total_mb: 0.0,
             retention_days: 14,
+            record_pvp_deaths: true,
         }
     }
 }
@@ -46,12 +56,13 @@ impl RecorderConfig {
         if !(0.0..=1.0).contains(&self.sample_rate) {
             return Err("anticheat.recorder: sample_rate is a share from 0 to 1".into());
         }
-        if [self.min_free_gb, self.max_mb_per_day]
+        if [self.min_free_gb, self.max_mb_per_day, self.max_total_mb]
             .iter()
             .any(|v| !v.is_finite() || *v < 0.0)
         {
             return Err(
-                "anticheat.recorder: min_free_gb and max_mb_per_day are numbers from 0 up".into(),
+                "anticheat.recorder: min_free_gb, max_mb_per_day and max_total_mb are numbers from 0 up"
+                    .into(),
             );
         }
         if self.max_seconds < self.after_seconds || self.max_seconds == 0 {

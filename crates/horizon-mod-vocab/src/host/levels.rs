@@ -243,6 +243,22 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn level_biome_properties(&self, level: LevelRef, biome: &str) -> Option<BiomeProperties>;
     /// Side: both.
+    /// `Biome.getHeightAdjustedTemperature` for the biome at `pos` (`LevelReader.getBiome`),
+    /// applying the biome's temperature modifier (such as `frozen`) and altitude cooling above
+    /// `sea_level + 17` using the level's sea level. Reads an active or parked server level,
+    /// or the client's current synchronized level. None for a stale or unavailable handle, or
+    /// an unloaded selected noise column. Never loads or generates chunks.
+    #[access(WorldOnly)]
+    fn level_temperature_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<f32>;
+    /// Side: both.
+    /// `Biome.getPrecipitationAt` for the biome at `pos` (`LevelReader.getBiome`), using the
+    /// level's sea level: `None` if the biome has no precipitation, `Rain` if its
+    /// height-adjusted temperature at `pos` is at least `0.15`, else `Snow`. Reads an active
+    /// or parked server level, or the client's current synchronized level. None for a stale or
+    /// unavailable handle, or an unloaded selected noise column. Never loads or generates chunks.
+    #[access(WorldOnly)]
+    fn level_precipitation_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<BiomePrecipitation>;
+    /// Side: both.
     /// The dimension's logical height (`ServerLevel.getLogicalHeight`), which may differ
     /// from build height. Reads active and parked server levels or the client's current level.
     /// None for a stale or unavailable level. Does not load chunks.
@@ -2013,6 +2029,24 @@ pub trait LevelsBackendMut {
         options: &ParticleOptions,
         state: Option<BlockState>,
         positions: &[[f64; 3]],
+        spread: [f64; 3],
+        speed: f64,
+        count: i32,
+    ) -> bool;
+    /// Side: server.
+    /// `level_send_particles` for a mod's own particle type (`options` names it) with four
+    /// numbers of its own: a provider reads them as `ModParticle::state` when the particle
+    /// spawns, on this server's window and on each client that offers `horizon:mod_particle_data`
+    /// (a Horizon build without it draws the particle with zero state). False for a type
+    /// that is not a mod's, for a non-finite number, and for what `level_send_particles`
+    /// refuses. Block state is not taken: a mod's type has none. True means queued, not drawn.
+    #[access(WorldOnly)]
+    fn level_send_particles_data(
+        &mut self,
+        level: LevelRef,
+        options: &ParticleOptions,
+        data: [f32; 4],
+        at: [f64; 3],
         spread: [f64; 3],
         speed: f64,
         count: i32,

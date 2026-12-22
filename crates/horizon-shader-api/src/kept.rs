@@ -76,15 +76,18 @@ pub enum Element {
     U32,
     AtomicU32,
     F32,
+    /// Added to by many invocations at once, through the functions of `float_atomic_names`.
+    AtomicF32,
     Vec4U32,
     Vec4F32,
 }
 
 impl Element {
-    pub const ALL: [Element; 5] = [
+    pub const ALL: [Element; 6] = [
         Element::U32,
         Element::AtomicU32,
         Element::F32,
+        Element::AtomicF32,
         Element::Vec4U32,
         Element::Vec4F32,
     ];
@@ -95,6 +98,7 @@ impl Element {
             Element::U32 => "u32",
             Element::AtomicU32 => "atomic<u32>",
             Element::F32 => "f32",
+            Element::AtomicF32 => "atomic<f32>",
             Element::Vec4U32 => "vec4<u32>",
             Element::Vec4F32 => "vec4<f32>",
         }
@@ -102,7 +106,7 @@ impl Element {
 
     pub const fn bytes(self) -> u64 {
         match self {
-            Element::U32 | Element::AtomicU32 | Element::F32 => 4,
+            Element::U32 | Element::AtomicU32 | Element::F32 | Element::AtomicF32 => 4,
             Element::Vec4U32 | Element::Vec4F32 => 16,
         }
     }
@@ -181,11 +185,76 @@ pub struct Resource {
     /// 0.2: the option that must not be 0 for the resource to be allocated; while it is 0
     /// the resource keeps its binding slot with no backing GPU allocation (`switched`).
     pub option: Option<String>,
+    /// A buffer's `file`: a pack file of raw bytes, exactly `buffer` of them, that the buffer
+    /// holds when it is made and again each time it is cleared, in place of zeros.
+    pub file: Option<String>,
+    /// That file's bytes, which the check reads ([`crate::check`]): none in a manifest alone.
+    pub data: Option<Data>,
+}
+
+/// A buffer's file, as the check read it.
+#[derive(Clone)]
+pub struct Data {
+    bytes: std::sync::Arc<[u8]>,
+    hash: u64,
+}
+
+impl Data {
+    pub fn new(bytes: &[u8]) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        Self {
+            bytes: bytes.into(),
+            hash: hasher.finish(),
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Its length and hash, not its bytes: a store's signature hashes the declaration's text, so
+/// a changed file gives a new store and a 64 MiB file doesn't print as numbers.
+impl std::fmt::Debug for Data {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Data({} bytes, {:016x})", self.bytes.len(), self.hash)
+    }
+}
+
+impl PartialEq for Data {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+/// What a pass that writes the `atomic<f32>` buffer `name` calls to add to a value, read it and
+/// set it.
+pub fn float_atomic_names(name: &str) -> [String; 3] {
+    ["add", "load", "store"].map(|f| format!("{name}_{f}"))
 }
 
 impl Resource {
     pub fn is_texture(&self) -> bool {
         !matches!(self.shape, Shape::Buffer { .. })
+    }
+
+    pub fn is_float_atomic(&self) -> bool {
+        let element = match self.shape {
+            Shape::Buffer { element, .. } => Some(element),
+            _ => None,
+        };
+        element == Some(Element::AtomicF32)
+    }
+
+    /// The WGSL names it takes: its own, its `_previous`, and `float_atomic_names`.
+    pub fn names(&self) -> Vec<String> {
+        let mut names = vec![self.name.clone(), format!("{}_previous", self.name)];
+        if self.is_float_atomic() {
+            names.extend(float_atomic_names(&self.name));
+        }
+        names
     }
 
     /// A texture's format; none for a buffer.
@@ -251,6 +320,7 @@ pub(crate) struct RawResource {
     scale: Option<f32>,
     keep: String,
     option: Option<String>,
+    file: Option<String>,
 }
 
 fn keep(value: &str) -> Result<Keep, String> {
@@ -267,6 +337,7 @@ fn resource(
     motion: bool,
     surface_material: bool,
     surface_albedo: bool,
+    translucent_surface: bool,
     hand_mask: bool,
 ) -> Result<Resource, String> {
     let name = &r.name;
@@ -280,6 +351,7 @@ fn resource(
             motion,
             surface_material,
             surface_albedo,
+            translucent_surface,
             hand_mask,
         ) && !builtin(n)
     };
@@ -306,13 +378,20 @@ fn resource(
                 .ok_or_else(|| fail("needs an `element`".into()))?;
             let Some(element) = Element::ALL.into_iter().find(|e| e.wgsl() == element) else {
                 return Err(fail(format!(
-                    "element {element:?}: u32, atomic<u32>, f32, vec4<u32> or vec4<f32>"
+                    "element {element:?}: u32, atomic<u32>, f32, atomic<f32>, vec4<u32> or \
+                     vec4<f32>"
                 )));
             };
             if bytes == 0 || bytes % element.bytes() != 0 {
                 return Err(fail(format!(
                     "buffer = {bytes}: a whole number of {element}s, at least one",
                     element = element.wgsl()
+                )));
+            }
+            let taken = |n: &&String| element == Element::AtomicF32 && !free(n);
+            if let Some(helper) = float_atomic_names(name).iter().find(taken) {
+                return Err(fail(format!(
+                    "{helper:?}, a function of an atomic<f32> buffer, is not a free WGSL name"
                 )));
             }
             Shape::Buffer { bytes, element }
@@ -349,11 +428,23 @@ fn resource(
         }
         _ => return Err(fail("needs either `buffer` (bytes) or `format`".into())),
     };
+    if let Some(file) = &r.file {
+        if !matches!(shape, Shape::Buffer { .. }) {
+            return Err(fail("`file` is a buffer's".into()));
+        }
+        if !crate::package::plain_path(file) || !file.ends_with(".bin") {
+            return Err(fail(format!(
+                "file {file:?} is not a plain path to a .bin file"
+            )));
+        }
+    }
     Ok(Resource {
         name: r.name,
         shape,
         keep,
         option: r.option,
+        file: r.file,
+        data: None,
     })
 }
 
@@ -546,6 +637,7 @@ pub(crate) fn check(
     motion: bool,
     surface_material: bool,
     surface_albedo: bool,
+    translucent_surface: bool,
     hand_mask: bool,
     resets: Vec<(String, String)>,
 ) -> Result<Kept, String> {
@@ -563,15 +655,14 @@ pub(crate) fn check(
             motion,
             surface_material,
             surface_albedo,
+            translucent_surface,
             hand_mask,
         )?;
-        let clash = |o: &Resource| {
-            [&o.name, &format!("{}_previous", o.name)].contains(&&r.name)
-                || format!("{}_previous", r.name) == o.name
-        };
+        let names = r.names();
+        let clash = |o: &Resource| o.names().iter().any(|n| names.contains(n));
         if resources.iter().any(clash) {
             return Err(format!(
-                "resource {:?} is declared twice, or as another's _previous",
+                "resource {:?} is declared twice, or as another's _previous or atomic<f32> function",
                 r.name
             ));
         }

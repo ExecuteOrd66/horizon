@@ -1,10 +1,12 @@
 use super::*;
 use crate::lan::prediction::window::{FORMAT, Window};
+use std::io::{Read, Write};
 use std::time::UNIX_EPOCH;
 
 fn config() -> RecorderConfig {
     RecorderConfig {
         enabled: true,
+        alerts_only: false,
         ..RecorderConfig::default()
     }
 }
@@ -94,11 +96,42 @@ fn a_ring_stays_within_its_bytes_between_turns() {
     r.excuse(1, 5, &excuse);
     assert!(r.memory() <= RING_BYTES, "{}", r.memory());
     for tick in 10..200_010 {
-        r.flag(1, "prediction", 1.0, 1.0, false, false, tick);
+        r.flag(1, "prediction", 1.0, 1.0, false, false, tick, false);
     }
     assert!(r.memory() <= RING_BYTES, "{}", r.memory());
     assert!(r.rings[&1].flag_bytes <= FLAG_BYTES);
     assert!(r.flags_cut > 0);
+}
+
+#[test]
+fn region_incidents_share_the_server_queue_and_filter_repeat_alerts() {
+    let (send, windows) = std::sync::mpsc::sync_channel(2);
+    let mut server = Recorder::with_sender(
+        RecorderConfig {
+            alerts_only: true,
+            ..config()
+        },
+        send,
+    );
+    let mut region = server.for_region();
+    region
+        .rings
+        .insert(1, Ring::new(1, "p", "minecraft:overworld"));
+    region.flag(1, "prediction", 1.0, 1.0, true, false, 1, false);
+    assert!(region.rings[&1].open.is_none());
+    region.flag(1, "prediction", 5.0, 5.0, true, false, 2, true);
+    assert!(region.rings.get_mut(&1).unwrap().open.take().is_some());
+    region.flag(1, "prediction", 5.0, 5.0, true, false, 900, true);
+    assert!(region.rings[&1].open.is_none());
+    region.flag(1, "movement", 8.0, 8.0, false, true, 901, false);
+    assert!(region.rings[&1].open.as_ref().unwrap().flags[0].kick);
+    region.send(Window::default(), None);
+    assert!(windows.try_recv().is_ok());
+    server.finish(Duration::ZERO);
+    assert!(matches!(
+        windows.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
 }
 
 /// A flag opens a window 30 seconds back and 10 on; one in it moves the end, never past
@@ -140,13 +173,15 @@ fn a_window_starts_at_a_keyframe_and_never_spans_a_break() {
     }
     ring.trigger("prediction", 600, &config, None);
     let open = ring.open.take().unwrap();
-    let (k, data, path, last, _, _) = ring.take(&open).unwrap();
+    let taken = ring.take(&open).unwrap();
+    let (k, data, path, last) = (taken.keyframe, taken.data, taken.path, taken.last);
     assert_eq!(k.tick, 0, "the start, 600 - 600, has a keyframe at 0");
     assert_eq!((data.len(), last), (700, 699), "up to the break at 700");
     assert_eq!(path.len(), 1_400);
     ring.trigger("prediction", 950, &config, None);
     let open = ring.open.take().unwrap();
-    let (k, _, _, last, _, _) = ring.take(&open).unwrap();
+    let taken = ring.take(&open).unwrap();
+    let (k, last) = (taken.keyframe, taken.last);
     assert_eq!(
         (k.tick, last),
         (900, 999),
@@ -734,6 +769,8 @@ fn window() -> Window {
             setback: false,
             kick: true,
         }],
+        fight_id: None,
+        participants: Vec::new(),
         keyframe: Keyframe {
             seq: 9,
             tick: 1_200,
@@ -995,7 +1032,7 @@ fn a_turn_of_several_ticks_has_its_whole_way_in_the_box() {
     for x in 0..=30 {
         assert!(start.contains(&[x, 70, 0]), "{x}");
     }
-    assert!(!r.rings[&1].take(&open).unwrap().4, "no gap");
+    assert!(!r.rings[&1].take(&open).unwrap().gap, "no gap");
 
     // A tick farther than a body goes: its ends only, and the blocks not all known.
     let ring = r.rings.get_mut(&1).unwrap();
@@ -1003,7 +1040,7 @@ fn a_turn_of_several_ticks_has_its_whole_way_in_the_box() {
     ring.way(2, 2, [[0.5, 70.0, 0.5], [1e6, 70.0, 0.5]], &mut last);
     ring.trigger("prediction", 2, &config, None);
     let open = ring.open.take().unwrap();
-    assert!(r.rings[&1].take(&open).unwrap().4, "a gap");
+    assert!(r.rings[&1].take(&open).unwrap().gap, "a gap");
 }
 
 /// A box a collision looked through is kept as places whose blocks cover every block its scan
@@ -1256,4 +1293,5 @@ fn a_columns_ranges_join() {
     assert_eq!(ys, vec![[-10, -3], [0, 27]]);
 }
 
-use std::io::{Read, Write};
+#[path = "recorder_pvp_tests.rs"]
+mod pvp_tests;

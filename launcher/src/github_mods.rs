@@ -1,7 +1,7 @@
 //! Native mods installed from a GitHub link (docs/modding/src/how-to/native-mods.md, "Install from GitHub"), so an
 //! author can ship a version without a registry pull request. The link names a repository (its
 //! latest release), a release tag, a branch or tag (`tree/`) or a commit. It is resolved through
-//! GitHub's public API to an exact **release asset** (a `.hmod`, kept by its SHA-256) or an exact
+//! GitHub's public API to exact **release assets** (each `.hmod`, kept by its SHA-256) or an exact
 //! **commit** (the archive of that commit, whose mod folder is packed into a `.hmod`), never to a
 //! branch that moves. The result passes the checks the registry's `.hmod`s pass
 //! (`horizon_platform::mod_package::index::native::Bundle::read`) before anything is installed, and the origin is
@@ -9,6 +9,9 @@
 //!
 //! Nothing here runs the mod's code, and nothing here trusts it: the registry has not reviewed it.
 //! Callers show [`WARNING`] and ask first (`--trust-native-code`).
+mod release;
+
+use self::release::fetch_release;
 use crate::backend;
 use crate::browser::java;
 use crate::native_mods::{self, Bundle, INSTALLED};
@@ -17,6 +20,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What a player is told before a mod from GitHub is installed.
 pub const WARNING: &str = "Not reviewed by the Horizon registry. Native mods run with full access to this computer. Read the source first.";
@@ -147,8 +151,8 @@ pub struct Resolved {
     pub tag: Option<String>,
     /// The full commit: what the source link names, and what a commit install fetches.
     pub commit: String,
-    /// The release's `.hmod`, installed as it is when there is one.
-    pub asset: Option<Asset>,
+    /// The release's candidate `.hmod` files, in API order. Their contents decide which is native.
+    pub assets: Vec<Asset>,
 }
 
 impl Resolved {
@@ -264,28 +268,33 @@ fn own_release_file(url: &str, link: &Link) -> bool {
         && file.starts_with("releases/download/")
 }
 
-/// The release's mod package, validated after download.
-fn assets(release: &serde_json::Value, link: &Link) -> Option<Asset> {
+/// The release's mod packages, validated after download.
+fn assets(release: &serde_json::Value, link: &Link) -> Vec<Asset> {
     let list = release["assets"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
     list.iter()
         .filter(|a| a["name"].as_str().is_some_and(|n| n.ends_with(".hmod")))
-        .find_map(|a| {
+        .filter_map(|a| {
             let url = a["browser_download_url"].as_str()?;
             let name = a["name"].as_str()?;
             // Only this repository's own release files; check before cloning either string.
             own_release_file(url, link).then(|| Asset {
                 name: name.to_owned(),
                 url: url.to_owned(),
-                sha256: a["digest"]
-                    .as_str()
-                    .and_then(|d| d.strip_prefix("sha256:"))
-                    .filter(|d| d.len() == 64)
-                    .map(str::to_ascii_lowercase),
+                // Only a missing or null digest means "no checksum". A malformed digest
+                // must fail the comparison if and only if we reach this file.
+                sha256: (!a["digest"].is_null()).then(|| {
+                    a["digest"]
+                        .as_str()
+                        .and_then(|d| d.strip_prefix("sha256:"))
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                }),
             })
         })
+        .collect()
 }
 
 fn from_release(api: Api, link: &Link, release: &serde_json::Value) -> Result<Resolved, String> {
@@ -293,13 +302,13 @@ fn from_release(api: Api, link: &Link, release: &serde_json::Value) -> Result<Re
         .as_str()
         .ok_or("GitHub did not name the release's tag.")?
         .to_owned();
-    let asset = assets(release, link);
+    let assets = assets(release, link);
     Ok(Resolved {
         owner: link.owner.clone(),
         repo: link.repo.clone(),
         commit: commit_of(api, link, &tag)?,
         tag: Some(tag),
-        asset,
+        assets,
     })
 }
 
@@ -309,11 +318,11 @@ fn at_commit(commit: String, link: &Link) -> Resolved {
         repo: link.repo.clone(),
         tag: None,
         commit,
-        asset: None,
+        assets: Vec::new(),
     }
 }
 
-/// Resolves `link` to an exact release asset or commit, through `api`.
+/// Resolves `link` to exact release candidates or a commit, through `api`.
 pub fn resolve(link: &Link, api: Api) -> Result<Resolved, String> {
     match &link.target {
         Target::Latest => {
@@ -383,7 +392,7 @@ impl Origin {
     }
 }
 
-/// Whether `latest` (what [`Origin::follows`] resolves to) is newer than what is installed.
+/// Whether the tracked tag or commit changed. The package ID is checked only after consent.
 pub fn is_update(origin: &Origin, latest: &Resolved) -> bool {
     match (&origin.tag, &latest.tag) {
         (Some(have), Some(new)) => have != new,
@@ -399,7 +408,11 @@ pub struct Packed {
     pub id: String,
     pub version: String,
     pub file: PathBuf,
+    // A pending choice or dependency approval keeps its own files alive across clones.
+    _staging: Arc<tempfile::TempDir>,
     pub sha256: String,
+    /// The exact release asset selected, if not packed from a source archive.
+    asset: Option<String>,
     /// The mods this one's manifest requires (its `[dependencies]`, not optional, for the
     /// client side), resolved by the installer before anything is committed.
     pub requirements: Vec<Requirement>,
@@ -430,33 +443,31 @@ fn unique_scratch(name: &str) -> PathBuf {
     scratch(&format!("{name}-{}-{nanos}", std::process::id()))
 }
 
-/// Reads `bytes` as `.hmod`, with the registry's checks, into a file `Packed` names.
+fn staging(root: &Path) -> Result<tempfile::TempDir, String> {
+    fs::create_dir_all(root)
+        .and_then(|()| tempfile::tempdir_in(root))
+        .map_err(|e| format!("{}: {e}", root.display()))
+}
+
+/// Reads `bytes` as `.hmod`, with the registry's checks, into a file owned by this package.
 fn checked(bytes: &[u8], dir: &Path) -> Result<Packed, String> {
     let sum = sha256(bytes);
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let file = dir.join(format!("{}.hmod", &sum[..16]));
+    let stage = staging(dir)?;
+    let file = stage.path().join(format!("{}.hmod", &sum[..16]));
     fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
     let facts = horizon_platform::mod_package::index::inspect(
         &horizon_platform::mod_package::index::Kind::NativeMod,
         &file,
-    )
-    .inspect_err(|_| {
-        let _ = fs::remove_file(&file);
-    })?;
-    let requirements = horizon_platform::mod_package::index::native::Bundle::read(&file)
-        .map(|b| requirements_of(&b.manifest));
-    let requirements = match requirements {
-        Ok(requirements) => requirements,
-        Err(e) => {
-            let _ = fs::remove_file(&file);
-            return Err(e);
-        }
-    };
+    )?;
+    let bundle = horizon_platform::mod_package::index::native::Bundle::read(&file)?;
+    let requirements = requirements_of(&bundle.manifest);
     Ok(Packed {
         id: facts.id.expect("native bundle has an id"),
         version: facts.version.expect("native bundle has a version"),
         file,
+        _staging: Arc::new(stage),
         sha256: sum,
+        asset: None,
         requirements,
     })
 }
@@ -513,28 +524,21 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-/// Downloads what `found` names and checks it: the release's `.hmod` (its SHA-256 compared with
-/// GitHub's when it reports one), else the mods of the commit's archive, each packed. A repository
-/// of several mods gives several `Packed`. Nothing is installed.
-pub fn fetch(found: &Resolved) -> Result<Vec<Packed>, String> {
-    let dir = scratch(&found.commit);
-    if let Some(asset) = &found.asset {
-        let bytes = download(&asset.url)?;
-        if let Some(expected) = &asset.sha256 {
-            if sha256(&bytes) != *expected {
-                return Err(format!(
-                    "{} does not match the checksum GitHub lists for it.",
-                    asset.name
-                ));
-            }
-        }
-        return Ok(vec![checked(&bytes, &dir)?]);
+/// Downloads what `found` names and checks it: the release's first matching native `.hmod` (each examined
+/// file's SHA-256 compared with GitHub's when it reports one), else the mods of the commit's
+/// archive, each packed. A repository of several source mods gives several `Packed`.
+/// Nothing is installed.
+pub fn fetch(found: &Resolved, only: Option<&str>) -> Result<Vec<Packed>, String> {
+    let dir = scratch("imports");
+    if !found.assets.is_empty() {
+        return Ok(vec![fetch_release(found, &dir, only, download)?]);
     }
     let url = format!(
         "https://codeload.github.com/{}/{}/tar.gz/{}",
         found.owner, found.repo, found.commit
     );
-    let top = native_mods::unpack_archive(&url, &dir.join("source"), MAX_ARCHIVE)?;
+    let source = staging(&dir)?;
+    let top = native_mods::unpack_archive(&url, &source.path().join("source"), MAX_ARCHIVE)?;
     let mods = find_mods(&top)?;
     if mods.is_empty() {
         return Err(format!(
@@ -542,17 +546,9 @@ pub fn fetch(found: &Resolved) -> Result<Vec<Packed>, String> {
             found.label()
         ));
     }
-    let packed: Result<Vec<Packed>, String> = mods
-        .iter()
+    mods.iter()
         .map(|m| checked(&pack(m)?, &dir).map_err(|e| format!("{}: {e}", m.manifest.id)))
-        .collect();
-    let _ = fs::remove_dir_all(dir.join("source"));
-    packed
-}
-
-/// Deletes what [`fetch`] left for `found` (the files of mods not installed).
-pub fn discard(found: &Resolved) {
-    let _ = fs::remove_dir_all(scratch(&found.commit));
+        .collect()
 }
 
 /// Which of `found` to install: the one named, all of them, or the only one. Several with no
@@ -721,7 +717,10 @@ pub trait Catalogue {
     fn versions(&self, id: &str) -> Result<Option<Vec<CatalogueVersion>>, String>;
 }
 
+type ManifestProbe<'a> = dyn FnMut(&ResolvedDep) -> Result<Option<Vec<Requirement>>, String> + 'a;
+
 struct ResolveCtx<'a> {
+    probe: &'a mut ManifestProbe<'a>,
     selected: std::collections::HashMap<&'a str, &'a Node>,
     chosen: std::collections::HashMap<&'a str, &'a Node>,
     installed: std::collections::HashMap<&'a str, &'a InstalledMod>,
@@ -853,28 +852,36 @@ impl ResolveCtx<'_> {
                 req.id, req.requirement, req.id
             )
         })?;
-        let picked = versions
-            .iter()
-            .find(|v| req.matches(&v.version, Some(&v.sha256)))
-            .ok_or_else(|| {
-                format!(
-                    "{owner} requires {} {}, but Horizon's registry has no matching version of {}.",
-                    req.id, req.requirement, req.id
-                )
-            })?;
-        let node = Node {
-            id: req.id.clone(),
-            version: picked.version.clone(),
-            sha256: Some(picked.sha256.clone()),
-            requirements: picked.requirements.clone(),
-        };
-        self.visit(&node, stack)?;
-        self.install.push(ResolvedDep {
-            id: node.id,
-            version: node.version,
-            sha256: picked.sha256.clone(),
-        });
-        Ok(())
+        for candidate in versions {
+            if !req.matches(&candidate.version, Some(&candidate.sha256)) {
+                continue;
+            }
+            let dep = ResolvedDep {
+                id: req.id.clone(),
+                version: candidate.version,
+                sha256: candidate.sha256,
+            };
+            // Only a proven mismatch skips a candidate. An unverified download
+            // aborts planning, and the original range and hash still apply.
+            let Some(extra) = (self.probe)(&dep)? else {
+                continue;
+            };
+            let mut requirements = candidate.requirements;
+            requirements.extend(extra);
+            let node = Node {
+                id: dep.id.clone(),
+                version: dep.version.clone(),
+                sha256: Some(dep.sha256.clone()),
+                requirements,
+            };
+            self.visit(&node, stack)?;
+            self.install.push(dep);
+            return Ok(());
+        }
+        Err(format!(
+            "{owner} requires {} {}, but Horizon's registry has no matching version of {}.",
+            req.id, req.requirement, req.id
+        ))
     }
 }
 
@@ -889,7 +896,20 @@ pub fn resolve_plan(
     chosen: &[Node],
     catalogue: &dyn Catalogue,
 ) -> Result<Plan, String> {
+    plan_with_fetcher(selected, installed, chosen, catalogue, |_| {
+        Ok(Some(Vec::new()))
+    })
+}
+
+fn plan_with_fetcher(
+    selected: &[Node],
+    installed: &[InstalledMod],
+    chosen: &[Node],
+    catalogue: &dyn Catalogue,
+    mut probe: impl FnMut(&ResolvedDep) -> Result<Option<Vec<Requirement>>, String>,
+) -> Result<Plan, String> {
     let mut ctx = ResolveCtx {
+        probe: &mut probe,
         selected: selected.iter().map(|n| (n.id.as_str(), n)).collect(),
         chosen: chosen.iter().map(|n| (n.id.as_str(), n)).collect(),
         installed: installed.iter().map(|m| (m.id.as_str(), m)).collect(),
@@ -969,38 +989,6 @@ impl Catalogue for RegistryCatalogue {
     }
 }
 
-/// Resolves `selected_nodes` against `installed` and `catalogue`, fetching each planned registry
-/// dependency through `fetch_manifest` so its own manifest requirements are resolved too.
-fn plan_with_fetcher(
-    selected_nodes: &[Node],
-    installed: &[InstalledMod],
-    catalogue: &dyn Catalogue,
-    mut fetch_manifest: impl FnMut(&ResolvedDep) -> Result<Vec<Requirement>, String>,
-) -> Result<Plan, String> {
-    let mut fetched: Vec<Node> = Vec::new();
-    loop {
-        let plan = resolve_plan(selected_nodes, installed, &fetched, catalogue)?;
-        let pending: Vec<ResolvedDep> = plan
-            .install
-            .iter()
-            .filter(|d| !fetched.iter().any(|n| n.id == d.id))
-            .cloned()
-            .collect();
-        if pending.is_empty() {
-            return Ok(plan);
-        }
-        for dep in pending {
-            let requirements = fetch_manifest(&dep)?;
-            fetched.push(Node {
-                id: dep.id.clone(),
-                version: dep.version.clone(),
-                sha256: Some(dep.sha256.clone()),
-                requirements,
-            });
-        }
-    }
-}
-
 /// The plan for installing `selected` into `home`: every required mod resolved and, for a
 /// registry mod that must be installed, downloaded and checked against the registry index so
 /// that what its manifest itself requires is in the plan too. Nothing in `home` changes: the
@@ -1018,29 +1006,48 @@ pub fn plan_for(home: &Path, selected: &[Packed]) -> Result<Plan, String> {
     if selected_nodes.iter().all(|n| n.requirements.is_empty()) {
         return Ok(Plan::default());
     }
+    let _game = crate::game_shader_api::for_home(home);
     let installed = installed_mods(home);
     let folder = unique_scratch("registry-requirements");
     fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let plan = plan_with_fetcher(&selected_nodes, &installed, &RegistryCatalogue, |dep| {
-        let dir = folder.join(format!("{}-{}", dep.id, dep.version));
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = crate::browser::horizon::fetch_verified(
-            &dep.id,
-            &dep.version,
-            &dep.sha256,
-            &dir,
-            &|_, _| {},
-        )?;
-        let package = horizon_platform::mod_package::Package::read(&path)
-            .map_err(|e| format!("{} {}: {e}", dep.id, dep.version))?;
-        if package.manifest.id != dep.id || package.manifest.version != dep.version {
-            return Err(format!(
-                "{} {}: the registry file is {} {}, not the mod the index lists.",
-                dep.id, dep.version, package.manifest.id, package.manifest.version
-            ));
-        }
-        Ok(requirements_of(&package.manifest))
-    });
+    let mut refused = std::collections::HashSet::new();
+    let plan = plan_with_fetcher(
+        &selected_nodes,
+        &installed,
+        &[],
+        &RegistryCatalogue,
+        |dep| {
+            let dir = folder.join(format!("{}-{}", dep.id, dep.version));
+            fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = crate::browser::horizon::fetch_verified(
+                &dep.id,
+                &dep.version,
+                &dep.sha256,
+                &dir,
+                &|_, _| {},
+            )?;
+            let package = horizon_platform::mod_package::Package::read(&path)
+                .map_err(|e| format!("{} {}: {e}", dep.id, dep.version))?;
+            if package.manifest.id != dep.id || package.manifest.version != dep.version {
+                return Err(format!(
+                    "{} {}: the registry file is {} {}, not the mod the index lists.",
+                    dep.id, dep.version, package.manifest.id, package.manifest.version
+                ));
+            }
+            if crate::browser::horizon::dependency_refused(
+                &dep.id,
+                &dep.version,
+                &dep.sha256,
+                &package,
+                &path,
+                refused.contains(&dep.id),
+            )? {
+                refused.insert(dep.id.clone());
+                return Ok(None);
+            }
+            Ok(Some(requirements_of(&package.manifest)))
+        },
+    );
     let _ = fs::remove_dir_all(&folder);
     plan
 }
@@ -1399,9 +1406,9 @@ pub fn install(home: &Path, found: &Resolved, packed: &Packed) -> Result<Origin,
         version: packed.version.clone(),
         owner: found.owner.clone(),
         repo: found.repo.clone(),
-        tag: found.asset.as_ref().and_then(|_| found.tag.clone()),
+        tag: packed.asset.as_ref().and_then(|_| found.tag.clone()),
         commit: found.commit.clone(),
-        asset: found.asset.as_ref().map(|a| a.name.clone()),
+        asset: packed.asset.clone(),
         sha256: packed.sha256.clone(),
     };
     let text = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;

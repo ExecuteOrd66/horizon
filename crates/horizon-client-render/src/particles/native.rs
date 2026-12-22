@@ -79,10 +79,10 @@ impl Debug for Provided {
     }
 }
 impl Provided {
-    pub(super) fn new(provider: Arc<dyn ParticleProvider>, frame: u32) -> Self {
+    pub(super) fn new(provider: Arc<dyn ParticleProvider>, frame: u32, data: [f32; 4]) -> Self {
         Self {
             provider,
-            state: [0.0; 4],
+            state: data.map(f64::from),
             frame,
         }
     }
@@ -195,7 +195,7 @@ pub(super) mod tests {
             .unwrap();
             let collision = BlockCollisionRegistry::new(std::sync::Arc::new(cached)).unwrap();
             let facts = BlockFacts {
-                states: vec![],
+                states: Default::default(),
                 contacts: Default::default(),
                 air: BlockStateId(0),
                 woods: HashMap::new(),

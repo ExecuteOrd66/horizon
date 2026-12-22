@@ -1651,7 +1651,7 @@ impl Game<'_> {
         // its tick (see `lent` below).
         let mut spare = guests.first().map(|g| g.1.clone());
         let mut bindings = match self.lan.as_mut() {
-            Some(host) if !guests.is_empty() => std::mem::take(&mut host.mob_players),
+            Some(host) => std::mem::take(&mut host.mob_players),
             _ => Default::default(),
         };
         // The guests' entity ids by connection, for the shulker bullets fired
@@ -1714,7 +1714,7 @@ impl Game<'_> {
         lent.give_back(&mut self.world);
         self.last_hurt_by_player = player_credit;
         if let Some(host) = self.lan.as_mut()
-            && !guests.is_empty()
+            && (!guests.is_empty() || !bindings.is_empty())
         {
             // A set: a scan of every mob for each binding is quadratic, and a
             // server's loaded mobs run into the thousands.
@@ -2179,6 +2179,8 @@ impl Game<'_> {
                         Some(horizon_client::advancements::EntityView {
                             kind: kind.clone(),
                             position: d.from.unwrap_or_default(),
+                            // `/damage … by` a projectile: the compound its attack lent.
+                            nbt: m.last_direct_nbt.as_deref().cloned(),
                             ..Default::default()
                         })
                     };
@@ -2190,6 +2192,14 @@ impl Game<'_> {
                     view.is_direct = view.source.is_none();
                 }
             }
+        }
+        // KilledTrigger reads the projectile `die` was given as it hit: the one
+        // behind `last_damage`, since kept on the mob.
+        if m.last_direct.is_none()
+            && projectile_entity(d.kind).is_some()
+            && let Some(direct) = view.direct.as_mut()
+        {
+            direct.nbt = m.last_direct_nbt.as_deref().cloned();
         }
         Some(view)
     }
@@ -3639,6 +3649,9 @@ impl Game<'_> {
                     // player target is the one the alerting mob saw when it sent this, not
                     // the receiver's nearest, nor whom an earlier alert in the batch rebound
                     // the alerting mob to.
+                    if !self.accepts_mob_alert(mob, target, player) {
+                        continue;
+                    }
                     let previous_angry = self.mobs.iter().find(|m| m.id == mob).and_then(|m| {
                         (m.extra.anger > 0)
                             .then_some(m.extra.piglin.angry_at)
@@ -5206,6 +5219,26 @@ impl Game<'_> {
     ) {
         self.give_mob_effect(effect, ticks, amplifier, false);
     }
+    /// An `entity_inside` part's `EntityWrite::AddEffect` for the player:
+    /// `LivingEntity.addEffect` (a mod block's `entityInside` calls
+    /// `entity.addEffect` itself), through `add_player_effect_by`, so the
+    /// `mob_effect_applicable` hook, the effect's status, sound and absorption
+    /// and the added-effect hooks run as for any other add. Unlike
+    /// [`Self::give_player_effect`], creative players get it too (a spectator
+    /// never reaches here: `isAffectedByBlocks`); only the wither rose's own
+    /// contact skips them.
+    pub(in crate::game) fn give_inside_effect(
+        &mut self,
+        effect: &'static str,
+        ticks: i32,
+        amplifier: i32,
+    ) {
+        if let Some(instance) = mob_effect_instance(effect, ticks, amplifier, false, false) {
+            // Paper's `EntityPotionEffectEvent.Cause.UNKNOWN`: a mod block has no
+            // cause of its own.
+            self.add_player_effect_by(instance, "unknown");
+        }
+    }
     /// A mob's effect on the player. Creative and spectator players shrug off
     /// the damaging effects here, but the nautilus's ambient Breath is plain
     /// `addEffect` and lands in every game mode.
@@ -5710,6 +5743,14 @@ impl Game<'_> {
                     }
                 });
             }
+            // `AbstractHurtingProjectile.tick` ignites a fireball every tick, and
+            // `Entity.igniteForTicks` clears its freeze.
+            if projectiles[i].kind.is_item_fireball()
+                && let Some(horizon_core::nbt::Tag::Compound(raw)) =
+                    self.persist.raw.get_mut(&current_id)
+            {
+                raw.remove(&"TicksFrozen".into());
+            }
             if let Some((j, (owner, owner_uuid, guest))) = redirect {
                 let look = self.owner_look(owner, guest);
                 projectiles.update(j, |wind| {
@@ -5815,11 +5856,6 @@ impl Game<'_> {
             if round.canceled(projectiles[i].id) {
                 continue;
             }
-            let mut swept = None;
-            projectiles.update(i, |p| {
-                swept = Some((p.previous, p.position));
-            });
-            let _ = swept;
             projectiles.update(i, |p| self.sweep_projectile_inside(p));
         }
         self.creatures.projectiles.restore(
@@ -6554,7 +6590,10 @@ impl Game<'_> {
 
     /// A projectile's hit, landed in the attack of its owner.
     pub(super) fn projectile_hit(&mut self, p: &Projectile, hit: Hit) -> Result<()> {
-        let attack = self.projectile_attack(p);
+        let mut attack = self.projectile_attack(p);
+        if matches!(hit, Hit::Entity { .. }) {
+            attack.direct_nbt = self.projectile_attack_nbt(p);
+        }
         let result = self.with_attack(attack, |g| g.projectile_hit_landed(p, hit));
         // The resisted and absorbed damage go to the shooter: a guest's arrow credits
         // that guest, not the player whose turn it is.
@@ -6595,7 +6634,10 @@ impl Game<'_> {
         if let Hit::Block { pos, face, .. } = hit
             && face != [0; 3]
         {
-            self.target_block_hit(&ProjectileHitter::of(p), Some(p), pos, at, face);
+            // AbstractArrow.onHitBlock sticks the arrow only after the block saw it.
+            let struck = horizon_client::arrows::before_block_hit(p);
+            let hitter = ProjectileHitter::of(&struck);
+            self.target_block_hit(&hitter, |g| g.projectile_nbt(&struck), pos, at, face);
         }
         if let Hit::Entity {
             who: Who::Mob(id),
@@ -9487,6 +9529,7 @@ impl Game<'_> {
         alpha: f64,
         precheck: bool,
     ) -> impl FnMut(&Mob, &mut Vec<Vertex>) + '_ {
+        use super::entity::RenderEntityBounds as _;
         let atlas = &self.gui.atlas;
         let lookup = move |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         let scale = self.view_scale();
@@ -9495,6 +9538,10 @@ impl Game<'_> {
         self.rendered_mobs.set(0);
         let (skinning, hooks) = (self.skinning(), self.mob_render_listened());
         let mob_data = self.res.mob_data();
+        // Mobs the cave-culling graph proves out of sight are left out before their model is
+        // built, as those out of the view frustum are: they get no render hooks either.
+        let section_precheck = !self.occlusion.shadow_casters.0
+            && self.entity_culling_mode() != EntityCullingMode::Off;
         let mob_packs = horizon_client::mobs::render::packs(mob_data);
         // What custom entity model animations read of the frame (only when CEM packs are loaded).
         if mob_packs.has_cem() {
@@ -9605,6 +9652,25 @@ impl Game<'_> {
                 && beam.is_none()
             {
                 self.entity_cull_decision(mob, alpha)
+            } else if !precheck
+                && sight.camera
+                && outline.is_none()
+                && !is_player
+                && mob.kind.id.starts_with("minecraft:")
+                && mob.extra.equipment.is_empty()
+                && beam.is_none()
+                && section_precheck
+                && super::native_entity_renderers::living_renderer(mob).is_none()
+                && !mob.render_glowing(self)
+                && self.terrain_sections_occlude(
+                    mob.render_bounds(alpha)
+                        .inflate(horizon_core::geometry::Vec3::new(1.0e-4, 1.0e-4, 1.0e-4)),
+                )
+            {
+                // In sections the cave-culling graph cannot reach: no terrain is drawn there, so
+                // no model needs building. Works while the camera moves and with mods loaded
+                // (the occlusion queries below need a still camera and no mods).
+                EntityCullDecision::Hidden
             } else {
                 EntityCullDecision::CheckVertices
             };
