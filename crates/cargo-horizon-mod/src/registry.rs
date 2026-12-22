@@ -319,6 +319,7 @@ mod tests {
             wasm: false,
             warnings,
             jars: Vec::new(),
+            advisory: None,
         }
     }
 

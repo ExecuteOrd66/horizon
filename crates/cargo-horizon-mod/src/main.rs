@@ -33,12 +33,17 @@ mod game_pins;
 mod internals;
 mod jar;
 mod layouts;
+mod mcp;
 mod recipe_compat;
 mod registry;
 mod sdk_cmds;
 mod sdk_fetch;
 mod uses_table;
 mod wasm;
+mod wcet;
+#[cfg(test)]
+#[path = "tests/wcet.rs"]
+mod wcet_tests;
 
 use std::{
     io,
@@ -107,8 +112,10 @@ fn main() -> ExitCode {
         Some("use-jar") => jar::run(&args[1..]),
         Some("internals") => internals::run(&args[1..]),
         Some("update") => update_command(entry, &args[1..]),
+        Some("wcet") => wcet::run(&args[1..], &mut io::stdout().lock()),
+        Some("mcp") => mcp::run(&args[1..]),
         Some(command) => Err(format!("unknown cargo horizon-mod command `{command}`")),
-        _ => Err("usage: cargo horizon-mod new <path> [--name \"Name\"] [--template content|native|wasm [--horizon <build>]] | update [--horizon <build>] | internals sync [--repo <path>] | internals add <path>… [--kind <kind>] | build [--wasm] | wasm-std <out.wasm> | run [--game <horizon-client>] [-- <game args>] | check [--uses] | check <file> [--kind <kind>] [--key <public key> --signature <file.minisig>] [--json] | hooks <text> [--all] | sdk diff <build> <build> | fits [<file.hmod>] [--build <name>]… | registry build|review|check|list | use-jar <path> [--take <prefix>]...".into()),
+        _ => Err("usage: cargo horizon-mod new <path> [--name \"Name\"] [--template content|native|wasm [--horizon <build>]] | update [--horizon <build>] | internals sync [--repo <path>] | internals add <path>… [--kind <kind>] | build [--wasm] | wasm-std <out.wasm> | run [--game <horizon-client>] [-- <game args>] | check [--uses] | check <file> [--kind <kind>] [--key <public key> --signature <file.minisig>] [--json] | hooks <text> [--all] | sdk diff <build> <build> | fits [<file.hmod>] [--build <name>]… | registry build|review|check|list | use-jar <path> [--take <prefix>]... | wcet [<path>] [--format text|json] [--explain CODE] | mcp".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -200,6 +207,9 @@ fn build_command(entry: mod_surface::child::ChildEntry, args: &[String]) -> Resu
         let built = dev::build_native(root)?;
         println!("Built native library {}", built.library_path.display());
         println!("Build log: {}", built.log_path.display());
+    }
+    if let Some(line) = wcet::fast_advisory_for_dir(root) {
+        println!("{line}");
     }
     Ok(())
 }
@@ -870,7 +880,9 @@ fn check_command(
             ));
         }
     }
-    sdk_cmds::check_mod(entry, parsed.has("--uses"))
+    sdk_cmds::check_mod(entry, parsed.has("--uses"))?;
+    let _ = wcet::write_advisory_line(wcet::fast_advisory_for_dir(Path::new(".")), stdout);
+    Ok(())
 }
 
 /// `check <file>`: the registry's checks of a submission, printed; fails

@@ -22,3 +22,8 @@ Rules for a coding agent making a Horizon mod. They are short on purpose; each l
 9. **Missing hook?** File a [hook request](https://github.com/horizon-rust/horizon/issues) on horizon-rust/horizon.
 10. **Porting a Java mod?** Follow the [porting skill](../../.claude/skills/port-mod-to-horizon/SKILL.md): what the original does
    comes from its pages, its data and the running game, never from its code.
+11. **Performance and WCET check:** before finishing a code mod, run `cargo horizon-mod wcet --format json` (or `mod_wcet_analyze`
+   via `cargo horizon-mod mcp`). Fix `warn` findings on per-tick, per-entity, per-block-entity, and per-frame hooks, or document
+   suppressions with a `reason` in `Cargo.toml` under `[package.metadata.horizon.wcet]` — **never** in `horizon-mod.toml`.
+   See the [mod performance skill](../../.claude/skills/mod-performance/SKILL.md) and
+   [Performance and advisory WCET](../modding/src/how-to/performance.md). Results are **advisory only** and never block a build.

@@ -46,6 +46,9 @@ pub struct Report {
     pub warnings: Vec<String>,
     /// Verification outcome for each manifest `[[jar]]` entry, in manifest order.
     pub jars: Vec<JarReport>,
+    /// Optional 1-line advisory WCET note for WebAssembly mods with `warn`-level static findings.
+    /// Advisory only: never fails `check` or changes its exit code.
+    pub advisory: Option<String>,
 }
 
 impl Report {
@@ -112,6 +115,9 @@ impl Report {
                 })
                 .collect();
             report["jars"] = Value::Array(jars);
+        }
+        if let Some(advisory) = &self.advisory {
+            report["advisory"] = json!(advisory);
         }
         report
     }
@@ -187,6 +193,9 @@ impl Report {
             out += "  WebAssembly code: runs sandboxed in the game, with time and memory limits; the registry check doesn't run it\n";
         } else if self.kind == Kind::Mod {
             out += "  no code: content only, nothing to run\n";
+        }
+        if let Some(advisory) = &self.advisory {
+            out += &format!("  {advisory}\n");
         }
         out
     }
@@ -312,6 +321,11 @@ pub fn check_with(
         warnings.push(warning);
     }
     let jars = verify_jars(&facts.jars, lookup, download)?;
+    let advisory = if wasm {
+        crate::wcet::fast_advisory_for_hmod(path)
+    } else {
+        None
+    };
     Ok(Report {
         kind,
         facts,
@@ -321,6 +335,7 @@ pub fn check_with(
         wasm,
         warnings,
         jars,
+        advisory,
     })
 }
 

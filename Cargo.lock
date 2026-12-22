@@ -747,12 +747,14 @@ dependencies = [
  "base64 0.22.1",
  "dunce",
  "horizon-addresses",
+ "horizon-mcp",
  "horizon-mod-package",
  "horizon-mod-source",
  "horizon-mod-surface",
  "horizon-mod-vocab",
  "horizon-port-pack",
  "horizon-release-sign",
+ "horizon-wcet-core",
  "libc",
  "ring",
  "rustc-demangle",
@@ -3587,6 +3589,19 @@ dependencies = [
  "object 0.39.1",
  "rustc-demangle",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "horizon-wcet-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+ "wasmparser 0.261.0",
+ "wat",
 ]
 
 [[package]]

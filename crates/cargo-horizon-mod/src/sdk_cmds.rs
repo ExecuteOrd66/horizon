@@ -204,6 +204,19 @@ fn hooks_in(
         if !line.is_empty() {
             writeln!(out, "    {line}").map_err(|e| e.to_string())?;
         }
+        if record.id.starts_with("hook:") {
+            let cadence =
+                horizon_wcet_core::cadence::classify_hook(record.id, Some(record.doc), None);
+            if cadence.cadence != horizon_wcet_core::cadence::Cadence::Unknown {
+                writeln!(
+                    out,
+                    "    cadence: {} ({})",
+                    cadence.cadence.as_str(),
+                    cadence.domain.as_str()
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
     }
     Ok(())
 }

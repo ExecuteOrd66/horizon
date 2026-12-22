@@ -30,7 +30,7 @@ Rules for code: implement `mod_api::Hooks` at the crate root with `#[mod_api::ho
 
 ## How-to
 
-- [Content mods](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/content-mods.md), [Native mods: building and shipping](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/native-mods.md), [WebAssembly mods](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/wasm-mods.md), [Publishing](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/publish.md)
+- [Content mods](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/content-mods.md), [Native mods: building and shipping](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/native-mods.md), [WebAssembly mods](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/wasm-mods.md), [Performance and advisory WCET](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/performance.md), [Publishing](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/publish.md)
 - [Levels, dimensions and blocks](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/world.md), [Items, recipes and loot](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/items.md), [Entities, players and commands](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/entities.md), [Client, rendering and sound](https://github.com/horizon-rust/horizon/blob/main/docs/modding/src/how-to/client.md)
 
 ## Reference
