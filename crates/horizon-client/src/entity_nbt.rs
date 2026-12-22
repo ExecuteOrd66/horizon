@@ -2708,17 +2708,20 @@ fn mob_from_nbt_at(
         if m.extra.chested {
             m.extra.items = crate::save::decode_items(tag.get("Items"), 15);
         }
+        let mut loaded_jump_strength = false;
         if let Some(Tag::List(attrs)) = tag.get("attributes") {
             for a in attrs {
                 let (Some(id), Some(v)) = (text(a.get("id")), float(a.get("base"))) else {
                     continue;
                 };
                 if id == "minecraft:jump_strength" {
-                    m.extra.vector[0] = v;
+                    let v = m.kind.attribute_bounds.loaded_base(&id, v);
+                    crate::mobs::equine::set_jump_strength(&mut m, v);
+                    loaded_jump_strength = true;
                 }
             }
         }
-        if m.extra.vector[0] <= 0.0 {
+        if !loaded_jump_strength && m.extra.vector[0] <= 0.0 {
             m.extra.vector[0] = if crate::mobs::equine::is_chested(m.species()) {
                 0.5
             } else {
@@ -3259,7 +3262,6 @@ pub fn tnt_power(tag: &Tag) -> f32 {
 /// default, its `explosion_power`, the encoded live block state, and its
 /// `owner` (`EntityReference.store`). With no live owner, a loaded `owner`
 /// stays as the raw compound has it.
-#[allow(clippy::too_many_arguments)]
 pub fn tnt_to_nbt(
     position: Vec3,
     motion: Vec3,
@@ -4162,7 +4164,6 @@ mod hanging;
 pub use hanging::*;
 
 /// `FallingBlockEntity`: BlockState, Time, DropItem, HurtEntities.
-#[allow(clippy::too_many_arguments)]
 pub fn falling_block_to_nbt(
     state: Tag,
     position: Vec3,
@@ -4586,7 +4587,6 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
 /// only chest boats own container fields; a pending table replaces `Items`.
 /// Ordinary slots use `ContainerHelper.saveAllItems` through the existing item encoder.
 /// `ground` is the live `OnGround` and `fall_distance` (`Entity.saveWithoutId`).
-#[allow(clippy::too_many_arguments)]
 pub fn boat_to_nbt(
     id: &str,
     position: Vec3,
