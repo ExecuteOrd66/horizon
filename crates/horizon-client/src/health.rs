@@ -700,6 +700,9 @@ pub struct Attack {
     /// What it holds, or none when it is not known (no native mod listens: the game only
     /// records it then).
     pub held: Held,
+    /// The projectile's saved compound (`Entity.saveWithoutId`), only while an advancement
+    /// criterion may test `nbt`: a kill credited later reads its `killing_blow` from it.
+    pub direct_nbt: Option<std::sync::Arc<horizon_core::nbt::Tag>>,
 }
 /// The attack of a hit nobody started: environment damage, falls, a level built outside a hit.
 pub static NO_ATTACK: Attack = Attack {
@@ -714,6 +717,7 @@ pub static NO_ATTACK: Attack = Attack {
     projectile_weapon: None,
     player_uuid: None,
     held: [None, None],
+    direct_nbt: None,
 };
 /// Whether vanilla's factory for `damage_type` passes the projectile as
 /// `DamageSource.getDirectEntity` (`arrow`, `trident`, `thrown`, `spit`,
@@ -838,6 +842,13 @@ pub fn hurt_sound(effects: &str) -> &'static str {
         // HURT and THORNS (both SoundEvents.PLAYER_HURT).
         _ => "minecraft:entity.player.hurt",
     }
+}
+/// `LivingEntity.handleDamageEvent` and `handleEntityEvent` 3: the pitch a hurt
+/// or death sound plays at, `(nextFloat() - nextFloat()) * 0.2F + 1.0F` from the
+/// entity's own random, so the same hit does not always sound the same.
+pub fn sound_pitch(random: &mut horizon_core::random::EntityRandom) -> f32 {
+    use horizon_core::random::RandomSource;
+    (random.next_float() - random.next_float()) * 0.2 + 1.0
 }
 #[derive(Clone, Copy, Debug)]
 pub enum HealthEvent {
@@ -2070,7 +2081,7 @@ impl HurtWorld for Environment<'_> {
     type Source = DamageTypeId;
     type UseItem = ();
     type Blocking = ();
-    type Sound = ();
+    type Sound = &'static str;
     fn source(&self) -> DamageTypeId {
         self.source.type_id()
     }
@@ -2259,10 +2270,15 @@ impl HurtWorld for Environment<'_> {
         }
         Ok(false)
     }
-    fn death_sound(&mut self, _: &mut State) -> io::Result<()> {
-        Ok(())
+    /// `Player.getDeathSound`: `LivingEntity.hurtServer` plays it through
+    /// `makeSound` on the killing blow, at the voice pitch.
+    fn death_sound(&mut self, _: &mut State) -> io::Result<&'static str> {
+        Ok("minecraft:entity.player.death")
     }
-    fn make_sound(&mut self, _: &mut State, _: ()) -> io::Result<()> {
+    /// `Player.playSound` leaves the player itself out: the players around the
+    /// dying one hear this.
+    fn make_sound(&mut self, _: &mut State, sound: &'static str) -> io::Result<()> {
+        self.events.push(MotionEvent::HurtSound(sound));
         self.phase("death-sound")
     }
     fn secondary_sound(&mut self, _: &mut State) -> io::Result<()> {
@@ -2276,11 +2292,10 @@ impl HurtWorld for Environment<'_> {
         self.phase("death-request")
     }
     /// `Player.playSound` leaves the player itself out: others hear this one.
+    /// `hurtServer` plays it whether or not the item blocking stopped the hit.
     fn hurt_sound(&mut self, _: &mut State) -> io::Result<()> {
-        if !self.block_sound {
-            let sound = hurt_sound(&self.source.definition().effects);
-            self.events.push(MotionEvent::HurtSound(sound));
-        }
+        let sound = hurt_sound(&self.source.definition().effects);
+        self.events.push(MotionEvent::HurtSound(sound));
         self.phase("hurt-sound")
     }
     fn game_time(&mut self, _: &mut State) -> io::Result<i64> {
@@ -2490,18 +2505,26 @@ mod tests {
             }
         );
     }
-    #[test]
-    fn a_hit_in_the_hurt_cooldown_knocks_nobody_back() {
-        let mut test_level = crate::health::TestLevel::new(0);
-        let level = &mut test_level.level();
+
+    fn motion_resources() -> Option<(crate::assets::Assets, crate::motion::MotionResources)> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
         if !root.join("movement-properties.nbt").exists() {
-            return;
+            return None;
         }
         let assets = crate::assets::Assets::load(&root).unwrap();
         let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+        Some((assets, resources))
+    }
+
+    #[test]
+    fn a_hit_in_the_hurt_cooldown_knocks_nobody_back() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let Some((_assets, resources)) = motion_resources() else {
+            return;
+        };
         let mut player =
             crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO)
                 .unwrap();
@@ -2542,14 +2565,9 @@ mod tests {
             assert_eq!(super::DamageContainer::from(values), *container);
             SEEN.lock().unwrap().push(container.clone());
         }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((_assets, resources)) = motion_resources() else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+        };
         let mut player = crate::motion::PlayerMotion::new(&resources, Default::default()).unwrap();
         let hooks = super::DamageHooks {
             post: Some(post),
@@ -2596,14 +2614,9 @@ mod tests {
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
         use horizon_world::blocking_rules::{BlockingRules, DamageReduction, ItemDamageFunction};
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((_assets, resources)) = motion_resources() else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+        };
         let mut player =
             crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO)
                 .unwrap();
@@ -2648,14 +2661,9 @@ mod tests {
     #[test]
     fn a_hit_from_behind_uses_the_shield_and_a_piercing_arrow_does_not() {
         use horizon_world::blocking_rules::{BlockingRules, DamageReduction, ItemDamageFunction};
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((_assets, resources)) = motion_resources() else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+        };
         let health = &resources.health;
         let id = health.damage.id("minecraft:arrow").unwrap();
         let hit = |angle: f64, pierce: bool, threshold: f32| {
@@ -2717,14 +2725,9 @@ mod tests {
     #[test]
     fn hard_scales_a_mob_hit_by_one_and_a_half() {
         use horizon_world::food::Difficulty;
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((_assets, resources)) = motion_resources() else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+        };
         let health = &resources.health;
         let id = health.damage.id("minecraft:mob_attack").unwrap();
         let lost = |difficulty, living| {
@@ -2764,14 +2767,9 @@ mod tests {
     fn an_arrow_kills_a_player_at_one_health() {
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((_assets, resources)) = motion_resources() else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+        };
         let mut player =
             crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO)
                 .unwrap();
@@ -2899,14 +2897,9 @@ mod tests {
         let (hooks, seen) = set_hook();
         let mut test_level = crate::health::TestLevel::with_hooks(0, hooks);
         let level = &mut test_level.level();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((_assets, resources)) = motion_resources() else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+        };
         let (health, rules) = (&resources.health, super::HealthRules::default());
         let id = health.damage.id("minecraft:arrow").unwrap();
         let player = |entity| {
@@ -3080,14 +3073,9 @@ mod tests {
     fn the_void_spares_a_player_whose_client_has_not_loaded() {
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((_assets, resources)) = motion_resources() else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+        };
         let mut player =
             crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO)
                 .unwrap();
@@ -3132,14 +3120,9 @@ mod tests {
     fn a_bypassing_hit_leaves_the_armor_instances_dirty() {
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("movement-properties.nbt").exists() {
+        let Some((_assets, resources)) = motion_resources() else {
             return;
-        }
-        let assets = crate::assets::Assets::load(&root).unwrap();
-        let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+        };
         let (health, rules) = (&resources.health, super::HealthRules::default());
         // `setBaseValue` is what a command or a spawn uses; a base other than
         // the attribute's default is what makes the fresh instance's cache
@@ -3203,6 +3186,10 @@ mod tests {
         assert_eq!((record.armor, record.toughness), (7.0, 7.0));
     }
 }
+
+#[cfg(test)]
+#[path = "health/sound_tests.rs"]
+mod sound_tests;
 
 #[cfg(test)]
 mod damage_post_tests;

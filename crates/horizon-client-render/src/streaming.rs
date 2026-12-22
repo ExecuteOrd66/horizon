@@ -10,16 +10,19 @@ use crate::{
     chunk::block_entity::BlockEntity,
     chunk_map::ChunkMembershipDelta,
     graphics::LeafCullingMode,
-    light::{LightChanges, LightTables, light_chunk},
+    light::{LightChanges, LightScratch, LightTables, light_chunk_with_scratch},
     mesher::{MeshScratch, MeshTables, ModelData, Region, SectionMesh, borrow},
     world::World,
 };
 use horizon_core::biome::BiomeZoom;
+use horizon_core::chunk_alias::LevelAlias;
 use horizon_threads::jobs::{Class, PerWorker, Rank, Registration, Source};
 use horizon_world::worldgen::decoration_order::DecorationOrder;
+use smallvec::SmallVec;
 use std::{
     collections::{BinaryHeap, HashSet, VecDeque},
-    sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, TryLockError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, TryLockError},
+    time::Instant,
 };
 
 /// How long a worker waits with nothing to do before it gives back its
@@ -61,7 +64,8 @@ impl ProtoSnapshot<'_> {
 /// (FEATURES, which may write into neighbours), then conversion of a chunk
 /// whose eight neighbours are decorated into a final column. Implementations
 /// must be thread-safe; each worker of the shared pool
-/// (`horizon_threads::jobs`) keeps one `Worker` per streamer.
+/// (`horizon_threads::jobs`) keeps one `Worker` per streamer, shared with the streamer's
+/// forks ([`Streaming::fork`]).
 pub trait ChunkGenerator: Send + Sync + 'static {
     type Worker: Send + 'static;
     fn worker(&self) -> Self::Worker;
@@ -285,11 +289,26 @@ impl<G: ChunkGenerator> ProtoAccess for G {
         self.proto_block(proto, pos)
     }
 }
+/// A streamer's hold on a chunk of a level that several streamers share ([`Streaming::own`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tenure {
+    /// Which stretch of holding the chunk this is: another number once any other streamer may have held it.
+    pub since: u64,
+    /// Whether the chunk may be in this streamer's world now: not while the holder before still has it, nor
+    /// while this one is giving it up.
+    pub open: bool,
+}
+/// [`Streaming::own`]: what the streamer holds of a chunk, `None` for one that is not its own.
+pub type Own = Arc<dyn Fn(i32, i32) -> Option<Tenure> + Send + Sync>;
 trait Saves: LodSource + ProtoAccess {
+    fn is_saved(&self, x: i32, z: i32) -> bool;
     fn save_protos(&self, protos: &[&Proto]);
     fn save_finished(&self, chunk: Chunk);
 }
 impl<G: ChunkGenerator> Saves for G {
+    fn is_saved(&self, x: i32, z: i32) -> bool {
+        self.load(x, z).is_some()
+    }
     fn save_protos(&self, protos: &[&Proto]) {
         ChunkGenerator::save_protos(self, protos);
     }
@@ -316,12 +335,16 @@ struct MeshSettings {
     leaf_culling: LeafCullingMode,
 }
 enum Job {
-    Generate(i32, i32),
+    /// A chunk to read or generate, and the [`Tenure::since`] it is read under.
+    Generate(i32, i32, Option<u64>),
     /// A region to decorate, with the final chunks in it (region index and
     /// the chunk as it is): their slots hold nothing until the worker makes
     /// their proto chunks.
     Decorate(i32, i32, Box<[Proto; 9]>, Vec<(usize, Chunk)>),
-    Finish(Proto),
+    /// A proto chunk to finish, its position, and the [`Tenure::since`] it is finished under.
+    /// With the flag, another streamer may have finished and saved the chunk since the proto was made: a saved
+    /// one is taken instead.
+    Finish(Proto, (i32, i32), Option<u64>, bool),
     Light(i32, i32, Box<Region>, u64, bool),
     Mesh(
         i32,
@@ -348,7 +371,8 @@ pub struct FinalWrites {
     block_entities: Vec<((i32, i32, i32), crate::chunk::block_entity::BlockEntity)>,
 }
 pub enum Done {
-    Generated(Chunk),
+    /// A finished chunk, and the [`Tenure::since`] its job was submitted under.
+    Generated(Chunk, Option<u64>),
     /// A proto chunk, and whether it was decorated (loaded so from the save).
     Proto(i32, i32, Proto, bool),
     /// A decorated region, the region indices of its final chunks and what
@@ -488,13 +512,124 @@ pub fn upload_mesh_bytes(mesh: &SectionMesh) -> u64 {
     solid.saturating_add(translucent)
 }
 
-/// Section meshes queued for budgeted or frame-paced GPU upload, stored in a
-/// hash map for `O(1)` dedup and membership checks and prioritized nearest
-/// first via a compact 16-byte min-heap rebuilt only when `(centre, cam_y)`
-/// changes or tombstones exceed a bounded threshold.
+const MESH_SLAB_CHUNK_SHIFT: u32 = 8;
+const MESH_SLAB_CHUNK_SIZE: usize = 1 << MESH_SLAB_CHUNK_SHIFT;
+const MESH_SLAB_CHUNK_MASK: usize = MESH_SLAB_CHUNK_SIZE - 1;
+
+/// Chunked slot storage for queued [`SectionMesh`] payloads so
+/// [`PendingUploads`]'s hash map holds only compact 16-byte `(key, slot)`
+/// entries instead of ~400-byte inline `SectionMesh` structs. Fixed-size
+/// chunks never reallocate or copy existing meshes when growing, and freed
+/// slots are reused in LIFO order without per-mesh heap allocations.
+#[derive(Default)]
+struct MeshSlab {
+    chunks: Vec<Vec<Option<SectionMesh>>>,
+    free: Vec<u32>,
+}
+
+impl MeshSlab {
+    #[inline(always)]
+    fn insert(&mut self, mesh: SectionMesh) -> u32 {
+        if let Some(slot) = self.free.pop() {
+            let chunk = (slot >> MESH_SLAB_CHUNK_SHIFT) as usize;
+            let offset = (slot as usize) & MESH_SLAB_CHUNK_MASK;
+            let entry = &mut self.chunks[chunk][offset];
+            debug_assert!(
+                entry.is_none(),
+                "reusing live PendingUploads slab slot {slot}"
+            );
+            *entry = Some(mesh);
+            return slot;
+        }
+        self.insert_fresh(mesh)
+    }
+
+    #[cold]
+    fn alloc_chunk(&mut self) {
+        self.chunks.push(Vec::with_capacity(MESH_SLAB_CHUNK_SIZE));
+    }
+
+    #[inline(always)]
+    fn insert_fresh(&mut self, mesh: SectionMesh) -> u32 {
+        let need_new = self
+            .chunks
+            .last()
+            .is_none_or(|chunk| chunk.len() == MESH_SLAB_CHUNK_SIZE);
+        if need_new {
+            self.alloc_chunk();
+        }
+        let chunk_idx = self.chunks.len() - 1;
+        let chunk = &mut self.chunks[chunk_idx];
+        let offset = chunk.len();
+        chunk.push(Some(mesh));
+        u32::try_from((chunk_idx << MESH_SLAB_CHUNK_SHIFT) | offset)
+            .expect("PendingUploads slab exceeded u32::MAX slots")
+    }
+
+    #[inline(always)]
+    fn get(&self, slot: u32) -> Option<&SectionMesh> {
+        let chunk = (slot >> MESH_SLAB_CHUNK_SHIFT) as usize;
+        let offset = (slot as usize) & MESH_SLAB_CHUNK_MASK;
+        self.chunks[chunk][offset].as_ref()
+    }
+
+    #[inline(always)]
+    fn replace(&mut self, slot: u32, mesh: SectionMesh) -> Option<SectionMesh> {
+        let chunk = (slot >> MESH_SLAB_CHUNK_SHIFT) as usize;
+        let offset = (slot as usize) & MESH_SLAB_CHUNK_MASK;
+        self.chunks[chunk][offset].replace(mesh)
+    }
+
+    #[inline(always)]
+    fn take_raw(&mut self, slot: u32) -> Option<SectionMesh> {
+        let chunk = (slot >> MESH_SLAB_CHUNK_SHIFT) as usize;
+        let offset = (slot as usize) & MESH_SLAB_CHUNK_MASK;
+        self.chunks[chunk][offset].take()
+    }
+
+    #[inline(always)]
+    fn take(&mut self, slot: u32) -> Option<SectionMesh> {
+        let mesh = self.take_raw(slot);
+        debug_assert!(
+            mesh.is_some(),
+            "double-take of PendingUploads slab slot {slot}"
+        );
+        if mesh.is_some() {
+            self.free.push(slot);
+        }
+        mesh
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.free.clear();
+    }
+
+    fn shrink_to_fit_empty(&mut self) {
+        self.clear();
+        self.chunks.shrink_to_fit();
+        self.free.shrink_to_fit();
+    }
+
+    fn shrink_to_fit_compacted(&mut self) {
+        for chunk in &mut self.chunks {
+            chunk.shrink_to_fit();
+        }
+        self.chunks.shrink_to_fit();
+        self.free.shrink_to_fit();
+    }
+}
+
+/// Section meshes queued for budgeted or frame-paced GPU upload, indexed by a
+/// compact 16-byte `(key, slot)` hash map backed by a swap-free chunked slab
+/// (`O(1)` dedup/membership without copying large `SectionMesh` values during
+/// table scans or rehashes) and prioritized nearest first via a 16-byte
+/// min-heap rebuilt only when `(centre, cam_y)` changes or tombstones exceed a
+/// bounded threshold.
 #[derive(Default)]
 pub struct PendingUploads {
-    meshes: FxHashMap<(i32, i32, i32), SectionMesh>,
+    index: FxHashMap<(i32, i32, i32), u32>,
+    slots: MeshSlab,
     heap: BinaryHeap<std::cmp::Reverse<(u32, (i32, i32, i32))>>,
     origin: Option<((i32, i32), i32)>,
     chunks_revision: u64,
@@ -509,24 +644,25 @@ impl PendingUploads {
     /// Number of live section meshes currently waiting to upload.
     #[inline]
     pub fn len(&self) -> usize {
-        self.meshes.len()
+        self.index.len()
     }
 
     /// Whether no live section meshes are waiting to upload.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.meshes.is_empty()
+        self.index.is_empty()
     }
 
     /// Whether `key` has a mesh waiting to upload (`O(1)`).
     #[inline]
     pub fn contains(&self, key: &(i32, i32, i32)) -> bool {
-        self.meshes.contains_key(key)
+        self.index.contains_key(key)
     }
 
     /// Discard all queued meshes and reset cached priority state.
     pub fn clear(&mut self) {
-        self.meshes.clear();
+        self.index.clear();
+        self.slots.clear();
         self.heap.clear();
         self.origin = None;
         self.chunks_revision = 0;
@@ -535,7 +671,19 @@ impl PendingUploads {
     /// Gives back the capacity the queue grew to at the peak view: a render distance that went
     /// down leaves a map and a heap sized for the view that is no longer there (#19332).
     pub fn shrink_to_fit(&mut self) {
-        self.meshes.shrink_to_fit();
+        if self.index.is_empty() {
+            self.slots.shrink_to_fit_empty();
+        } else {
+            let mut compacted = MeshSlab::default();
+            for slot in self.index.values_mut() {
+                if let Some(mesh) = self.slots.take_raw(*slot) {
+                    *slot = compacted.insert(mesh);
+                }
+            }
+            compacted.shrink_to_fit_compacted();
+            self.slots = compacted;
+        }
+        self.index.shrink_to_fit();
         self.heap.shrink_to_fit();
     }
 
@@ -545,7 +693,14 @@ impl PendingUploads {
         self.heap.clear();
         self.origin = None;
         self.chunks_revision = 0;
-        self.meshes.drain().collect()
+        let mut drained = Vec::with_capacity(self.index.len());
+        for (key, slot) in self.index.drain() {
+            if let Some(mesh) = self.slots.take_raw(slot) {
+                drained.push((key, mesh));
+            }
+        }
+        self.slots.clear();
+        drained
     }
 
     /// Remove any queued meshes for `keys`, pushing them into `spent` for
@@ -556,11 +711,13 @@ impl PendingUploads {
         keys: impl IntoIterator<Item = (i32, i32, i32)>,
         spent: &mut Vec<((i32, i32, i32), SectionMesh)>,
     ) {
-        if self.meshes.is_empty() {
+        if self.index.is_empty() {
             return;
         }
         for key in keys {
-            if let Some(mesh) = self.meshes.remove(&key) {
+            if let Some(slot) = self.index.remove(&key)
+                && let Some(mesh) = self.slots.take(slot)
+            {
                 spent.push((key, mesh));
             }
         }
@@ -574,13 +731,20 @@ impl PendingUploads {
         unloaded: &FxHashSet<(i32, i32)>,
         spent: &mut Vec<((i32, i32, i32), SectionMesh)>,
     ) {
-        if self.meshes.is_empty() || unloaded.is_empty() {
+        if self.index.is_empty() || unloaded.is_empty() {
             return;
         }
-        spent.extend(
-            self.meshes
-                .extract_if(|k, _| unloaded.contains(&(k.0, k.2))),
-        );
+        let slots = &mut self.slots;
+        self.index.retain(|&k, &mut slot| {
+            if unloaded.contains(&(k.0, k.2)) {
+                if let Some(mesh) = slots.take(slot) {
+                    spent.push((k, mesh));
+                }
+                false
+            } else {
+                true
+            }
+        });
         self.maybe_compact_heap();
     }
 
@@ -595,7 +759,7 @@ impl PendingUploads {
         spent: &mut Vec<((i32, i32, i32), SectionMesh)>,
     ) {
         let rev = chunks.membership_revision();
-        let prune_existing = !self.meshes.is_empty()
+        let prune_existing = !self.index.is_empty()
             && self.chunks_revision != rev
             && chunks
                 .deltas_since(self.chunks_revision)
@@ -630,33 +794,44 @@ impl PendingUploads {
     ) {
         let origin_changed = self.origin != Some(origin);
         if origin_changed {
-            // Pruning and rebuilding both scan every queued mesh; collect the
+            // Pruning and rebuilding both scan every queued key; collect the
             // survivors' heap entries during the prune scan (and the batch's
             // new keys as they land) instead of scanning the map a second
             // time to rebuild the heap.
             let mut entries = std::mem::take(&mut self.heap).into_vec();
             entries.clear();
-            if entries.capacity() > 4096 && entries.capacity() > self.meshes.len().saturating_mul(4)
-            {
-                entries.shrink_to(self.meshes.len().max(256));
+            let needed = self.index.len().saturating_add(uploads.len());
+            if entries.capacity() > 4096 && entries.capacity() > needed.saturating_mul(4) {
+                entries.shrink_to(needed.max(256));
             }
-            entries.reserve(self.meshes.len());
-            if !self.meshes.is_empty() {
-                let entries_ref = &mut entries;
-                spent.extend(self.meshes.extract_if(|k, _| {
-                    let live = loaded(k);
-                    if live {
-                        entries_ref.push(std::cmp::Reverse((section_distance_sq(origin, *k), *k)));
+            entries.reserve(needed);
+            if !self.index.is_empty() {
+                let slots = &mut self.slots;
+                self.index.retain(|&k, &mut slot| {
+                    if loaded(&k) {
+                        entries.push(std::cmp::Reverse((section_distance_sq(origin, k), k)));
+                        true
+                    } else {
+                        if let Some(mesh) = slots.take(slot) {
+                            spent.push((k, mesh));
+                        }
+                        false
                     }
-                    !live
-                }));
+                });
             }
             for (key, mesh) in uploads {
                 if loaded(&key) {
-                    match self.meshes.insert(key, mesh) {
-                        Some(old) => spent.push((key, old)),
-                        None => {
-                            entries.push(std::cmp::Reverse((section_distance_sq(origin, key), key)))
+                    match self.index.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            if let Some(old) = self.slots.replace(*entry.get(), mesh) {
+                                spent.push((key, old));
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let slot = self.slots.insert(mesh);
+                            entry.insert(slot);
+                            entries
+                                .push(std::cmp::Reverse((section_distance_sq(origin, key), key)));
                         }
                     }
                 } else {
@@ -667,32 +842,47 @@ impl PendingUploads {
             self.heap = BinaryHeap::from(entries);
             return;
         }
-        if prune_existing && !self.meshes.is_empty() {
-            spent.extend(self.meshes.extract_if(|k, _| !loaded(k)));
+        if prune_existing && !self.index.is_empty() {
+            let slots = &mut self.slots;
+            self.index.retain(|&k, &mut slot| {
+                if loaded(&k) {
+                    true
+                } else {
+                    if let Some(mesh) = slots.take(slot) {
+                        spent.push((k, mesh));
+                    }
+                    false
+                }
+            });
         }
-        {
-            for (key, mesh) in uploads {
-                if loaded(&key) {
-                    if let Some(old) = self.meshes.insert(key, mesh) {
-                        spent.push((key, old));
-                    } else {
+        for (key, mesh) in uploads {
+            if loaded(&key) {
+                match self.index.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        if let Some(old) = self.slots.replace(*entry.get(), mesh) {
+                            spent.push((key, old));
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let slot = self.slots.insert(mesh);
+                        entry.insert(slot);
                         self.heap
                             .push(std::cmp::Reverse((section_distance_sq(origin, key), key)));
                     }
-                } else {
-                    spent.push((key, mesh));
                 }
+            } else {
+                spent.push((key, mesh));
             }
-            self.maybe_compact_heap();
         }
+        self.maybe_compact_heap();
     }
 
     /// Return the nearest live queued section and its mesh without removing it,
     /// discarding any stale tombstones at the top of the heap.
     pub fn peek_nearest(&mut self) -> Option<((i32, i32, i32), &SectionMesh)> {
         while let Some(&std::cmp::Reverse((_, key))) = self.heap.peek() {
-            if let Some(mesh) = self.meshes.get(&key) {
-                return Some((key, mesh));
+            if let Some(&slot) = self.index.get(&key) {
+                return self.slots.get(slot).map(|mesh| (key, mesh));
             }
             self.heap.pop();
         }
@@ -703,11 +893,14 @@ impl PendingUploads {
     /// discarding any stale tombstones encountered along the way.
     pub fn pop_nearest(&mut self) -> Option<((i32, i32, i32), SectionMesh)> {
         while let Some(std::cmp::Reverse((_, key))) = self.heap.pop() {
-            if let Some(mesh) = self.meshes.remove(&key) {
-                if self.meshes.is_empty() {
+            if let Some(slot) = self.index.remove(&key) {
+                let mesh = self.slots.take(slot);
+                if self.index.is_empty() {
                     self.heap.clear();
                 }
-                return Some((key, mesh));
+                if let Some(mesh) = mesh {
+                    return Some((key, mesh));
+                }
             }
         }
         None
@@ -717,12 +910,12 @@ impl PendingUploads {
         self.origin = Some(origin);
         let mut entries = std::mem::take(&mut self.heap).into_vec();
         entries.clear();
-        if entries.capacity() > 4096 && entries.capacity() > self.meshes.len().saturating_mul(4) {
-            entries.shrink_to(self.meshes.len().max(256));
+        if entries.capacity() > 4096 && entries.capacity() > self.index.len().saturating_mul(4) {
+            entries.shrink_to(self.index.len().max(256));
         }
-        entries.reserve(self.meshes.len());
+        entries.reserve(self.index.len());
         entries.extend(
-            self.meshes
+            self.index
                 .keys()
                 .map(|&key| std::cmp::Reverse((section_distance_sq(origin, key), key))),
         );
@@ -730,11 +923,11 @@ impl PendingUploads {
     }
 
     fn maybe_compact_heap(&mut self) {
-        if self.meshes.is_empty() {
+        if self.index.is_empty() {
             self.heap.clear();
             return;
         }
-        if self.heap.len() > self.meshes.len().saturating_mul(2).saturating_add(64)
+        if self.heap.len() > self.index.len().saturating_mul(2).saturating_add(64)
             && let Some(origin) = self.origin
         {
             self.rebuild_heap(origin);
@@ -804,10 +997,11 @@ impl DecorationWait<'_> {
     }
 
     fn waits_for(&self, x: i32, z: i32) -> bool {
+        let (x, z) = self.ranges.stored(x, z);
         self.wants(x, z)
             && (-1..=1).all(|dz| {
                 (-1..=1).all(|dx| {
-                    let n = (x + dx, z + dz);
+                    let n = self.ranges.stored(x + dx, z + dz);
                     if self.world.chunks.contains_key(&n) {
                         self.saves_beside_final
                     } else {
@@ -843,13 +1037,6 @@ impl Mailbox {
             Err(TryLockError::WouldBlock) => None,
             Err(TryLockError::Poisoned(e)) => panic!("{e}"),
         }
-    }
-    /// Every finished job, or none while a worker is sending.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn take(&self) -> VecDeque<Done> {
-        self.try_lock()
-            .map(|mut done| std::mem::take(&mut *done))
-            .unwrap_or_default()
     }
     /// Swap every finished job into `dst`, reusing both queues' heap buffers across frames.
     fn take_into(&self, dst: &mut VecDeque<Done>) {
@@ -1084,7 +1271,10 @@ pub struct Streaming {
     /// Which chunks this streamer may hold finished in its world, when its world is a part of a level (a
     /// resident region's): a chunk that fails it is never finished here, and one in the world that fails it
     /// is unloaded. `None`: every chunk.
-    pub own: Option<Arc<dyn Fn(i32, i32) -> bool + Send + Sync>>,
+    /// Set with [`Streaming::set_own`].
+    pub own: Option<Own>,
+    /// How often `own` came or went.
+    own_changes: u64,
     /// Columns this streamer read and let go because they were not its own ([`Streaming::own`]): never asked for
     /// again while they are not. Without it the scan asked again at once for a saved column outside its own
     /// ground (an edge of its players' areas, a portal's ticket), read it and let it go, over and over: tens of
@@ -1186,6 +1376,9 @@ pub struct Streaming {
     mesh_jobs_scratch: Vec<Queued>,
     sequence: u64,
     pub center: (i32, i32),
+    /// The level's chunk alias (`horizon_core::chunk_alias`), taken from its chunk map at each
+    /// update: the areas are then moved to their stored chunks (`ChunkMap::canonical`).
+    alias: LevelAlias,
     /// The view distance around `center`; below 0, no area there (a dedicated
     /// server nobody is on).
     pub radius: i32,
@@ -1465,6 +1658,7 @@ impl GenerationScan {
                     x1 = x1.max(next_x1);
                 }
                 for x in x0..=x1 {
+                    let (x, z) = input.ranges.stored(x, z);
                     if !input.ranges.requested(x, z, input.decorates)
                         || input.world.chunks.contains_key(&(x, z))
                         || input.lent.is_some_and(|l| l.contains(&(x, z)))
@@ -1490,7 +1684,7 @@ impl GenerationScan {
             for &(fx, fz) in input.ranges.forced {
                 for dz in -reach..=reach {
                     for dx in -reach..=reach {
-                        let (x, z) = (fx + dx, fz + dz);
+                        let (x, z) = input.ranges.stored(fx + dx, fz + dz);
                         // As in the sweep above: a failed generation is one
                         // attempt until the sweep drops its mark (neither the
                         // area nor any forced chunk's ring asks for the
@@ -1517,6 +1711,7 @@ impl GenerationScan {
                 cover: input.ranges.cover,
                 forced_cover: None,
                 band: input.ranges.band,
+                alias: input.ranges.alias,
             };
             self.remember(ranges, input.world);
             if wanted.is_empty() {
@@ -1538,21 +1733,62 @@ impl GenerationScan {
         }
     }
 }
-/// What a pool worker keeps for one streamer between its jobs: the
-/// generator's worker, and the face visibility table and its occlusion
+/// The generator's worker of each pool worker: one set for a streamer and its forks, so
+/// a level split into regions does not make one per region (each holds megabytes of
+/// sampling buffers, caches and the compiled surface rule).
+struct GeneratorWorkers<W> {
+    /// Each with when its last job ended.
+    slots: Box<[Mutex<Option<(W, Instant)>>]>,
+}
+impl<W> GeneratorWorkers<W> {
+    fn new(workers: usize) -> Self {
+        Self {
+            slots: (0..workers.max(1)).map(|_| Mutex::new(None)).collect(),
+        }
+    }
+    /// `f` with pool worker `worker`'s generator worker, made by `init` the first time.
+    fn with<R>(&self, worker: usize, init: impl FnOnce() -> W, f: impl FnOnce(&mut W) -> R) -> R {
+        let mut slot = self.slots[worker % self.slots.len()]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (state, used) = slot.get_or_insert_with(|| (init(), Instant::now()));
+        let done = f(state);
+        *used = Instant::now();
+        done
+    }
+    /// `release` on pool worker `worker`'s generator worker if no streamer sharing it has
+    /// had a job on it for [`IDLE_RELEASE`]: one quiet region must not take the buffers
+    /// from under the busy ones.
+    fn release_idle(&self, worker: usize, release: impl FnOnce(&mut W)) {
+        let mut slot = match self.slots[worker % self.slots.len()].try_lock() {
+            Ok(slot) => slot,
+            // A job that panicked while holding it, which `with` recovers from too.
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            // A job is running on it.
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if let Some((state, used)) = slot.as_mut()
+            && used.elapsed() >= IDLE_RELEASE
+        {
+            release(state);
+        }
+    }
+}
+/// What a pool worker keeps for one streamer between its jobs: the face visibility table and its occlusion
 /// cache (like vanilla's per-thread cache: cloning it per job copied every
-/// state and face shape) and the mesher's scratch.
-struct WorkerLocal<W> {
-    worker: W,
+/// state and face shape), the mesher's scratch, and the chunk lighting scratch.
+struct WorkerLocal {
     faces: Faces,
     mesh_scratch: MeshScratch,
+    light_scratch: Option<LightScratch>,
 }
 /// A streamer's jobs, run by the process's shared pool (`horizon_threads::jobs`).
 struct Jobs<G: ChunkGenerator> {
     shared: Arc<Shared>,
     generator: Arc<G>,
     light: Arc<LightTables>,
-    locals: PerWorker<WorkerLocal<G::Worker>>,
+    locals: PerWorker<WorkerLocal>,
+    workers: Arc<GeneratorWorkers<G::Worker>>,
 }
 impl<G: ChunkGenerator> Source for Jobs<G> {
     fn next(&self) -> Option<Rank> {
@@ -1612,7 +1848,7 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
         {
             return true;
         }
-        let started = job_stats::enabled().then(|| {
+        let started = (job_stats::enabled() || matches!(job.job, Job::Mesh(..))).then(|| {
             let kind = match &job.job {
                 Job::Generate(..) => 1,
                 Job::Decorate(..) => 2,
@@ -1643,16 +1879,22 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
             || {
                 let _tag = horizon_threads::heap_tag("stream.worker_state");
                 WorkerLocal {
-                    worker: self.generator.worker(),
                     faces: None,
                     mesh_scratch: MeshScratch::default(),
+                    light_scratch: None,
                 }
             },
-            |local| self.run_job(job.job, local),
+            |local| {
+                self.workers.with(
+                    worker,
+                    || self.generator.worker(),
+                    |generator| self.run_job(job.job, generator, local),
+                )
+            },
         );
         if let Some((kind, started)) = started {
             // A generation job that found the column saved loaded it.
-            let kind = if kind == 1 && matches!(done, Some(Done::Generated(_))) {
+            let kind = if kind == 1 && matches!(done, Some(Done::Generated(..))) {
                 0
             } else {
                 kind
@@ -1672,12 +1914,14 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
     }
     fn idle(&self, worker: usize) {
         // A server nobody is on, a client standing still: free the
-        // generator's buffers (and the mesher's face cache and scratch)
-        // until the next job needs them.
+        // generator's buffers (and the mesher's face cache and scratch,
+        // and the lighting scratch) until the next job needs them.
+        self.workers
+            .release_idle(worker, |generator| self.generator.idle(generator));
         self.locals.with_existing(worker, |local| {
-            self.generator.idle(&mut local.worker);
             local.faces = None;
             local.mesh_scratch = MeshScratch::default();
+            local.light_scratch = None;
         });
     }
     fn all_idle(&self) {
@@ -1689,18 +1933,18 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
     }
 }
 impl<G: ChunkGenerator> Jobs<G> {
-    fn run_job(&self, job: Job, local: &mut WorkerLocal<G::Worker>) -> Option<Done> {
+    fn run_job(&self, job: Job, worker: &mut G::Worker, local: &mut WorkerLocal) -> Option<Done> {
         let (generator, shared, light) = (&self.generator, &self.shared, &self.light);
         let WorkerLocal {
-            worker,
             faces,
             mesh_scratch,
+            light_scratch,
         } = local;
         let done = match job {
-            Job::Generate(x, z) => match generator.load(x, z) {
+            Job::Generate(x, z, read) => match generator.load(x, z) {
                 Some(chunk) => {
                     generator.prepare_loaded(&mut *worker, &chunk);
-                    Done::Generated(chunk)
+                    Done::Generated(chunk, read)
                 }
                 None => {
                     let proto = generator.proto(&mut *worker, x, z);
@@ -1736,10 +1980,17 @@ impl<G: ChunkGenerator> Jobs<G> {
                 let finals = finals.into_iter().map(|(i, _)| i).collect();
                 Done::Decorated(x, z, region, finals, writes)
             }
-            Job::Finish(proto) => {
-                let mut chunk = generator.finish(proto);
-                chunk.generated = true;
-                Done::Generated(chunk)
+            Job::Finish(proto, (x, z), read, shared) => {
+                let saved = shared.then(|| generator.load(x, z)).flatten();
+                let chunk = if let Some(chunk) = saved {
+                    generator.prepare_loaded(&mut *worker, &chunk);
+                    chunk
+                } else {
+                    let mut chunk = generator.finish(proto);
+                    chunk.generated = true;
+                    chunk
+                };
+                Done::Generated(chunk, read)
             }
             Job::Save(protos) => {
                 let refs: Vec<&Proto> = protos.iter().map(|p| &p.proto).collect();
@@ -1755,7 +2006,19 @@ impl<G: ChunkGenerator> Jobs<G> {
                 return None;
             }
             Job::Light(x, z, region, seq, sky) => {
-                Done::Lit(x, z, light_chunk(&borrow(&region), light, sky), seq)
+                let scratch = light_scratch.get_or_insert_with(LightScratch::new);
+                Done::Lit(
+                    x,
+                    z,
+                    light_chunk_with_scratch(
+                        &borrow(&region),
+                        light,
+                        sky,
+                        scratch,
+                        horizon_simd::Isa::detect(),
+                    ),
+                    seq,
+                )
             }
             Job::Mesh(x, sy, z, region, model_data, seq, settings) => {
                 let context = shared.context.read().unwrap().clone();
@@ -1833,6 +2096,17 @@ impl Streaming {
         context: Arc<WorkerContext>,
         threads: usize,
     ) -> Self {
+        let workers = Arc::new(GeneratorWorkers::new(
+            horizon_threads::jobs::pool().threads(),
+        ));
+        Self::with_workers(generator, context, threads, workers)
+    }
+    fn with_workers<G: ChunkGenerator>(
+        generator: Arc<G>,
+        context: Arc<WorkerContext>,
+        threads: usize,
+        generator_workers: Arc<GeneratorWorkers<G::Worker>>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             queue: Mutex::new(BinaryHeap::new()),
             context: RwLock::new(context.clone()),
@@ -1850,6 +2124,7 @@ impl Streaming {
             generator: generator.clone(),
             light: context.light.clone(),
             locals: horizon_threads::jobs::PerWorker::new(pool.threads()),
+            workers: generator_workers.clone(),
         });
         let jobs = pool.register(source);
         // The work kept in flight is sized for the workers this streamer may
@@ -1857,7 +2132,14 @@ impl Streaming {
         let workers = threads.clamp(1, pool.threads());
         let forker: Arc<dyn Fn(Arc<WorkerContext>, usize) -> Streaming + Send + Sync> = {
             let generator = generator.clone();
-            Arc::new(move |context, threads| Streaming::new(generator.clone(), context, threads))
+            Arc::new(move |context, threads| {
+                Streaming::with_workers(
+                    generator.clone(),
+                    context,
+                    threads,
+                    generator_workers.clone(),
+                )
+            })
         };
         let non_air_sections = {
             let generator = generator.clone();
@@ -1883,6 +2165,7 @@ impl Streaming {
             shared,
             forker,
             own: None,
+            own_changes: 0,
             foreign: FxHashSet::default(),
             non_air_sections,
             generated,
@@ -1933,6 +2216,7 @@ impl Streaming {
             mesh_jobs_scratch: Vec::new(),
             sequence: 0,
             center: (0, 0),
+            alias: LevelAlias::default(),
             radius: 8,
             forced: HashSet::new(),
             compact_forced: FxHashMap::default(),
@@ -1980,7 +2264,27 @@ impl Streaming {
     }
     /// Whether this streamer may hold chunk `(x, z)` finished in its world ([`Streaming::own`]).
     fn owns(&self, x: i32, z: i32) -> bool {
-        self.own.as_ref().is_none_or(|own| own(x, z))
+        self.tenure(x, z).is_some_and(|t| t.open)
+    }
+    fn tenure(&self, x: i32, z: i32) -> Option<Tenure> {
+        match &self.own {
+            Some(own) => own(x, z),
+            // Counted down, apart from the numbers `own` gives.
+            None => Some(Tenure {
+                since: u64::MAX - self.own_changes,
+                open: true,
+            }),
+        }
+    }
+    /// What a read of chunk `(x, z)` that starts now is read under: nothing while the chunk is not to be here,
+    /// as whoever holds it can still change it.
+    fn read_under(&self, x: i32, z: i32) -> Option<u64> {
+        self.tenure(x, z).filter(|t| t.open).map(|t| t.since)
+    }
+    /// Sets [`Streaming::own`].
+    pub fn set_own(&mut self, own: Option<Own>) {
+        self.own_changes += u64::from(self.own.is_some() != own.is_some());
+        self.own = own;
     }
     /// Another streamer for the same terrain, for a part of the level that ticks on a thread of its own (a
     /// resident region): it generates, saves and lights with the same generator and save folder and takes its
@@ -1999,6 +2303,8 @@ impl Streaming {
         s.leaf_culling = self.leaf_culling;
         s.mesh = self.mesh;
         s.remote = self.remote;
+        // A region's streamer keeps its columns by the level's alias, as this one does.
+        s.alias = self.alias.clone();
         s
     }
     /// A lightweight paused placeholder streamer with no generator worker state, proto chunks, or light views:
@@ -2074,6 +2380,7 @@ impl Streaming {
     /// models and sprites, and rebuild every loaded section. Meshes in flight
     /// were made with the old resources; their results are dropped.
     pub fn reload_resources(&mut self, world: &mut World, context: Arc<WorkerContext>) {
+        world.mesh_reads_two_above = context.render.connected.reads_two_above();
         *self.shared.context.write().unwrap() = context;
         self.reload_sections(world);
     }
@@ -2113,7 +2420,7 @@ impl Streaming {
         let mask = SectionMask::below(world.layout().sections());
         for dz in -1..=1 {
             for dx in -1..=1 {
-                let n = (key.0 + dx, key.1 + dz);
+                let n = world.chunks.canonical((key.0 + dx, key.1 + dz));
                 if n == key || world.chunks.contains_key(&n) {
                     world.dirty_sections.insert_column_mask(n, mask);
                 }
@@ -2272,11 +2579,17 @@ impl Streaming {
         // (`abort_generation`): its late result must not take it below zero.
         self.decorating = self.decorating.saturating_sub(1);
         for i in &finals {
-            self.decorating_finals
-                .remove(&(x + (i % 3) as i32 - 1, z + (i / 3) as i32 - 1));
+            let key = self.stored(x + (i % 3) as i32 - 1, z + (i / 3) as i32 - 1);
+            self.decorating_finals.remove(&key);
         }
         let (kept, failed) = keep_decorated(region, (x, z), &finals, &*self.generated);
-        for (key, proto) in kept {
+        // Across an aliased edge a neighbour is its stored chunk.
+        let failed: Vec<(i32, i32)> = failed
+            .into_iter()
+            .map(|(fx, fz)| self.stored(fx, fz))
+            .collect();
+        for ((kx, kz), proto) in kept {
+            let key = self.stored(kx, kz);
             self.light_views.remove(&key);
             if world.chunks.contains_key(&key) {
                 continue;
@@ -2364,7 +2677,12 @@ impl Streaming {
         }
         self.saving == 0
     }
-    fn receive_generated(&mut self, mut chunk: Chunk, world: &mut World) -> Option<Chunk> {
+    fn receive_generated(
+        &mut self,
+        mut chunk: Chunk,
+        read: Option<u64>,
+        world: &mut World,
+    ) -> Option<Chunk> {
         self.generation_scan.exhausted = false;
         let key = (chunk.x, chunk.z);
         self.generating.remove(&key);
@@ -2377,13 +2695,27 @@ impl Streaming {
         if world.chunks.contains_key(&key) {
             return None;
         }
+        let tenure = self.tenure(key.0, key.1);
+        let foreign = !tenure.is_some_and(|t| t.open);
+        // Its job began before this streamer held the chunk, or it did not hold it all the time since: another
+        // one may have changed and saved it after the job read it. Read again once it is this one's; a
+        // generated one is good as long as nobody saved another.
+        let current = read.is_some() && tenure.map(|t| t.since) == read;
+        if !current && (foreign || !chunk.generated || self.saves.is_saved(key.0, key.1)) {
+            if foreign {
+                self.foreign.insert(key);
+            }
+            if !self.protos.contains_key(&key) {
+                self.decorated.remove(&key);
+            }
+            return None;
+        }
         // A column that finished after the player moved away is dropped
         // whole: its block entities and saved entities too, or they would
         // stay in the world (and the entities spawn again, duplicated, when
         // the column loads later). A generated one is saved first: its
         // neighbours were decorated around it, so generating it again would
         // not give it back.
-        let foreign = !self.owns(key.0, key.1);
         if foreign {
             self.foreign.insert(key);
         }
@@ -2429,7 +2761,7 @@ impl Streaming {
         }
         for dz in -1..=1 {
             for dx in -1..=1 {
-                let n = (key.0 + dx, key.1 + dz);
+                let n = world.chunks.canonical((key.0 + dx, key.1 + dz));
                 if !loaded || world.chunks.get(&n).is_some_and(|c| !c.light_loaded) {
                     world.dirty_light.insert(n);
                 }
@@ -2456,7 +2788,9 @@ impl Streaming {
         let mut complete = true;
         for dz in 0..3 {
             for dx in 0..3 {
-                let n = (x + dx as i32 - 1, z + dz as i32 - 1);
+                let n = world
+                    .chunks
+                    .canonical((x + dx as i32 - 1, z + dz as i32 - 1));
                 region[dz][dx] = match world.chunks.get(&n) {
                     Some(chunk) => Some(chunk.clone()),
                     None if !self.in_range(n.0, n.1, 1) && self.decorated.contains(&n) => {
@@ -2531,13 +2865,19 @@ impl Streaming {
         }
         Some(Arc::new(region))
     }
+    /// The stored chunk chunk (`x`, `z`) names on an aliased level (`ChunkMap::canonical`): the
+    /// columns this keeps are stored ones, whatever alias a caller names.
+    fn stored(&self, x: i32, z: i32) -> (i32, i32) {
+        self.alias.chunk(x, z)
+    }
     pub fn is_lit(&self, x: i32, z: i32) -> bool {
-        self.lit.contains(&(x, z))
+        self.lit.contains(&self.stored(x, z))
     }
     /// The non-air sections of a column held here as a proto chunk, if one
     /// is: a level chunk's light layers count them (#4294). Published on
     /// presence alone, without the `decorated` mark (see the free helper).
     pub fn proto_sections(&self, x: i32, z: i32) -> Option<SectionMask> {
+        let (x, z) = self.stored(x, z);
         proto_sections(&self.protos, &*self.non_air_sections, x, z)
     }
     /// `ChunkMap.getLatestStatus` for the loading screen's chunk map: the
@@ -2549,7 +2889,7 @@ impl Streaming {
         z: i32,
     ) -> Option<crate::level_loading::Status> {
         use crate::level_loading::Status;
-        let key = (x, z);
+        let key = self.stored(x, z);
         Some(if self.lit.contains(&key) {
             Status::Full
         } else if world.chunks.contains_key(&key) {
@@ -2687,7 +3027,16 @@ impl Streaming {
 
     /// Start planning, yielding before any late-generated column is saved.
     pub fn begin_plan_update(&mut self, world: &mut World) -> PlanStep {
+        self.alias = world.chunks.alias().clone();
         let mut hz_laps = crate::spans::laps();
+        world.mesh_reads_two_above = self
+            .shared
+            .context
+            .read()
+            .unwrap()
+            .render
+            .connected
+            .reads_two_above();
         if self.paused {
             return PlanStep::Ready(StreamingUpdate {
                 uploads: Vec::new(),
@@ -2695,6 +3044,19 @@ impl Streaming {
                 far: Vec::new(),
                 paused: true,
             });
+        }
+        if self.alias.is_some() {
+            self.center = self.alias.chunk(self.center.0, self.center.1);
+            for (centre, _) in &mut self.extra {
+                *centre = self.alias.chunk(centre.0, centre.1);
+            }
+            // The pregeneration band moves with its corner, as the alias moves every chunk near
+            // a position with it (`ChunkAlias::stored`): its chunks are asked for, kept and
+            // finished at stored positions like the player's.
+            if let Some(band) = &mut self.band {
+                let (x, z) = self.alias.chunk(band.x0, band.z0);
+                band.shift(x - band.x0, z - band.z0);
+            }
         }
         ExtraCover::refresh(&mut self.cover, &self.extra);
         if self.forced.is_empty() {
@@ -2717,10 +3079,8 @@ impl Streaming {
             if !self.foreign.is_empty() {
                 let mut foreign = std::mem::take(&mut self.foreign);
                 let before = foreign.len();
-                let (own, ranges, decorates) = (self.own.as_ref(), self.ranges(), self.decorates);
-                foreign.retain(|&(x, z)| {
-                    own.is_some_and(|own| !own(x, z)) && ranges.requested(x, z, decorates)
-                });
+                let (ranges, decorates) = (self.ranges(), self.decorates);
+                foreign.retain(|&(x, z)| !self.owns(x, z) && ranges.requested(x, z, decorates));
                 if foreign.len() != before {
                     // Wanted again: the next scan plans afresh, with them.
                     self.generation_scan.invalidate();
@@ -2785,8 +3145,8 @@ impl Streaming {
                 Done::Decorated(x, z, region, finals, writes) => {
                     self.receive_decorated(x, z, *region, finals, writes, world)
                 }
-                Done::Generated(chunk) => {
-                    if let Some(chunk) = self.receive_generated(chunk, world) {
+                Done::Generated(chunk, read) => {
+                    if let Some(chunk) = self.receive_generated(chunk, read, world) {
                         return PlanStep::Save { chunk, resume };
                     }
                 }
@@ -2830,9 +3190,8 @@ impl Streaming {
         let far = if resume.sweep && !self.remote {
             let ranges = self.ranges();
             let decorates = self.decorates;
-            let own = self.own.clone();
             plan_unloads(world, |x, z| {
-                own.as_ref().is_some_and(|own| !own(x, z)) || ranges.unloaded(x, z, decorates)
+                !self.owns(x, z) || ranges.unloaded(x, z, decorates)
             })
         } else {
             Vec::new()
@@ -2946,13 +3305,17 @@ impl Streaming {
                     .protos
                     .iter()
                     .filter(|&(&(x, z), p)| {
+                        // Far at every alias (an aliased level's areas sit at stored chunks).
                         p.is_some()
-                            && (self.radius < 0
-                                || i64::from(x - center.0).pow(2) + i64::from(z - center.1).pow(2)
-                                    > r4 * r4)
-                            && !ranges.in_extra(x, z, 4)
-                            && !ranges.in_band(x, z, 4)
-                            && !ranges.forced_within(x, z, FORCED_TERRAIN_RING)
+                            && ranges.images(x, z).all(|(x, z)| {
+                                (self.radius < 0
+                                    || i64::from(x - center.0).pow(2)
+                                        + i64::from(z - center.1).pow(2)
+                                        > r4 * r4)
+                                    && !ranges.in_extra(x, z, 4)
+                                    && !ranges.in_band(x, z, 4)
+                                    && !ranges.forced_within(x, z, FORCED_TERRAIN_RING)
+                            })
                     })
                     .map(|(k, _)| *k)
                     .collect();
@@ -3049,7 +3412,8 @@ impl Streaming {
                     }
                     let ready = (-1..=1).all(|dz| {
                         (-1..=1).all(|dx| {
-                            self.decorated.contains(&(x + dx, z + dz))
+                            self.decorated
+                                .contains(&world.chunks.canonical((x + dx, z + dz)))
                                 || world.chunks.contains_key(&(x + dx, z + dz))
                         })
                     });
@@ -3067,7 +3431,9 @@ impl Streaming {
                 self.light_views.remove(&(x, z));
                 self.finishing.insert((x, z));
                 self.written.remove(&(x, z));
-                self.submit(Some((x, z)), 0, Job::Finish(proto));
+                let read = self.read_under(x, z);
+                let shared = self.own.is_some() || self.own_changes > 0;
+                self.submit(Some((x, z)), 0, Job::Finish(proto, (x, z), read, shared));
             }
             self.finalize_scratch = finalize;
         }
@@ -3102,6 +3468,7 @@ impl Streaming {
                 cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
                 forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
                 band: self.band.as_ref(),
+                alias: &self.alias,
             };
             retain_decoration_order(&mut self.decoration_order, &ranges, &self.protos);
         }
@@ -3140,6 +3507,7 @@ impl Streaming {
                     cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
                     forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
                     band: self.band.as_ref(),
+                    alias: &self.alias,
                 };
                 decoration_queue(
                     &mut order,
@@ -3167,18 +3535,28 @@ impl Streaming {
                     if self.decorating >= workers * 2 * scale {
                         break;
                     }
-                    if self.decoration_order.blocked(x, z, |nx, nz| {
-                        if let Some(&known) = waiting.borrow().get(&(nx, nz)) {
-                            return known;
-                        }
-                        let known = waits_for(self, nx, nz);
-                        waiting.borrow_mut().insert((nx, nz), known);
-                        known
-                    }) {
+                    let alias = self.alias.clone();
+                    let stored = move |x: i32, z: i32| alias.chunk(x, z);
+                    if self
+                        .decoration_order
+                        .blocked_stored(x, z, stored, |nx, nz| {
+                            if let Some(&known) = waiting.borrow().get(&(nx, nz)) {
+                                return known;
+                            }
+                            let known = waits_for(self, nx, nz);
+                            waiting.borrow_mut().insert((nx, nz), known);
+                            known
+                        })
+                    {
                         continue;
                     }
-                    let keys: [(i32, i32); 9] =
-                        std::array::from_fn(|i| (x + (i as i32 % 3) - 1, z + (i as i32 / 3) - 1));
+                    // On an aliased level a neighbour across the aliased edge is its stored chunk:
+                    // the region's slots hold it where its alias lies.
+                    let keys: [(i32, i32); 9] = std::array::from_fn(|i| {
+                        world
+                            .chunks
+                            .canonical((x + (i as i32 % 3) - 1, z + (i as i32 / 3) - 1))
+                    });
                     // A final neighbour cannot be generated again: a generator that
                     // can decorates beside it (a chunk of an older world), writing
                     // into it as vanilla's features do; the others skip decoration
@@ -3303,6 +3681,7 @@ impl Streaming {
                     cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
                     forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
                     band: self.band.as_ref(),
+                    alias: &self.alias,
                 };
                 self.waiting.retain(|&(x, z), sections| {
                     let back = ranges.in_view(x, z);
@@ -3337,6 +3716,7 @@ impl Streaming {
                 cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
                 forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
                 band: self.band.as_ref(),
+                alias: &self.alias,
             };
             for ((x, z), sections) in columns.iter().copied() {
                 if !world.chunks.contains_key(&(x, z)) {
@@ -3356,7 +3736,7 @@ impl Streaming {
                 // back.
                 let ready = (-1..=1).all(|dz| {
                     (-1..=1).all(|dx| {
-                        let n = (x + dx, z + dz);
+                        let n = world.chunks.canonical((x + dx, z + dz));
                         self.lit.contains(&n) && !self.lighting.contains_key(&n)
                     })
                 });
@@ -3414,10 +3794,15 @@ impl Streaming {
                 .unwrap()
                 .tables
                 .has_section_geometry();
+            // `self.meshing.len()` is the in-flight job proxy for admission: a
+            // resubmitted section replaces its pending job but keeps one
+            // `meshing` entry, so this is a section count, not a job count.
             let (submitted, resolved) = submit_mesh_candidates(
                 world,
                 &mut candidates,
                 room,
+                self.workers,
+                self.meshing.len(),
                 &settings,
                 &mut self.meshed,
                 &mut self.meshing,
@@ -3458,6 +3843,7 @@ impl Streaming {
                 cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
                 forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
                 band: self.band.as_ref(),
+                alias: &self.alias,
             },
             world,
             generating: &self.generating,
@@ -3473,7 +3859,8 @@ impl Streaming {
         if let Some(wanted) = self.generation_scan.candidates(input, capacity) {
             for (_, x, z) in wanted {
                 self.generating.insert((x, z));
-                self.submit(Some((x, z)), 0, Job::Generate(x, z));
+                let read = self.read_under(x, z);
+                self.submit(Some((x, z)), 0, Job::Generate(x, z, read));
             }
         }
     }
@@ -3614,6 +4001,7 @@ impl Streaming {
             cover: ExtraCover::current(&self.cover, &self.extra, self.cover_current),
             forced_cover: self.forced_cover.as_ref().filter(|_| self.cover_current),
             band: self.band.as_ref(),
+            alias: &self.alias,
         }
     }
     fn near_finished(&self, x: i32, z: i32, reach: i32) -> bool {
@@ -3779,8 +4167,8 @@ impl Streaming {
                 Some(Done::Decorated(x, z, region, finals, writes)) => {
                     self.receive_decorated(x, z, *region, finals, writes, world)
                 }
-                Some(Done::Generated(chunk)) => {
-                    if let Some(chunk) = self.receive_generated(chunk, world) {
+                Some(Done::Generated(chunk, read)) => {
+                    if let Some(chunk) = self.receive_generated(chunk, read, world) {
                         return SaveStep::Full(chunk);
                     }
                 }
@@ -3836,8 +4224,8 @@ impl Streaming {
                 Done::Decorated(x, z, region, finals, writes) => {
                     self.receive_decorated(x, z, *region, finals, writes, world)
                 }
-                Done::Generated(chunk) => {
-                    if let Some(chunk) = self.receive_generated(chunk, world) {
+                Done::Generated(chunk, read) => {
+                    if let Some(chunk) = self.receive_generated(chunk, read, world) {
                         return SaveStep::Full(chunk);
                     }
                 }
@@ -3866,7 +4254,8 @@ impl Streaming {
     pub fn rank_full_task(&mut self, x: i32, z: i32) {
         for dx in -1..=1 {
             for dz in -1..=1 {
-                self.decoration_order.rank_or_append(x + dx, z + dz);
+                let (x, z) = self.stored(x + dx, z + dz);
+                self.decoration_order.rank_or_append(x, z);
             }
         }
     }
@@ -4020,6 +4409,7 @@ impl Streaming {
     /// Update one saved forced ticket without waiting for generation. An add
     /// ranks decoration; gameplay uses `set_forced_loaded` for the load barrier.
     pub fn set_forced(&mut self, x: i32, z: i32, forced: bool) -> bool {
+        let (x, z) = self.stored(x, z);
         let mut changed = false;
         self.set_forced_area((x, z), (x, z), forced, |_, _, c| changed = c);
         changed
@@ -4027,6 +4417,7 @@ impl Streaming {
     /// `ServerLevel.setChunkForced`: a newly forced column is present before
     /// returning. Repeated adds and removals only report the set change.
     pub fn set_forced_loaded(&mut self, world: &mut World, x: i32, z: i32, forced: bool) -> bool {
+        let (x, z) = self.stored(x, z);
         let changed = self.set_forced(x, z, forced);
         if forced && changed {
             while !world.chunks.contains_key(&(x, z)) {
@@ -4156,12 +4547,25 @@ impl Streaming {
             self.settle(chunk);
         }
     }
+    /// The level's chunk alias, given when the level opens: what [`Streaming::load_forced`] keeps
+    /// its chunks by. Each plan update takes the world's alias again.
+    pub fn set_alias(&mut self, alias: LevelAlias) {
+        self.alias = alias;
+    }
+    /// The level's chunk alias.
+    pub fn alias(&self) -> &LevelAlias {
+        &self.alias
+    }
     /// The level's saved forced state: `/forceload`'s chunks, and the mods'
     /// tickets (of controllers that are registered), which wait in
     /// `take_loaded_tickets`.
     pub fn load_forced(&mut self, commanded: HashSet<(i32, i32)>, tickets: Vec<ModTicket>) {
         self.mod_tickets = ModTickets::from_saved(tickets);
-        self.commanded = commanded;
+        // Kept by stored chunk, as `set_forced` keeps them.
+        self.commanded = commanded
+            .into_iter()
+            .map(|(x, z)| self.stored(x, z))
+            .collect();
         self.forced.clear();
         self.compact_forced.clear();
         let held: Vec<_> = self.commanded.iter().copied().collect();
@@ -4178,6 +4582,16 @@ impl Streaming {
     /// The `/forceload`ed chunks.
     pub fn commanded(&self) -> &HashSet<(i32, i32)> {
         &self.commanded
+    }
+    /// Whether `/forceload` holds chunk (`x`, `z`), named at any alias: `commanded` is kept by
+    /// stored chunk.
+    pub fn is_commanded(&self, x: i32, z: i32) -> bool {
+        self.commanded.contains(&self.stored(x, z))
+    }
+    /// Whether a mod's ticket holds chunk (`x`, `z`): on an aliased level a ticket placed at any
+    /// alias of its stored chunk.
+    pub fn mod_holds(&self, x: i32, z: i32) -> bool {
+        mod_holds_at(&self.mod_tickets, &self.alias, x, z)
     }
     /// The chunk tickets of mods.
     pub fn mod_tickets(&self) -> &ModTickets {
@@ -4224,19 +4638,22 @@ impl Streaming {
         changed
     }
     /// Bring `forced` and `compact_forced` in line with who holds `chunk`: true
-    /// when it just became forced. The one writer of both sets.
+    /// when it just became forced. The one writer of both sets, which are kept
+    /// by stored chunk, as `commanded` is: a mod's ticket may be placed at any
+    /// alias of the chunk it holds.
     fn settle(&mut self, chunk: (i32, i32)) -> bool {
-        let commanded = self.commanded.contains(&chunk);
-        if let Some(mut compact) = self.mod_tickets.compact_at(chunk) {
+        let key = self.stored(chunk.0, chunk.1);
+        let commanded = self.commanded.contains(&key);
+        if let Some(mut compact) = compact_at_alias(&self.mod_tickets, &self.alias, key) {
             compact.also_vanilla |= commanded;
-            self.compact_forced.insert(chunk, compact);
+            self.compact_forced.insert(key, compact);
         } else {
-            self.compact_forced.remove(&chunk);
+            self.compact_forced.remove(&key);
         }
-        if commanded || self.mod_tickets.holds(chunk) {
-            self.forced.insert(chunk)
+        if commanded || self.mod_holds(key.0, key.1) {
+            self.forced.insert(key)
         } else {
-            self.forced.remove(&chunk);
+            self.forced.remove(&key);
             false
         }
     }
@@ -4252,12 +4669,14 @@ impl Streaming {
     ) {
         for x in x0..=x1 {
             for z in z0..=z1 {
+                // Kept by stored chunk: an area may be named at any alias.
+                let key = self.stored(x, z);
                 let changed = if forced {
-                    self.commanded.insert((x, z))
+                    self.commanded.insert(key)
                 } else {
-                    self.commanded.remove(&(x, z))
+                    self.commanded.remove(&key)
                 };
-                self.settle((x, z));
+                self.settle(key);
                 each(x, z, changed);
             }
         }
@@ -4270,6 +4689,7 @@ impl Streaming {
     /// ranked before.
     fn rank_forced(&mut self, x0: i32, z0: i32, x1: i32, z1: i32) {
         for (x, z) in horizon_world::worldgen::decoration_order::forced_order(x0, z0, x1, z1) {
+            let (x, z) = self.stored(x, z);
             self.decoration_order.rank_or_append(x, z);
         }
     }
@@ -4422,8 +4842,54 @@ impl ViewArrival {
 const FORCED_FULL_RING: i32 = 2;
 const FORCED_FEATURES_RING: i32 = 3;
 const FORCED_TERRAIN_RING: i32 = 4;
+/// How far past the stored chunks an aliased level's areas reach (`Ranges::images`): the widest
+/// view distance with the generation margins and rings past it.
+const IMAGE_REACH: i32 = 48;
+
+/// The compact footprints holding stored chunk `key`: with an alias, those of
+/// the tickets placed at all of its aliases together.
+fn compact_at_alias(
+    tickets: &ModTickets,
+    alias: &LevelAlias,
+    key: (i32, i32),
+) -> Option<crate::mod_chunk_tickets::CompactForced> {
+    if !alias.is_some() {
+        return tickets.compact_at(key);
+    }
+    let mut vanilla = false;
+    let mut all: Option<crate::mod_chunk_tickets::CompactForced> = None;
+    for (x, z) in tickets.chunks().filter(|&(x, z)| alias.chunk(x, z) == key) {
+        let Some(compact) = tickets.compact_at((x, z)) else {
+            vanilla = true;
+            continue;
+        };
+        let all = all.get_or_insert_default();
+        all.also_vanilla |= compact.also_vanilla;
+        all.compact_1x1 |= compact.compact_1x1;
+        all.compact_3x3 |= compact.compact_3x3;
+    }
+    if let Some(all) = &mut all {
+        all.also_vanilla |= vanilla;
+    }
+    all
+}
+/// Whether one of `tickets` holds chunk (`x`, `z`): with an alias, a ticket placed at any alias
+/// of the same stored chunk does.
+fn mod_holds_at(tickets: &ModTickets, alias: &LevelAlias, x: i32, z: i32) -> bool {
+    if !alias.is_some() {
+        return tickets.holds((x, z));
+    }
+    let key = alias.chunk(x, z);
+    tickets.chunks().any(|(cx, cz)| alias.chunk(cx, cz) == key)
+}
+/// No alias, for the ranges of a level without one.
+#[cfg(test)]
+static NO_ALIAS: LevelAlias = LevelAlias::NONE;
 /// The areas kept loaded: circles around the player and `extra`, and forced chunks.
 struct Ranges<'a> {
+    /// The level's chunk alias. The areas are given at stored chunks, and a stored chunk counts
+    /// as near one when an alias of it beside the stored ones is (`images`).
+    alias: &'a LevelAlias,
     center: (i32, i32),
     radius: i32,
     extra: &'a [((i32, i32), i32)],
@@ -4451,6 +4917,17 @@ pub struct Band {
     pub circle: Option<((i32, i32), i32)>,
 }
 impl Band {
+    /// The same band moved `dx`, `dz` chunks.
+    pub fn shift(&mut self, dx: i32, dz: i32) {
+        self.x0 += dx;
+        self.x1 += dx;
+        self.z0 += dz;
+        self.z1 += dz;
+        if let Some(((cx, cz), _)) = &mut self.circle {
+            *cx += dx;
+            *cz += dz;
+        }
+    }
     /// Whether (x, z) lies within `margin` (Chebyshev) of one of the band's
     /// chunks: the square of side `2 * margin + 1` around it meets the
     /// rectangle at a point inside the circle.
@@ -4713,8 +5190,8 @@ impl Ranges<'_> {
     /// `distance`, or the band's nearer priority close to it.
     fn priority(&self, x: i32, z: i32) -> i64 {
         let own = self.distance(x, z);
-        match self.band {
-            Some(band) if band.within(x, z, 4) => own.min(band.priority(x, z)),
+        match (self.band, self.band_image(x, z, 4)) {
+            (Some(band), Some((x, z))) => own.min(band.priority(x, z)),
             _ => own,
         }
     }
@@ -4765,6 +5242,22 @@ impl Ranges<'_> {
     /// circles, so a fixed margin alone misses the corners of those squares
     /// (render distance 2 never finished the chunks next to the player).
     fn near_finished(&self, x: i32, z: i32, reach: i32) -> bool {
+        self.images(x, z)
+            .any(|(x, z)| self.near_finished_flat(x, z, reach))
+    }
+    /// The stored chunk chunk (`x`, `z`) names: itself, without an alias.
+    fn stored(&self, x: i32, z: i32) -> (i32, i32) {
+        self.alias.chunk(x, z)
+    }
+    /// The positions of stored chunk (`x`, `z`) an area at stored chunks can be near: itself, and
+    /// on an aliased level its aliases within [`IMAGE_REACH`] of a stored chunk.
+    fn images(&self, x: i32, z: i32) -> impl Iterator<Item = (i32, i32)> {
+        let mut images: SmallVec<[(i32, i32); 4]> = smallvec::smallvec![(x, z)];
+        self.alias
+            .aliases_near(x, z, IMAGE_REACH, |at| images.push(at));
+        images.into_iter()
+    }
+    fn near_finished_flat(&self, x: i32, z: i32, reach: i32) -> bool {
         let gap = |d: i32| i64::from((d.abs() - reach).max(0));
         let (dx, dz) = (gap(x - self.center.0), gap(z - self.center.1));
         let r = i64::from(self.radius + 1);
@@ -4774,13 +5267,44 @@ impl Ranges<'_> {
             || self.in_band(x, z, 1 + reach)
     }
     fn in_range(&self, x: i32, z: i32, margin: i32) -> bool {
+        self.images(x, z)
+            .any(|(x, z)| self.in_range_flat(x, z, margin))
+    }
+    fn in_range_flat(&self, x: i32, z: i32, margin: i32) -> bool {
         self.in_main_range(x, z, margin)
             || self.in_extra(x, z, margin)
             || self.in_band(x, z, margin)
     }
-    /// Within `margin` of the pregeneration band.
+    /// Within `margin` of the pregeneration band, at any position naming stored chunk (`x`, `z`).
     fn in_band(&self, x: i32, z: i32, margin: i32) -> bool {
-        self.band.is_some_and(|b| b.within(x, z, margin))
+        self.band_image(x, z, margin).is_some()
+    }
+    /// The position naming stored chunk (`x`, `z`) within `margin` of the pregeneration band:
+    /// itself, or an alias. A band can reach much farther past the stored chunks than
+    /// [`IMAGE_REACH`] (a wide square or circle across an aliased edge), so its aliases are asked
+    /// out to the band's far edge.
+    fn band_image(&self, x: i32, z: i32, margin: i32) -> Option<(i32, i32)> {
+        let band = self.band?;
+        if band.within(x, z, margin) {
+            return Some((x, z));
+        }
+        if !self.alias.is_some() {
+            return None;
+        }
+        let reach = [band.x0, band.x1, band.z0, band.z1]
+            .into_iter()
+            .map(|v| v.unsigned_abs())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(margin.unsigned_abs())
+            .min(i32::MAX as u32) as i32;
+        let mut image = None;
+        self.alias.aliases_near(x, z, reach, |(ax, az)| {
+            if image.is_none() && band.within(ax, az, margin) {
+                image = Some((ax, az));
+            }
+        });
+        image
     }
     /// Within `margin` of an extra area's square (Chebyshev distance, as
     /// vanilla's ticket levels spread).
@@ -4797,7 +5321,9 @@ impl Ranges<'_> {
     /// The columns meshed for drawing: those vanilla draws around the
     /// player (`in_view_distance`), and forced ones.
     fn in_view(&self, x: i32, z: i32) -> bool {
-        in_view_distance(self.center, self.radius, x, z) || self.forced.contains(&(x, z))
+        self.images(x, z).any(|(x, z)| {
+            in_view_distance(self.center, self.radius, x, z) || self.forced.contains(&(x, z))
+        })
     }
     fn in_main_range(&self, x: i32, z: i32, margin: i32) -> bool {
         let r = i64::from(self.radius + margin);
@@ -4953,7 +5479,9 @@ fn take_resent_column(
     if relight {
         for dz in -1..=1 {
             for dx in -1..=1 {
-                world.dirty_light.insert((key.0 + dx, key.1 + dz));
+                world
+                    .dirty_light
+                    .insert(world.chunks.canonical((key.0 + dx, key.1 + dz)));
             }
         }
     }
@@ -4996,6 +5524,22 @@ const INLINE_RELIGHT_MAX: usize = 4096;
 /// 50 ms), and more often while `pump_chunks` fills the tick's slack (each time
 /// a job finishes, 5 ms apart at most); a window updates once a frame.
 const UPDATE_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether a mesh job may be admitted for the current in-flight work: cold
+/// (no mesh timing estimate yet) and an empty workload (no job in flight yet,
+/// so an oversized first job always runs) admit, otherwise the in-flight jobs
+/// plus this candidate may take at most half a 20 Hz tick per worker (25 ms
+/// each) before more is queued.
+fn mesh_admission_fits(in_flight: usize, estimate: Option<u64>, workers: usize) -> bool {
+    let Some(estimate) = estimate else {
+        return true;
+    };
+    if in_flight == 0 {
+        return true;
+    }
+    ((in_flight as u128) + 1).saturating_mul(estimate as u128)
+        <= (workers as u128).saturating_mul(25_000_000)
+}
 
 /// The most update periods' worth of jobs one update keeps in flight
 /// (`in_flight_scale`). Ticks up to 400 ms (2.5 a second; the spread bench of
@@ -5208,6 +5752,8 @@ fn submit_mesh_candidates(
     world: &mut World,
     candidates: &mut Vec<(i64, i32, i32, SectionMask)>,
     room: usize,
+    workers: usize,
+    in_flight_jobs: usize,
     settings: &MeshSettings,
     meshed: &mut FxHashSet<(i32, i32)>,
     meshing: &mut FxHashMap<(i32, i32, i32), u64>,
@@ -5231,6 +5777,7 @@ fn submit_mesh_candidates(
     let mut remaining = room;
     let mut submitted = 0usize;
     let mut resolved = 0usize;
+    let mut in_flight = in_flight_jobs;
     let mut order_buf = [0i32; SectionMask::CAPACITY];
     for &(dist, x, z, sections) in &*candidates {
         if remaining == 0 {
@@ -5258,17 +5805,21 @@ fn submit_mesh_candidates(
                 })
         };
         let job_count = order_buf[..count].iter().filter(|&&sy| !is_air(sy)).count();
-        let first = if job_count <= remaining {
-            meshed.insert((x, z))
-        } else {
-            !meshed.contains(&(x, z))
-        };
+        let all_fit = job_count <= remaining;
+        let first = !meshed.contains(&(x, z));
         let bias = if first { 2 } else { 0 };
         let priority = dist * 4 + bias;
         let mut leftover = SectionMask::EMPTY;
+        let mut gated = false;
         for &sy in &order_buf[..count] {
+            if gated {
+                leftover.insert(sy as usize);
+                continue;
+            }
             if is_air(sy) {
-                meshing.remove(&(x, sy, z));
+                if meshing.remove(&(x, sy, z)).is_some() {
+                    in_flight = in_flight.saturating_sub(1);
+                }
                 *sequence += 1;
                 compile_started.insert((x, sy, z), *sequence);
                 uploads.push(((x, sy, z), SectionMesh::default()));
@@ -5276,6 +5827,11 @@ fn submit_mesh_candidates(
                 continue;
             }
             if remaining == 0 {
+                leftover.insert(sy as usize);
+                continue;
+            }
+            if !mesh_admission_fits(in_flight + submitted, job_stats::ewma_nanos(5), workers) {
+                gated = true;
                 leftover.insert(sy as usize);
                 continue;
             }
@@ -5300,8 +5856,14 @@ fn submit_mesh_candidates(
             submitted += 1;
             remaining -= 1;
         }
+        if all_fit && !gated {
+            meshed.insert((x, z));
+        }
         if !leftover.is_empty() {
             world.dirty_sections.insert_column_mask((x, z), leftover);
+        }
+        if gated {
+            break;
         }
     }
     (submitted, resolved)
@@ -5375,6 +5937,7 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: None,
+            alias: &NO_ALIAS,
         };
         retain_decoration_order(&mut order, &spawn_ranges, &empty_protos);
         for (x, z) in [(0, 0), (-1, 0), (0, -1), (1, 0)] {
@@ -5429,6 +5992,7 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: Some(&band),
+            alias: &NO_ALIAS,
         };
         let mut order = DecorationOrder::default();
         for z in band.z0 - 4..=band.z1 + 4 {
@@ -5638,7 +6202,7 @@ mod tests {
         let late = |x| {
             let mut chunk = Chunk::empty(x, 0);
             chunk.fresh = true;
-            Done::Generated(chunk)
+            Done::Generated(chunk, Some(u64::MAX))
         };
         streaming.finishing.extend([(100, 0), (101, 0)]);
         streaming.shared.done.send(late(100));
@@ -5763,7 +6327,12 @@ mod tests {
         let generator = Arc::new(Saved::default());
         let mut streaming = Streaming::new(generator.clone(), resources_context(), 2);
         streaming.radius = 2;
-        streaming.own = Some(Arc::new(|x, _| x <= 0));
+        streaming.set_own(Some(Arc::new(|x, _| {
+            (x <= 0).then_some(Tenure {
+                since: 1,
+                open: true,
+            })
+        })));
         let mut world = World::new(BlockStateId(0), 0);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < end {
@@ -5805,7 +6374,12 @@ mod tests {
             let mut streaming = Streaming::new(Arc::new(Saved), resources_context(), 2);
             streaming.radius = 3;
             if own {
-                streaming.own = Some(Arc::new(|x, _| x <= 0));
+                streaming.set_own(Some(Arc::new(|x, _| {
+                    (x <= 0).then_some(Tenure {
+                        since: 1,
+                        open: true,
+                    })
+                })));
             }
             let mut world = World::new(BlockStateId(0), 0);
             let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -6522,6 +7096,116 @@ mod tests {
         assert!(pending.contains(&(2, 0, 0)));
     }
 
+    #[test]
+    fn pending_uploads_shrink_to_fit_compacts_non_empty_and_empty_slabs() {
+        let mut pending = PendingUploads::new();
+        let origin = ((0, 0), 0);
+        let mut spent = Vec::new();
+        // Push 600 sections across 3 slab chunks (256 slots/chunk).
+        pending.push_batch(
+            (0..600)
+                .map(|x| ((x, 0, 0), tagged_mesh(x as u64 + 1)))
+                .collect(),
+            |_| true,
+            origin,
+            false,
+            &mut spent,
+        );
+        assert_eq!(pending.slots.chunks.len(), 3);
+
+        // Remove the first 597 entries so only 3 entries in chunk 2 survive.
+        pending.remove_keys((0..597).map(|x| (x, 0, 0)), &mut spent);
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending.slots.chunks.len(), 3);
+        assert_eq!(pending.slots.free.len(), 597);
+
+        // Non-empty shrink_to_fit must compact live meshes into a single right-sized chunk.
+        pending.shrink_to_fit();
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending.slots.chunks.len(), 1);
+        assert_eq!(pending.slots.chunks[0].len(), 3);
+        assert!(pending.slots.free.is_empty());
+
+        let popped: Vec<_> = std::iter::from_fn(|| pending.pop_nearest())
+            .map(|(k, m)| (k, m.visibility))
+            .collect();
+        assert_eq!(
+            popped,
+            [((597, 0, 0), 598), ((598, 0, 0), 599), ((599, 0, 0), 600)]
+        );
+        assert!(pending.is_empty());
+
+        // Empty shrink_to_fit must release all chunk and free-list storage.
+        pending.shrink_to_fit();
+        assert!(pending.slots.chunks.is_empty());
+        assert_eq!(pending.slots.chunks.capacity(), 0);
+        assert!(pending.slots.free.is_empty());
+        assert_eq!(pending.slots.free.capacity(), 0);
+    }
+
+    #[test]
+    fn pending_uploads_clear_and_multi_chunk_slot_reuse() {
+        let mut pending = PendingUploads::new();
+        let origin = ((0, 0), 0);
+        let mut spent = Vec::new();
+        pending.push_batch(
+            (0..600)
+                .map(|x| ((x, 0, 0), tagged_mesh(x as u64)))
+                .collect(),
+            |_| true,
+            origin,
+            false,
+            &mut spent,
+        );
+        assert_eq!(pending.slots.chunks.len(), 3);
+
+        // Remove 300 entries spanning multiple chunks, then insert 300 new entries:
+        // freed slots must be reused without allocating additional chunks.
+        pending.remove_keys((0..300).map(|x| (x * 2, 0, 0)), &mut spent);
+        assert_eq!(pending.len(), 300);
+        assert_eq!(pending.slots.free.len(), 300);
+
+        pending.push_batch(
+            (1000..1300)
+                .map(|x| ((x, 0, 0), tagged_mesh(x as u64)))
+                .collect(),
+            |_| true,
+            origin,
+            false,
+            &mut spent,
+        );
+        assert_eq!(pending.len(), 600);
+        assert_eq!(pending.slots.chunks.len(), 3);
+        assert!(pending.slots.free.is_empty());
+
+        // Clearing resets the slab cleanly and allows fresh inserts afterwards.
+        pending.clear();
+        assert!(pending.is_empty());
+        assert!(pending.slots.chunks.is_empty());
+        assert!(pending.slots.free.is_empty());
+
+        pending.push_batch(
+            vec![((4, 0, 0), tagged_mesh(44)), ((1, 0, 0), tagged_mesh(11))],
+            |_| true,
+            origin,
+            false,
+            &mut spent,
+        );
+        assert_eq!(
+            pending.peek_nearest().map(|(k, m)| (k, m.visibility)),
+            Some(((1, 0, 0), 11))
+        );
+        assert_eq!(
+            pending.pop_nearest().map(|(k, m)| (k, m.visibility)),
+            Some(((1, 0, 0), 11))
+        );
+        assert_eq!(
+            pending.pop_nearest().map(|(k, m)| (k, m.visibility)),
+            Some(((4, 0, 0), 44))
+        );
+        assert!(pending.pop_nearest().is_none());
+    }
+
     /// The frame never waits for a worker: while one holds the mailbox, the
     /// frame takes nothing and finds the results, in order, the next time.
     #[test]
@@ -6530,20 +7214,19 @@ mod tests {
         let lit = |seq| Done::Lit(0, 0, Vec::new(), seq);
         mailbox.send(lit(1));
         mailbox.send(lit(2));
+        let mut finished = VecDeque::new();
         let sending = mailbox.done.lock().unwrap();
-        assert!(mailbox.take().is_empty());
+        mailbox.take_into(&mut finished);
+        assert!(finished.is_empty());
         assert!(mailbox.try_recv().is_none());
         drop(sending);
-        let seqs: Vec<u64> = mailbox
-            .take()
-            .into_iter()
-            .map(|done| match done {
-                Done::Lit(_, _, _, seq) => seq,
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(seqs, [1, 2]);
-        assert!(mailbox.take().is_empty());
+        mailbox.take_into(&mut finished);
+        assert!(matches!(
+            finished.make_contiguous(),
+            [Done::Lit(_, _, _, 1), Done::Lit(_, _, _, 2)]
+        ));
+        mailbox.take_into(&mut finished);
+        assert!(finished.is_empty());
         let waiting = std::time::Instant::now();
         assert!(
             mailbox
@@ -6697,6 +7380,8 @@ mod tests {
             &mut world,
             &mut candidates,
             3,
+            7,
+            0,
             &settings,
             &mut meshed,
             &mut meshing,
@@ -6736,6 +7421,8 @@ mod tests {
             &mut world,
             &mut candidates,
             22,
+            7,
+            0,
             &settings,
             &mut meshed,
             &mut meshing,
@@ -6767,6 +7454,8 @@ mod tests {
             &mut world,
             &mut candidates,
             10,
+            7,
+            0,
             &settings,
             &mut meshed,
             &mut meshing,
@@ -6864,6 +7553,8 @@ mod tests {
             &mut world,
             &mut candidates,
             10,
+            7,
+            0,
             &settings,
             &mut meshed,
             &mut meshing,
@@ -6917,6 +7608,8 @@ mod tests {
             &mut world,
             &mut candidates,
             10,
+            7,
+            0,
             &settings,
             &mut meshed,
             &mut meshing,
@@ -6972,6 +7665,8 @@ mod tests {
             &mut world,
             &mut candidates,
             10,
+            7,
+            0,
             &settings,
             &mut meshed,
             &mut meshing,
@@ -7031,6 +7726,8 @@ mod tests {
             &mut world,
             &mut candidates,
             10,
+            7,
+            0,
             &settings,
             &mut meshed,
             &mut meshing,
@@ -7178,6 +7875,86 @@ mod tests {
     }
 
     #[test]
+    fn mesh_admission_gate_cold_empty_heavy_light() {
+        let ms = |n: u64| Some(n * 1_000_000);
+        assert!(mesh_admission_fits(100, None, 7), "cold admits");
+        assert!(mesh_admission_fits(0, ms(500), 7), "empty pool admits");
+        assert!(mesh_admission_fits(4, ms(30), 7), "5*30ms fits 7*25ms");
+        assert!(!mesh_admission_fits(5, ms(30), 7), "6*30ms exceeds 7*25ms");
+        assert!(mesh_admission_fits(100, ms(1), 7), "101*1ms fits 175ms");
+        assert!(
+            !mesh_admission_fits(1, ms(200), 7),
+            "1 in flight plus a heavy candidate exceeds"
+        );
+        assert!(mesh_admission_fits(0, ms(200), 7), "empty pool admits");
+    }
+
+    #[test]
+    fn mesh_admission_simulation_keeps_workers_busy_for_fewer_ticks() {
+        const WORKERS: usize = 7;
+        const JOBS: usize = 28;
+        const JOB_MS: u64 = 30;
+        let estimate = Some(JOB_MS * 1_000_000);
+        let simulate = |gated: bool| -> (usize, u64) {
+            let mut remaining = JOBS;
+            let mut queued = 0usize;
+            let mut slots = [0u64; WORKERS];
+            let mut busy_ticks = 0usize;
+            let mut first_start = u64::MAX;
+            for tick in 0..=JOBS as u64 {
+                if gated {
+                    while remaining > 0
+                        && mesh_admission_fits(
+                            queued + slots.iter().filter(|&&s| s > 0).count(),
+                            estimate,
+                            WORKERS,
+                        )
+                    {
+                        queued += 1;
+                        remaining -= 1;
+                    }
+                } else {
+                    queued += remaining;
+                    remaining = 0;
+                }
+                if queued + slots.iter().filter(|&&s| s > 0).count() > 0 {
+                    first_start = first_start.min(tick);
+                }
+                for _ in 0..50 {
+                    for slot in &mut slots {
+                        if *slot > 0 {
+                            *slot -= 1;
+                            if *slot == 0 && queued > 0 {
+                                queued -= 1;
+                                *slot = JOB_MS;
+                            }
+                        } else if queued > 0 {
+                            queued -= 1;
+                            *slot = JOB_MS;
+                        }
+                    }
+                }
+                if slots.iter().all(|&s| s > 0) {
+                    busy_ticks += 1;
+                }
+                if remaining == 0 && queued == 0 && slots.iter().all(|&s| s == 0) {
+                    break;
+                }
+            }
+            (busy_ticks, first_start)
+        };
+        let (gated_busy_ticks, gated_first_start) = simulate(true);
+        let (ungated_busy_ticks, ungated_first_start) = simulate(false);
+        assert!(
+            gated_busy_ticks < ungated_busy_ticks,
+            "gated {gated_busy_ticks} ticks vs count-only {ungated_busy_ticks}"
+        );
+        assert_eq!(gated_first_start, 0);
+        assert_eq!(ungated_first_start, 0);
+        assert!(gated_first_start <= ungated_first_start);
+    }
+
+    #[test]
     fn queued_jobs_follow_the_centre() {
         let forced = HashSet::new();
         let ranges = |center| Ranges {
@@ -7188,13 +7965,14 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: None,
+            alias: &NO_ALIAS,
         };
         let generate = |x, z, priority, order| Queued {
             priority,
             at: Some((x, z)),
             bias: 0,
             order,
-            job: Job::Generate(x, z),
+            job: Job::Generate(x, z, None),
         };
         // Both queued around an earlier centre, where the farther job came first.
         let earlier = ranges((40, 0));
@@ -7243,7 +8021,7 @@ mod tests {
             at: Some((x, z)),
             bias: 0,
             order,
-            job: Job::Generate(x, z),
+            job: Job::Generate(x, z, None),
         };
         let save = |order| Queued {
             priority: i64::MIN,
@@ -7487,6 +8265,7 @@ mod tests {
                     cover: None,
                     forced_cover: None,
                     band: None,
+                    alias: &NO_ALIAS,
                 },
                 world: &self.world,
                 generating: &self.generating,
@@ -8012,6 +8791,7 @@ mod tests {
                     cover: None,
                     forced_cover: None,
                     band: None,
+                    alias: &NO_ALIAS,
                 };
                 let square = |x: i32, z: i32, n: i32| {
                     (-n..=n).flat_map(move |dz| (-n..=n).map(move |dx| (x + dx, z + dz)))
@@ -8069,6 +8849,7 @@ mod tests {
                     cover: None,
                     forced_cover: None,
                     band: None,
+                    alias: &NO_ALIAS,
                 };
                 let span = radius * 3 + 20;
                 for x in -span..=span {
@@ -8091,6 +8872,119 @@ mod tests {
         }
     }
 
+    /// On an aliased level the areas sit at stored chunks, and a stored chunk across the aliased
+    /// edge from one is kept as its alias beside the area is: a player at chunk 1 of a level
+    /// whose X repeats every 64 chunks keeps chunk 63 (its alias -1) and a forced chunk at 0 keeps
+    /// 63 meshed and loaded, as an endless level keeps -1.
+    /// A pregeneration band wider than the image reach across an aliased edge still asks for the
+    /// stored chunks its far aliases name: on a 64-chunk X repeat, a square band over X 63..=127
+    /// needs stored X 50 (its alias 114), and a circle shifted to X 1..=255 needs stored X 0 (its
+    /// alias 128).
+    #[test]
+    fn a_wide_band_across_an_aliased_edge_reaches_its_far_aliases() {
+        let alias = LevelAlias::new(Some(Arc::new(horizon_core::chunk_alias::RepeatX(64))));
+        let forced = HashSet::new();
+        let ranges = |band| Ranges {
+            center: (0, 0),
+            radius: -1,
+            extra: &[],
+            forced: &forced,
+            cover: None,
+            forced_cover: None,
+            band: Some(band),
+            alias: &alias,
+        };
+        let square = Band {
+            x0: 63,
+            x1: 127,
+            z0: 968,
+            z1: 1032,
+            circle: None,
+        };
+        assert!(ranges(&square).in_range(50, 1000, 0));
+        assert!(!ranges(&square).in_range(50, 900, 0));
+        let circle = Band {
+            x0: 1,
+            x1: 255,
+            z0: 860,
+            z1: 880,
+            circle: Some(((128, 1000), 128)),
+        };
+        assert!(ranges(&circle).in_range(0, 873, 0));
+    }
+
+    /// A mod's ticket placed at a far alias holds its stored chunk and every alias of it: on a
+    /// 64-chunk X repeat a ticket at chunk 10265 holds stored chunk 25, and 89 and -39 with it.
+    #[test]
+    fn a_mod_ticket_at_a_far_alias_holds_its_stored_chunk() {
+        let alias = LevelAlias::new(Some(Arc::new(horizon_core::chunk_alias::RepeatX(64))));
+        let mut tickets = ModTickets::default();
+        let ticket = ModTicket {
+            controller: 0,
+            owner: crate::mod_chunk_tickets::TicketOwner::Entity(1),
+            chunk: (10265, 0),
+            natural_spawning: false,
+        };
+        assert!(tickets.insert(ticket.clone()));
+        for x in [25, 89, -39, 10265] {
+            assert!(mod_holds_at(&tickets, &alias, x, 0), "{x}");
+        }
+        assert!(!mod_holds_at(&tickets, &alias, 26, 0));
+        assert!(!mod_holds_at(&tickets, &alias, 25, 1));
+        // Without the alias only the chunk it was placed at.
+        assert!(mod_holds_at(&tickets, &NO_ALIAS, 10265, 0));
+        assert!(!mod_holds_at(&tickets, &NO_ALIAS, 25, 0));
+        assert!(tickets.remove(&ticket));
+        assert!(!mod_holds_at(&tickets, &alias, 25, 0));
+    }
+
+    #[test]
+    fn an_area_beside_an_aliased_edge_keeps_the_chunks_across_it() {
+        let alias = LevelAlias::new(Some(Arc::new(horizon_core::chunk_alias::RepeatX(64))));
+        let forced = HashSet::from([(0, 40)]);
+        let r = Ranges {
+            center: (1, 0),
+            radius: 8,
+            extra: &[],
+            forced: &forced,
+            cover: None,
+            forced_cover: None,
+            band: None,
+            alias: &alias,
+        };
+        let flat = Ranges {
+            center: (1, 0),
+            radius: 8,
+            extra: &[],
+            forced: &forced,
+            cover: None,
+            forced_cover: None,
+            band: None,
+            alias: &NO_ALIAS,
+        };
+        for decorates in [true, false] {
+            for z in -12..=12 {
+                for x in 0..64 {
+                    // The alias of `x` beside the stored chunks at 0..64: x - 64 for the east end.
+                    let near = if x >= 32 { x - 64 } else { x };
+                    assert_eq!(
+                        r.requested(x, z, decorates),
+                        flat.requested(near, z, decorates),
+                        "({x}, {z})"
+                    );
+                    assert_eq!(
+                        r.unloaded(x, z, decorates),
+                        flat.unloaded(near, z, decorates),
+                        "({x}, {z})"
+                    );
+                    assert_eq!(r.in_view(x, z), flat.in_view(near, z), "({x}, {z})");
+                }
+            }
+        }
+        assert!(r.requested(63, 0, false) && !r.unloaded(63, 40, false));
+        assert_eq!(r.stored(-1, 5), (63, 5));
+    }
+
     /// An idle dedicated server keeps no area around its centre: only a spawn
     /// search's chunk (FULL alone: its 3x3 decorated, 5x5 generated) and the
     /// forced chunks.
@@ -8106,6 +9000,7 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: None,
+            alias: &NO_ALIAS,
         };
         for x in -5i32..=15 {
             for z in -13i32..=7 {
@@ -8140,6 +9035,7 @@ mod tests {
                 cover: None,
                 forced_cover: None,
                 band: None,
+                alias: &NO_ALIAS,
             };
             let level = |x: i32, z: i32| 31 + ((x - 40).abs().max((z + 9).abs()) - view).max(0);
             for x in 40 - view - 8..=40 + view + 8 {
@@ -8195,6 +9091,7 @@ mod tests {
             cover: None,
             forced_cover: None,
             band: None,
+            alias: &NO_ALIAS,
         };
         let level = |x: i32, z: i32| 31 + (x - 40).abs().max((z + 40).abs());
         for x in 40 - 6..=40 + 6 {
@@ -8336,6 +9233,7 @@ mod cover_tests {
                 cover,
                 forced_cover: None,
                 band: None,
+                alias: &NO_ALIAS,
             };
             let (scan, grid) = (ranges(None), ranges(Some(&cover)));
             let span = [4, 30, 120][case % 3] + 40;
@@ -8380,6 +9278,7 @@ mod cover_tests {
                 cover,
                 forced_cover: None,
                 band: None,
+                alias: &NO_ALIAS,
             };
             let (scan, buckets) = (ranges(None), ranges(Some(&cover)));
             // Around each area, and on a coarse lattice over the whole spread. A debug build
@@ -8456,6 +9355,7 @@ mod cover_tests {
                 cover,
                 forced_cover: None,
                 band: None,
+                alias: &NO_ALIAS,
             };
             // The columns streaming asks about: everything kept, and the
             // generation scan's ring past it.
@@ -8633,6 +9533,7 @@ mod reload_tests {
             cover: None,
             forced_cover: None,
             band: None,
+            alias: &NO_ALIAS,
         };
         assert_eq!(ranges.priority(4, 0), 0);
         assert_eq!(ranges.priority(1, 0), 9);
@@ -8647,6 +9548,7 @@ mod reload_tests {
             cover: Some(&cover),
             forced_cover: None,
             band: None,
+            alias: &NO_ALIAS,
         };
         assert_eq!(covered_ranges.priority(4, 0), 0);
         assert_eq!(covered_ranges.priority(20, 0), 0);
@@ -8722,6 +9624,140 @@ mod reload_tests {
             );
             assert!(generator.saved_loads.load(Ordering::Relaxed) >= 98);
         }
+    }
+
+    /// A level's save that several streamers write, and one streamer's hold on its chunk (1, 0).
+    struct SharedLevel {
+        /// The block chunk (1, 0) was saved with last.
+        saved: std::sync::Mutex<Option<u32>>,
+        hold: std::sync::Mutex<Option<Tenure>>,
+        /// Reads of (1, 0) that found what was saved, and wait to hand it over while `closed`.
+        read: std::sync::atomic::AtomicUsize,
+        closed: std::sync::atomic::AtomicBool,
+    }
+    impl ChunkGenerator for SharedLevel {
+        type Worker = ();
+        fn worker(&self) {}
+        fn proto(&self, _: &mut (), x: i32, z: i32) -> Proto {
+            Box::new((x, z))
+        }
+        fn finish(&self, proto: Proto) -> Chunk {
+            let (x, z) = *proto.downcast::<(i32, i32)>().unwrap();
+            Chunk::empty(x, z)
+        }
+        fn load(&self, x: i32, z: i32) -> Option<Chunk> {
+            use std::sync::atomic::Ordering;
+            let mut chunk = Chunk::empty(x, z);
+            chunk.lit = true;
+            chunk.light_loaded = true;
+            if (x, z) == (1, 0) {
+                let block = *self.saved.lock().unwrap();
+                self.read.fetch_add(1, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while self.closed.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                chunk.set(0, 64, 0, block?);
+            }
+            Some(chunk)
+        }
+    }
+
+    /// Streams a level of `saved` with `hold` on chunk (1, 0) until `until`, then hands the chunk over: the
+    /// holder before saved it with block 42, and it is this streamer's under `then`. The block it gets.
+    fn block_after_a_hand_over(
+        saved: Option<u32>,
+        hold: Option<Tenure>,
+        closed: bool,
+        until: impl Fn(&Streaming, &SharedLevel) -> bool,
+        then: Tenure,
+    ) -> u32 {
+        use horizon_world::registry::BlockStateId;
+        use std::time::{Duration, Instant};
+        horizon_threads::jobs::configure(3);
+        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
+        let context = Arc::new(WorkerContext {
+            assets: Arc::new(assets),
+            render: Arc::new(render),
+            tables: Arc::new(tables),
+            biomes: Arc::new(biomes),
+            light: Arc::new(crate::light::tests::tables()),
+            hidden_states: Arc::from([]),
+            part_tables: Default::default(),
+        });
+        let level = Arc::new(SharedLevel {
+            saved: std::sync::Mutex::new(saved),
+            hold: std::sync::Mutex::new(hold),
+            read: Default::default(),
+            closed: std::sync::atomic::AtomicBool::new(closed),
+        });
+        let mut streaming = Streaming::new(level.clone(), context, 2);
+        streaming.mesh = false;
+        streaming.radius = -1;
+        streaming.extra = vec![((1, 0), 0)];
+        let own = level.clone();
+        streaming.set_own(Some(Arc::new(move |x, z| {
+            if (x, z) == (1, 0) {
+                *own.hold.lock().unwrap()
+            } else {
+                Some(Tenure {
+                    since: 1,
+                    open: true,
+                })
+            }
+        })));
+        let mut world = World::new(BlockStateId(0), 0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !until(&streaming, &level) {
+            assert!(Instant::now() < deadline, "nothing to hand over");
+            let _ = streaming.update(&mut world);
+            streaming.wait(Duration::from_millis(5));
+        }
+        assert!(!world.chunks.contains_key(&(1, 0)));
+        *level.saved.lock().unwrap() = Some(42);
+        *level.hold.lock().unwrap() = Some(then);
+        level
+            .closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        while !world.chunks.contains_key(&(1, 0)) {
+            assert!(Instant::now() < deadline, "the chunk never came");
+            let _ = streaming.update(&mut world);
+            streaming.wait(Duration::from_millis(5));
+        }
+        world.block(16, 64, 0).0
+    }
+
+    /// A read of a chunk that began before the chunk was this streamer's brings what an earlier holder has saved
+    /// over since: it is read again.
+    #[test]
+    fn a_read_from_before_a_hand_over_is_not_used_after_it() {
+        use std::sync::atomic::Ordering;
+        let tenure = |since, open| Tenure { since, open };
+        for (name, hold, then) in [
+            ("somebody else's", None, tenure(3, true)),
+            (
+                "claimed, still held",
+                Some(tenure(3, false)),
+                tenure(3, true),
+            ),
+            ("given up and back", Some(tenure(2, true)), tenure(4, true)),
+        ] {
+            let started = |_: &Streaming, l: &SharedLevel| l.read.load(Ordering::SeqCst) == 1;
+            let got = block_after_a_hand_over(Some(7), hold, true, started, then);
+            assert_eq!(got, 42, "{name}");
+        }
+    }
+
+    /// The same for a chunk that was not saved yet when this streamer made its proto chunk, for the chunks beside
+    /// it: finishing that one would undo what was built in the chunk since.
+    #[test]
+    fn a_proto_from_before_a_hand_over_does_not_replace_the_chunk_saved_since() {
+        let made = |s: &Streaming, _: &SharedLevel| s.protos.contains_key(&(1, 0));
+        let then = Tenure {
+            since: 3,
+            open: true,
+        };
+        assert_eq!(block_after_a_hand_over(None, None, false, made, then), 42);
     }
 
     #[test]
@@ -8828,9 +9864,12 @@ mod reload_tests {
         streaming.radius = -1;
         streaming.center = (0, 0);
         streaming.extra = vec![((1, 0), 0)];
-        streaming.own = Some(Arc::new(move |x, _| {
-            x <= 0 || owns_one_cb.load(Ordering::Acquire)
-        }));
+        streaming.set_own(Some(Arc::new(move |x, _| {
+            (x <= 0 || owns_one_cb.load(Ordering::Acquire)).then_some(Tenure {
+                since: 1,
+                open: true,
+            })
+        })));
 
         let mut world = World::new(BlockStateId(0), 0);
         let _ = streaming.update(&mut world);
@@ -8855,7 +9894,7 @@ mod reload_tests {
         {
             let mut queue = streaming.shared.queue.lock().unwrap();
             for queued in queue.drain() {
-                if let Job::Generate(x, z) = queued.job {
+                if let Job::Generate(x, z, _) = queued.job {
                     streaming.generating.remove(&(x, z));
                 }
             }
@@ -9036,7 +10075,7 @@ mod reload_tests {
         {
             let mut queue = streaming.shared.queue.lock().unwrap();
             for queued in queue.drain() {
-                if let Job::Generate(x, z) = queued.job {
+                if let Job::Generate(x, z, _) = queued.job {
                     streaming.generating.remove(&(x, z));
                 }
             }
@@ -9143,6 +10182,56 @@ mod reload_tests {
         assert_eq!(streaming.generation_scan.next, 0);
         assert!(streaming.foreign.capacity() < foreign_cap);
         assert!(streaming.failed.capacity() < failed_cap);
+    }
+
+    #[test]
+    fn a_streamer_and_its_forks_keep_one_generator_worker_per_pool_worker() {
+        use horizon_world::registry::BlockStateId;
+        /// The thread each generator worker was made on: a pool worker is one thread.
+        #[derive(Default)]
+        struct Made(std::sync::Mutex<Vec<std::thread::ThreadId>>);
+        impl ChunkGenerator for Made {
+            type Worker = ();
+            fn worker(&self) {
+                self.0.lock().unwrap().push(std::thread::current().id());
+            }
+            fn proto(&self, _: &mut (), x: i32, z: i32) -> Proto {
+                Box::new((x, z))
+            }
+            fn finish(&self, _: Proto) -> Chunk {
+                Chunk::empty(0, 0)
+            }
+            fn load(&self, x: i32, z: i32) -> Option<Chunk> {
+                Some(Chunk::empty(x, z))
+            }
+        }
+        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
+        let context = Arc::new(WorkerContext {
+            assets: Arc::new(assets),
+            render: Arc::new(render),
+            tables: Arc::new(tables),
+            biomes: Arc::new(biomes),
+            light: Arc::new(crate::light::tests::tables()),
+            hidden_states: Arc::from([]),
+            part_tables: Default::default(),
+        });
+        let generator = Arc::new(Made::default());
+        let mut level = Streaming::new(generator.clone(), context, 2);
+        level.mesh = false;
+        level.radius = 3;
+        let regions: Vec<_> = (0..8).map(|_| level.fork()).collect();
+        for mut streaming in regions {
+            let mut world = World::new(BlockStateId(0), 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !world.chunks.contains_key(&(3, 3)) || !world.chunks.contains_key(&(-3, -3)) {
+                assert!(std::time::Instant::now() < deadline, "columns not loaded");
+                let _ = streaming.update(&mut world);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let made = generator.0.lock().unwrap();
+        let threads: std::collections::HashSet<_> = made.iter().collect();
+        assert_eq!(made.len(), threads.len(), "{made:?}");
     }
 
     #[test]

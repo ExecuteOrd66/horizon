@@ -430,7 +430,7 @@ impl Launcher {
                     self.refresh_installed();
                     self.reload_instances();
                     // A build attempt ended: an open panel reads the log it left.
-                    self.native_log.stale = true;
+                    self.native_log_mark_stale();
                     // No permission: the question is the answer, not the refusal's words —
                     // but only for the build's own instance, still selected, and only for
                     // mods that can be read. Another instance selected meanwhile keeps the
@@ -804,6 +804,7 @@ impl Launcher {
         changed |= self.github_tick();
         changed |= self.native_log_read(cx);
         changed |= self.toast_tick();
+        changed |= self.mods_message_tick();
         changed |= self.console.tick_copy(Instant::now());
         if self.page == Page::Play && self.home_tab == home_tabs::HomeTab::Console {
             self.refresh_console(cx);

@@ -592,6 +592,19 @@ pub struct Items {
     /// Entity type tag name -> member type ids, a world's data packs' over the game's own
     /// (`TagLoader.loadTagsForExistingRegistries`): what `Entity.is(TagKey)` reads.
     pub entity_type_tags: Arc<HashMap<String, HashSet<String>>>,
+    /// Block entity type tag name -> member type ids, a world's data packs' over the game's
+    /// own: what a mod listing a block entity type's tags reads.
+    pub block_entity_type_tags: Arc<HashMap<String, HashSet<String>>>,
+    /// Entity type tags in `TagLoader` order (nested tags expanded in place, first occurrence
+    /// kept): the order `LootTags::members` reports.
+    pub entity_type_tag_order: HashMap<String, Vec<String>>,
+    /// Block entity type tags in the same order.
+    pub block_entity_type_tag_order: HashMap<String, Vec<String>>,
+    /// Whether the entity type tag table is authoritative. A remote client clears this when
+    /// its server's tags did not name the registry.
+    pub entity_type_tags_available: bool,
+    /// Whether the block entity type tag table is authoritative.
+    pub block_entity_type_tags_available: bool,
     loot: Arc<horizon_world::loot::LootTables>,
     /// `Registries.PREDICATE`: what a table's string condition names, which a
     /// pack replaces or adds to (`LootItemCondition.CODEC`).
@@ -609,15 +622,15 @@ pub struct Items {
     pub enchantments: Arc<crate::enchant::Enchantments>,
 }
 impl Items {
-    /// This table with a server's block, item and entity type tags in place
-    /// of its own (`ClientboundUpdateTagsPacket`): each tag's members in the
-    /// order sent, which is `TagLoader`'s. `None` keeps this table's tags of
-    /// that kind.
+    /// This table with a server's block, item, entity type and block entity type tags in
+    /// place of its own (`ClientboundUpdateTagsPacket`): each tag's members in the order
+    /// sent, which is `TagLoader`'s. `None` keeps this table's tags of that kind.
     pub fn with_tags(
         &self,
         block_tags: Option<HashMap<String, Vec<String>>>,
         item_tags: Option<HashMap<String, Vec<String>>>,
         entity_type_tags: Option<HashMap<String, Vec<String>>>,
+        block_entity_type_tags: Option<HashMap<String, Vec<String>>>,
     ) -> Self {
         let mut items = self.clone();
         if let Some(tags) = block_tags {
@@ -636,10 +649,21 @@ impl Items {
         }
         if let Some(tags) = entity_type_tags {
             items.entity_type_tags = Arc::new(
-                tags.into_iter()
-                    .map(|(name, members)| (name, members.into_iter().collect()))
+                tags.iter()
+                    .map(|(name, members)| (name.clone(), members.iter().cloned().collect()))
                     .collect(),
             );
+            items.entity_type_tag_order = tags;
+            items.entity_type_tags_available = true;
+        }
+        if let Some(tags) = block_entity_type_tags {
+            items.block_entity_type_tags = Arc::new(
+                tags.iter()
+                    .map(|(name, members)| (name.clone(), members.iter().cloned().collect()))
+                    .collect(),
+            );
+            items.block_entity_type_tag_order = tags;
+            items.block_entity_type_tags_available = true;
         }
         items
     }
@@ -668,6 +692,8 @@ pub struct Instrument {
     pub range: f32,
     /// Durability the horn loses each time it plays (`Instrument.durabilityDamage`).
     pub durability_damage: i32,
+    /// `Instrument.description`: text component shown in the horn's tooltip.
+    pub description: Option<Value>,
 }
 impl Instrument {
     /// `InstrumentItem.getUseDuration`: `Mth.floor(useDuration * 20)`.
@@ -726,6 +752,7 @@ pub fn parse_instrument(v: &Value) -> Instrument {
             .as_i64()
             .unwrap_or(0)
             .clamp(0, i32::MAX as i64) as i32,
+        description: v.get("description").cloned(),
     }
 }
 #[path = "condition_files.rs"]
@@ -763,10 +790,14 @@ pub fn load_tags(
     kind: &str,
     overlay: &PackOverlay,
 ) -> Result<HashMap<String, HashSet<String>>> {
-    Ok(load_tag_lists(root, kind, overlay)?
-        .into_iter()
-        .map(|(k, v)| (k, v.into_iter().collect()))
-        .collect())
+    Ok(tag_sets(&load_tag_lists(root, kind, overlay)?))
+}
+/// The same tags as sets, for membership reads over an ordered tag map.
+pub(crate) fn tag_sets(lists: &HashMap<String, Vec<String>>) -> HashMap<String, HashSet<String>> {
+    lists
+        .iter()
+        .map(|(name, members)| (name.clone(), members.iter().cloned().collect()))
+        .collect()
 }
 /// The fluid tags of `root` and `overlay` (`data/<ns>/tags/fluid`): each tag
 /// id to the fluids it names, in the sources' order. What a recipe load puts
@@ -950,9 +981,10 @@ fn declared_fluid_ids() -> Vec<String> {
 /// The ids of the built-in registry `kind`'s tags name, which a tag's
 /// elements are checked against (`ElementLookup.fromFrozenRegistry`): the
 /// blocks, items and fluids of `command-registries.json`, which content mods'
-/// join, the entity types of `entity-types.json`, which holds the mods'
-/// too, and the bootstrap potions. None for a data-driven registry, or a
-/// root without the export: then every element is taken.
+/// join, the entity types of `entity-types.json` and the block entity types of
+/// `registries.json`, which hold the mods' too, and the bootstrap potions. None
+/// for a data-driven registry, or a root without the export: then every element
+/// is taken.
 fn frozen_registry_ids(root: &Path, kind: &str) -> Option<HashSet<String>> {
     let qualify = |id: &str| {
         if id.contains(':') {
@@ -983,7 +1015,25 @@ fn frozen_registry_ids(root: &Path, kind: &str) -> Option<HashSet<String>> {
             .ok()?;
         return Some(rows.keys().map(|id| qualify(id)).collect());
     }
-    if !matches!(kind, "block" | "item" | "fluid" | "entity_type") {
+    if kind == "block_entity_type"
+        && let Ok(bytes) = fs::read(root.join("registries.json"))
+    {
+        #[derive(serde::Deserialize)]
+        struct Registry {
+            #[serde(default)]
+            entries: HashMap<String, serde::de::IgnoredAny>,
+        }
+        let rows: HashMap<String, Registry> = serde_json::from_slice(&bytes)
+            .inspect_err(|e| log::warn!("Horizon: registries.json is unreadable: {e}"))
+            .ok()?;
+        if let Some(registry) = rows.get("minecraft:block_entity_type") {
+            return Some(registry.entries.keys().map(|id| qualify(id)).collect());
+        }
+    }
+    if !matches!(
+        kind,
+        "block" | "item" | "fluid" | "entity_type" | "block_entity_type"
+    ) {
         return None;
     }
     #[derive(serde::Deserialize)]
@@ -1177,7 +1227,10 @@ impl Items {
         overlay: &PackOverlay,
         defaults: &ItemDefaults,
     ) -> Result<Self> {
-        let entity_tags = load_tags(root, "entity_type", overlay)?;
+        let entity_tag_order = load_tag_lists(root, "entity_type", overlay)?;
+        let entity_tags = tag_sets(&entity_tag_order);
+        let block_entity_tag_order = load_tag_lists(root, "block_entity_type", overlay)?;
+        let block_entity_tags = tag_sets(&block_entity_tag_order);
         let by_item = |name: &str| -> Result<HashMap<String, String>> {
             let path = root.join(name);
             match fs::read(&path) {
@@ -1447,6 +1500,11 @@ impl Items {
             structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
             potion_tag_order: load_tag_lists(root, "potion", overlay)?,
             entity_type_tags: Arc::new(entity_tags),
+            entity_type_tag_order: entity_tag_order,
+            entity_type_tags_available: true,
+            block_entity_type_tags: Arc::new(block_entity_tags),
+            block_entity_type_tag_order: block_entity_tag_order,
+            block_entity_type_tags_available: true,
             loot,
             predicates: Arc::new(predicates),
             songs: load_songs(root, overlay),
@@ -1539,6 +1597,11 @@ impl Items {
             structure_tag_order: HashMap::new(),
             potion_tag_order: HashMap::new(),
             entity_type_tags: Default::default(),
+            entity_type_tag_order: HashMap::new(),
+            entity_type_tags_available: true,
+            block_entity_type_tags: Default::default(),
+            block_entity_type_tag_order: HashMap::new(),
+            block_entity_type_tags_available: true,
             loot: Default::default(),
             predicates: Default::default(),
             songs: HashMap::new(),
@@ -1871,22 +1934,9 @@ impl Items {
     ) -> Vec<ItemStack> {
         let empty = horizon_world::chunk::BlockProperties::new();
         let ctx = LootContext {
-            query: horizon_world::loot::query::current_query(),
-            items: self,
-            block: "",
-            properties: &empty,
             held,
-            killed_by_player: false,
-            luck: 0.0,
-            explosion_radius: None,
-            this_entity: false,
-            entity_levels: None,
-            block_levels: None,
-            target: None,
-            interact_target: None,
-            interact_actor: None,
-            location: None,
             keep_empty,
+            ..LootContext::new(self, "", &empty)
         };
         ctx.evaluate_root(table, random)
     }
@@ -2041,22 +2091,13 @@ impl Items {
     ) -> Vec<ItemStack> {
         let ask = |_: &mut R, id: &str, level: u32| roll.levels.map_or(level, |ask| ask(id, level));
         let ctx = LootContext {
-            query: horizon_world::loot::query::current_query(),
-            items: self,
-            block,
-            properties,
             held: roll.held,
-            killed_by_player: false,
-            luck: 0.0,
             explosion_radius: roll.explosion,
             this_entity: roll.breaker,
-            entity_levels: None,
             block_levels: roll.levels.map(|_| &ask as &LootLevels<'_, R>),
-            target: None,
-            interact_target: None,
-            interact_actor: None,
             location,
             keep_empty: roll.keep_empty,
+            ..LootContext::new(self, block, properties)
         };
         ctx.evaluate(table, random)
     }
@@ -2190,22 +2231,15 @@ impl Items {
         let table = self.loot.get(id)?;
         let empty = horizon_world::chunk::BlockProperties::new();
         let ctx = LootContext {
-            query: horizon_world::loot::query::current_query(),
-            items: self,
-            block: "",
-            properties: &empty,
             held,
             killed_by_player,
-            luck: 0.0,
-            explosion_radius: None,
             this_entity,
-            entity_levels: None,
-            block_levels: None,
             target: slots.this,
             interact_target: slots.target,
             interact_actor: slots.interacting,
             location: slots.location,
             keep_empty,
+            ..LootContext::new(self, "", &empty)
         };
         // LootTable.getRandomItemsRaw visits the table itself first.
         NESTED_ROLLS.with(|v| v.borrow_mut().push(id.to_owned()));
@@ -2228,24 +2262,7 @@ impl Items {
         properties: &horizon_world::chunk::BlockProperties,
         random: &mut R,
     ) -> Vec<ItemStack> {
-        let ctx = LootContext {
-            query: horizon_world::loot::query::current_query(),
-            items: self,
-            block,
-            properties,
-            held: None,
-            killed_by_player: false,
-            luck: 0.0,
-            explosion_radius: None,
-            this_entity: false,
-            entity_levels: None,
-            block_levels: None,
-            target: None,
-            interact_target: None,
-            interact_actor: None,
-            location: None,
-            keep_empty: false,
-        };
+        let ctx = LootContext::new(self, block, properties);
         ctx.roll(table, random)
     }
     /// `loot_table` drawing from any random (a random sequence).
@@ -2276,22 +2293,9 @@ impl Items {
             return vec![];
         };
         let ctx = LootContext {
-            query: horizon_world::loot::query::current_query(),
-            items: self,
-            block,
-            properties,
             held,
             killed_by_player,
-            luck: 0.0,
-            explosion_radius: None,
-            this_entity: false,
-            entity_levels: None,
-            block_levels: None,
-            target: None,
-            interact_target: None,
-            interact_actor: None,
-            location: None,
-            keep_empty: false,
+            ..LootContext::new(self, block, properties)
         };
         ctx.evaluate_named_root(table, random, id)
     }
@@ -2414,22 +2418,12 @@ impl Items {
         };
         let empty = horizon_world::chunk::BlockProperties::new();
         let ctx = LootContext {
-            query: horizon_world::loot::query::current_query(),
-            items: self,
-            block: "",
-            properties: &empty,
             held,
             killed_by_player,
-            luck: 0.0,
-            explosion_radius: None,
-            this_entity: false,
             entity_levels: levels,
-            block_levels: None,
             target,
-            interact_target: None,
-            interact_actor: None,
-            location: None,
             keep_empty,
+            ..LootContext::new(self, "", &empty)
         };
         ctx.evaluate_named_root(table, random, &format!("minecraft:entities/{name}"))
     }
@@ -2616,6 +2610,32 @@ struct LootContext<'a, R> {
     location: Option<&'a dyn Fn(&Value) -> Option<bool>>,
     /// Command replacement consumes the emitted list positions, including empty stacks.
     keep_empty: bool,
+}
+impl<'a, R> LootContext<'a, R> {
+    fn new(
+        items: &'a Items,
+        block: &'a str,
+        properties: &'a horizon_world::chunk::BlockProperties,
+    ) -> Self {
+        Self {
+            query: horizon_world::loot::query::current_query(),
+            items,
+            block,
+            properties,
+            held: None,
+            killed_by_player: false,
+            luck: 0.0,
+            explosion_radius: None,
+            this_entity: false,
+            entity_levels: None,
+            block_levels: None,
+            target: None,
+            interact_target: None,
+            interact_actor: None,
+            location: None,
+            keep_empty: false,
+        }
+    }
 }
 /// Where a finished stack goes, with the roll's random for the modifiers
 /// still to run on it. Returns true when a downstream modifier threw, so
@@ -3015,18 +3035,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                     return false;
                 };
                 if weight > 0 {
-                    out.push((
-                        weight,
-                        ItemStack {
-                            stack_id: horizon_core::provenance::StackId::NONE,
-                            item: Arc::from(name),
-                            count: 1,
-                            damage: 0,
-                            extra: None,
-                        },
-                        e["modifier"].clone(),
-                        true,
-                    ));
+                    out.push((weight, ItemStack::new(name, 1), e["modifier"].clone(), true));
                 }
                 true
             }
@@ -3058,16 +3067,10 @@ impl<R: RandomSource> LootContext<'_, R> {
                 if weight > 0 {
                     out.push((
                         weight,
-                        ItemStack {
-                            stack_id: horizon_core::provenance::StackId::NONE,
-                            item: Arc::from(format!(
-                                "{DYNAMIC}{}",
-                                e["name"].as_str().unwrap_or("")
-                            )),
-                            count: 1,
-                            damage: 0,
-                            extra: None,
-                        },
+                        ItemStack::new_arc(
+                            Arc::from(format!("{DYNAMIC}{}", e["name"].as_str().unwrap_or(""))),
+                            1,
+                        ),
                         Value::Null,
                         false,
                     ));
@@ -3078,18 +3081,7 @@ impl<R: RandomSource> LootContext<'_, R> {
             // then rolls its table (an id or inline) and applies its functions.
             "minecraft:loot_table" => {
                 if weight > 0 {
-                    out.push((
-                        weight,
-                        ItemStack {
-                            stack_id: horizon_core::provenance::StackId::NONE,
-                            item: Arc::from(NESTED),
-                            count: 1,
-                            damage: 0,
-                            extra: None,
-                        },
-                        e.clone(),
-                        true,
-                    ));
+                    out.push((weight, ItemStack::new(NESTED, 1), e.clone(), true));
                 }
                 true
             }
@@ -3097,13 +3089,7 @@ impl<R: RandomSource> LootContext<'_, R> {
                 if weight > 0 {
                     out.push((
                         weight,
-                        ItemStack {
-                            stack_id: horizon_core::provenance::StackId::NONE,
-                            item: Arc::from("minecraft:air"),
-                            count: 0,
-                            damage: 0,
-                            extra: None,
-                        },
+                        ItemStack::new("minecraft:air", 0),
                         Value::Null,
                         false,
                     ));
@@ -3118,31 +3104,14 @@ impl<R: RandomSource> LootContext<'_, R> {
                         for item in self.tag_items(&e["items"]) {
                             out.push((
                                 weight,
-                                ItemStack {
-                                    stack_id: horizon_core::provenance::StackId::NONE,
-                                    item: Arc::from(item),
-                                    count: 1,
-                                    damage: 0,
-                                    extra: None,
-                                },
+                                ItemStack::new_arc(Arc::from(item), 1),
                                 e["modifier"].clone(),
                                 true,
                             ));
                         }
                     }
                 } else if weight > 0 {
-                    out.push((
-                        weight,
-                        ItemStack {
-                            stack_id: horizon_core::provenance::StackId::NONE,
-                            item: Arc::from(TAG),
-                            count: 1,
-                            damage: 0,
-                            extra: None,
-                        },
-                        e.clone(),
-                        true,
-                    ));
+                    out.push((weight, ItemStack::new(TAG, 1), e.clone(), true));
                 }
                 true
             }
@@ -3221,13 +3190,7 @@ impl<R: RandomSource> LootContext<'_, R> {
         }
         if &*stack.item == TAG {
             for item in self.tag_items(&modifiers["items"]) {
-                let mut stack = ItemStack {
-                    stack_id: horizon_core::provenance::StackId::NONE,
-                    item: Arc::from(item),
-                    count: 1,
-                    damage: 0,
-                    extra: None,
-                };
+                let mut stack = ItemStack::new_arc(Arc::from(item), 1);
                 if self.modifiers(&modifiers["modifier"], &mut stack, random) {
                     return true;
                 }

@@ -212,7 +212,7 @@ use std::{collections::HashMap, fs, path::Path, sync::Arc};
 
 mod model;
 use model::ModelNormals;
-pub use model::{Part, Polygon};
+pub use model::{LIMBS, Limb, Part, Polygon, bends_limbs};
 
 /// Kept for callers of the earlier simple AI; species now select behaviour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -528,6 +528,9 @@ impl MobTypes {
                         if culls_back_faces(k) {
                             part.set_cull_back();
                         }
+                        if model::bends_limbs(k) {
+                            part.split_limbs();
+                        }
                         layers.insert(
                             k.trim_start_matches("minecraft:").to_owned(),
                             Arc::new(part),
@@ -598,6 +601,9 @@ impl MobTypes {
                                 let mut part = Part::parse("root", model);
                                 if culls_back_faces(&model_key) {
                                     part.set_cull_back();
+                                }
+                                if model::bends_limbs(&model_key) {
+                                    part.split_limbs();
                                 }
                                 part
                             })
@@ -1907,6 +1913,9 @@ pub struct Mob {
     /// type, `Some(None)` for an explicitly absent direct entity, and `None` when the damage
     /// type itself names the projectile.
     pub last_direct: Option<Option<String>>,
+    /// The saved compound of the projectile behind `last_damage` (its attack's
+    /// [`crate::health::Attack::direct_nbt`]), for the kill's `killing_blow`; not saved.
+    pub last_direct_nbt: Option<std::sync::Arc<horizon_core::nbt::Tag>>,
     /// `LivingEntity.combatTracker`: the hits taken lately.
     pub combat: combat::Tracker,
     /// Set by `remove`: the mob disappears without dying (conversion, despawn, pickup).
@@ -1937,6 +1946,10 @@ pub struct Mob {
     /// A pose laid over this player's body after the vanilla animation (`anim::setup`), timed on
     /// `age`: a Horizon emote (docs/cosmetics.md), given by the game. Visual only.
     pub emote: Option<Arc<dyn anim::BodyPose>>,
+    /// The parts of [`anim::BODY_PARTS`] a mod posed for this frame (`set_player_pose`), laid over the
+    /// emote by `anim::setup`: None for a part it left to vanilla, and for the whole body while
+    /// no mod poses it. Set by the game once a frame before drawing. Visual only.
+    pub mod_pose: Option<Box<anim::ModPose>>,
     /// A mannequin's `DATA_PROFILE` (ResolvableProfile): the profile's
     /// `textures` property resolves to `skin` like a player's.
     pub profile: Option<horizon_protocol::entity_data::Profile>,
@@ -4366,6 +4379,7 @@ impl Mob {
     ) -> Self {
         let mut mob = Self {
             emote: None,
+            mod_pose: None,
             attachment_lifetime: Default::default(),
             join: Default::default(),
             id,
@@ -4447,6 +4461,7 @@ impl Mob {
             accepted_hit: None,
             death_canceled: false,
             last_direct: None,
+            last_direct_nbt: None,
             combat: combat::Tracker::default(),
             removed: false,
             despawn: mod_api::Despawn::Default,
@@ -4997,6 +5012,7 @@ impl Mob {
         let success = blocked <= 0.0 || amount > 0.0;
         if success {
             self.last_damage = Some((source, i64::from(self.age)));
+            self.last_direct_nbt = level.attack().direct_nbt.clone();
         }
         self.last_direct = None;
         hurt_by::resolve(self, &source);
@@ -8158,7 +8174,8 @@ mod hurt_cooldown_incoming_tests {
 mod hidden_speed_mob_tick_tests {
     use super::*;
     fn full_tick_promotes(no_ai: bool) {
-        let admitted = crate::mobs::world::with_built_test_world(
+        // The test world runs the tick only when vanilla data is available.
+        crate::mobs::world::with_built_test_world(
             &[],
             |world, registry| {
                 let stone = registry.default_state("minecraft:stone").unwrap();
@@ -8221,9 +8238,6 @@ mod hidden_speed_mob_tick_tests {
                 );
             },
         );
-        // Without the vanilla data under .local/horizon-client there is no Mob
-        // world to tick: the test has nothing to check.
-        let _ = admitted;
     }
     #[test]
     #[ignore = "daily"]

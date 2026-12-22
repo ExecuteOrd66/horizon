@@ -404,7 +404,8 @@ if input.translucent && frame.has_ray_tracing == 1u {
 - **Where a ray is paid.** A ray in `material` is paid for every terrain fragment drawn, hidden ones included where
   the depth test hasn't rejected them yet; a ray in a post pass once a pixel. But a post pass knows only the solid
   terrain's surface (`surface_at` isn't `present` behind water or glass, nor on entities without
-  `[entity] surface = true`) and has no albedo, so direct light that must be right there is traced in `material`. With `[material] reads`, a pack can also trace in a compute or
+  `[entity] surface = true`; `[material] translucent_surface` adds the frontmost water or glass as
+  `translucent_surface_at`) and has no albedo, so direct light that must be right there is traced in `material`. With `[material] reads`, a pack can also trace in a compute or
   `[[before_world]]` pass and apply the result in `material`.
 - **Only `material` itself traces.** `displacement` and the `[vertex]` file run in vertex shaders: the check refuses a
   pack whose `displacement` or `vertex` reaches a trace function.
@@ -533,6 +534,23 @@ reads = ["cache", "trail_previous"]
 file = "entity.wgsl"
 reads = ["cache"]
 ```
+
+### Blocks around the camera
+
+A pass that needs to know which block is where (a voxel light flood, caustics under glass, the depth of water
+below a point) sets `blocks = true` at the manifest root and calls `block_at` from a `[[post]]` (raster or compute) or
+`[[before_world]]` file:
+
+```wgsl
+let b = block_at(block_cell(position - vec3<f32>(0.0, 1.0, 0.0)));
+if b.fluid == BLOCK_FLUID_WATER { depth += f32(b.fluid_level) / 8.0; }
+if b.material == 12u { /* the pack's glass, by its [[materials]] id */ }
+```
+
+The grid is 128 blocks a side around the camera, in 16-block steps, and lags block edits by a frame or two (it is
+rebuilt off the render thread at most every 100 ms). Outside it, and in chunks not loaded, `block_at` reads air.
+Only the passes whose files name one of its names bind it. The full list is in the
+[reference](api/shaders-reference-0.2.md#blocks-around-the-camera).
 
 ## Options
 

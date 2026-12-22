@@ -13,7 +13,7 @@ use crate::kept::{
 use crate::manifest::{
     API, MAX_GPU_MS, MAX_OPTIONS, MAX_POST_PASSES, MAX_POST_TARGETS, POST_TARGET_BUDGET,
 };
-use crate::package::{MAX_TOTAL, MAX_WGSL};
+use crate::package::{MAX_DATA, MAX_TOTAL, MAX_WGSL};
 use crate::stages::{
     GROUP, KEPT_BINDING, MOTION_BINDING, POST_PBR_NORMALS_BINDING, POST_PBR_SPECULAR_BINDING,
     RAY_ENTITY_RETAINED_BINDING, RAY_ENTITY_STORE_BINDING, RAY_LIGHTS_BINDING, RAY_LOOKS_BINDING,
@@ -302,7 +302,8 @@ fn ray_tracing() -> String {
          its module, run in vertex shaders, and the check refuses a pack where either reaches a trace function.\n\
          A ray in `material` is paid for every terrain fragment drawn, overdraw included; a ray in a post pass once a\n\
          pixel. But a post pass knows only the solid terrain's surface (`surface_at` isn't `present` behind water or\n\
-         glass, nor on entities without `[entity] surface = true`) and has no albedo, so direct light that must be\n\
+         glass, nor on entities without `[entity] surface = true`; `[material] translucent_surface` adds the frontmost\n\
+         water or glass as `translucent_surface_at`) and has no albedo, so direct light that must be\n\
          right there is traced in `material`. With\n\
          `[material] reads`, a pack can also trace in a compute or `[[before_world]]` pass and apply the result in\n\
          `material`.\n\n\
@@ -338,7 +339,10 @@ fn kept() -> String {
          ({formats}) with `size = [w, h]` texels or `scale` (1, 0.5 or 0.25 of the render size); `keep`, `\"view\"`\n  \
          (screen history) or `\"world\"` (a cache, fixed `size` only, which needs `[kept] reach`: a teleport further, in\n  \
          blocks, clears it). A texture has this frame's version, `<name>`, and last frame's, `<name>_previous`; a buffer\n  \
-         has one. Both names are free WGSL names, as an `output`'s, and no word WGSL reserves.\n\
+         has one. Both names are free WGSL names, as an `output`'s, and no word WGSL reserves. A buffer's `file`, a\n  \
+         `.bin` path in the pack holding exactly `buffer` bytes (raw, little-endian as WGSL reads them), is what it\n  \
+         holds when it is made and again whenever `keep` clears it, in place of zeros: a noise volume, a star catalogue\n  \
+         or a lookup table shipped with the pack.\n\
          - `[[before_world]]`: a compute pass once a frame, before the world draws: `file`, `dispatch` (`[x, y, z]`\n  \
          cells, or `\"pixels\"`, one per texel of the render size), `workgroup = [x, y, z]`, `reads` and `writes`.\n\
          - `[[post]]` with `compute = true` and the same keys: a dispatch in the chain where it stands. It has no `output`\n  \
@@ -371,7 +375,8 @@ fn kept() -> String {
          the check refuses its `x` there: read `x_previous`. Its declarations are in the material's module at the same\n\
          bindings, for `material`'s fragments only: the check refuses `displacement` reaching one, and the `[vertex]`\n\
          file naming one, as both also draw the shadow map, which gets no kept resources. On a frame that clears a\n\
-         resource the terrain reads zeros, or what a `[[before_world]]` pass wrote since.\n\n\
+         resource the terrain reads zeros (a buffer's `file`, for one with a `file`), or what a `[[before_world]]` pass\n\
+         wrote since.\n\n\
          `[entity] reads` and `[sky] reads` follow the same rules: the entities and the sky draw after `[[before_world]]`\n\
          and before `[[post]]`, as the terrain does, and read the same versions. Their declarations are in the stage's\n\
          module, for its fragments only; the shadow map's entities are Horizon's own draw and read none.\n\n"
@@ -398,7 +403,9 @@ fn kept() -> String {
     for r in StageKind::BeforeWorld.resources() {
         out += &format!("| {} | `{}` | {} |\n", r.binding, r.ty, r.doc);
     }
-    out += "\nA kept resource starts as zeros and is zeros again when cleared: a `keep = \"view\"` one when\n\
+    out += "\nA kept resource starts as zeros and is zeros again when cleared (a buffer with a `file` starts as the\n\
+            file and is the file again; it takes its size twice in video memory, the second for the copy it is\n\
+            cleared from): a `keep = \"view\"` one when\n\
             `frame.view_epoch` changes, every one when `frame.world_epoch` does (never 0, so a cleared value never\n\
             matches). Both change before the frame that sees them draws, and `frame.reset_reasons` has a bit for each\n\
             reason, a `const` of the prelude (`frame.reset_reasons & REASON_TELEPORT`); only a pack with `[[resource]]`\n\
@@ -495,6 +502,25 @@ stores block light, sky light and a presence marker. The material stage gets `se
 stages get `AlbedoData`, `albedo_at` and `scene_albedo` at binding 12. Traced post and compute LabPBR maps use bindings
 82 and 83. Terrain is single sampled while this feature is enabled because 4 times MSAA is not guaranteed for `Rg32Uint`.
 
+## `[material] translucent_surface`
+
+`translucent_surface = true` gives the frontmost translucent terrain (water, stained glass, ice) a surface layer of its
+own, in a second target the size of the world with the layout of `scene_surface` (and `surface_material`'s packed one
+under that key). Each translucent fragment the material stage draws stores what `set_surface` set there, or the
+normal its face points along and 0, 0 where it set none, and its own depth, as solid terrain does. Where translucent
+terrain overlaps, the frontmost fragment is the one stored, whatever order it is drawn in; a fragment that `discard`s
+stores nothing and hides nothing. Post and compute stages get `scene_translucent_surface` at binding 84 and
+`fn translucent_surface_at(texel: vec2<i32>) -> SurfaceData`, which decodes it exactly as `surface_at` does.
+
+Its `present` is true where translucent terrain is the frontmost thing in `scene_depth`: anything drawn nearer after
+it, an entity or a particle, hides it, and `surface_at` is not `present` there either. The layer has no depth of its
+own: where it is `present`, `scene_depth` holds its depth, and with `post_opaque = true` `opaque_depth` holds what
+lies behind it. Improved Transparency does not run while a pack runs, so translucent terrain is always drawn the
+classic way and the layer holds its nearest fragment. A device without independent blending (wgpu's
+`INDEPENDENT_BLEND`: the colour target blends and the surface target does not) refuses a pack that sets the key.
+Without the key (the default) nothing changes: no new name, no world-sized texture, and the translucent terrain
+draws into the world's colour alone.
+
 ";
 
 /// The entity stage's notes, after its input: what it returns, and vanilla's own.
@@ -552,6 +578,36 @@ the light act on rgb only. `lightmap` holds no coloured light: where `colored_li
 adds it to the light colour, and the expression above leaves it out.
 
 ";
+
+/// `blocks = true`: the blocks around the camera.
+fn blocks() -> String {
+    use crate::stages::{BLOCK_GRID, BLOCK_GRID_BINDING, BLOCK_IDS_BINDING};
+    format!(
+        "### Blocks around the camera\n\n\
+         With `blocks = true` at the manifest root (it needs a `[[post]]` or `[[before_world]]` pass), the post, compute\n\
+         and `[[before_world]]` stages whose files name one of the names below get them all; the others, and a pack\n\
+         without the key, have none of them, and pay nothing for the grid. They read a grid of {BLOCK_GRID}³ blocks around the\n\
+         player's camera, one cell a block, moved in steps of 16 blocks so the camera stays near its middle. The game\n\
+         builds it off the render thread when the camera moves on to another step and, at most every 100 ms, when blocks\n\
+         change or chunks load, and uploads the 16-block slices that changed; the grid can lag a frame or two behind an\n\
+         edit.\n\n\
+         - `var block_ids: texture_3d<u32>` (binding {BLOCK_IDS_BINDING}): one `r32uint` texel a block; read it through\n  \
+         `block_at`.\n\
+         - `var<uniform> block_grid: vec4<f32>` (binding {BLOCK_GRID_BINDING}): xyz the grid's corner, camera-relative, in\n  \
+         blocks; w the side of a cell, 1, or 0 while the grid holds no blocks of the current world yet (after a world\n  \
+         change, until its first rebuild lands), when `block_at` reads air everywhere.\n\
+         - `struct GridBlock {{ material: u32, fluid: u32, fluid_level: u32, filled: bool }}`: the pack's `[[materials]]`\n  \
+         id of the block's model, as `RayHit.material` and `RayLight.material` report it (from one fixed model of the\n  \
+         state, its first face whose sprite has an id), 0 for none; the fluid in it, a waterlogged block's included\n  \
+         (`BLOCK_FLUID_NONE`, `BLOCK_FLUID_WATER`, `BLOCK_FLUID_LAVA`, `BLOCK_FLUID_OTHER` for a mod's); the fluid's\n  \
+         amount, 1 to 8 (8 a source or a falling column), 0 without one; and whether the block is anything but air.\n\
+         - `fn block_cell(position: vec3<f32>) -> vec3<i32>`: the cell holding a camera-relative point (it may lie\n  \
+         outside the grid).\n\
+         - `fn block_corner(cell: vec3<i32>) -> vec3<f32>`: a cell's camera-relative corner, its lowest x, y and z.\n\
+         - `fn block_at(cell: vec3<i32>) -> GridBlock`: the block in a cell; air (every field 0) outside the grid and in\n  \
+         chunks not loaded.\n\n"
+    )
+}
 
 /// The post stage's motion guide: `{binding}` stands for `MOTION_BINDING`.
 const MOTION_NOTES: &str = "\
@@ -738,6 +794,7 @@ pub fn markdown() -> String {
                     `scene_depth` still contain the scene after translucency.\n\n";
             out += &ray_tracing();
             out += &kept();
+            out += &blocks();
             out += &MOTION_NOTES.replace("{binding}", &MOTION_BINDING.to_string());
         }
     }
@@ -784,7 +841,7 @@ pub fn markdown() -> String {
          - The device: each pass binds the earlier `output`s beside the frame's textures, so a device's sampled textures a\n  \
          stage can refuse a chain the check passes (sixteen `output`s and the final pass take 23 where a device may give\n  \
          16); the game then refuses the pack with the device's error.\n\
-         - {} KiB per WGSL file, {} MiB per pack.\n\
+         - {} KiB per WGSL file, {} MiB per pack, besides {} MiB of `[[resource]]` files.\n\
          - Per stage: {MAX_EXPRESSIONS} naga expressions over all its functions, {MAX_TEXTURE_READS} texture reads (samples,\n  \
          gathers and loads, the prelude's included).\n\n\
          ## The check\n\n\
@@ -817,7 +874,8 @@ pub fn markdown() -> String {
          and choose its arguments before it (the origin, the direction, the layers, the distance) instead of writing it\n\
          in each branch.\n",
         MAX_WGSL >> 10,
-        MAX_TOTAL >> 20
+        MAX_TOTAL >> 20,
+        MAX_DATA >> 20
     );
     out
 }

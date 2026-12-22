@@ -136,8 +136,8 @@ pub(super) struct Browse {
     pub(super) sort_menu: bool,
     tags: HashMap<(SourceId, PackKind), Tags>,
     tags_asked: HashSet<(SourceId, PackKind)>,
-    /// Images on disk, by URL and size; `None` while they load or when they failed.
-    images: HashMap<(String, u32), Option<PathBuf>>,
+    /// Images on disk, by URL and size: ready, loading in the background, or unavailable.
+    images: HashMap<(String, u32), markdown::ImageState>,
     image_queue: Option<std::sync::mpsc::Sender<(String, u32)>>,
     /// Cached project details (for sidebar dependency preview & reopening).
     details_cache: HashMap<(SourceId, String), Result<Arc<Details>, String>>,
@@ -259,8 +259,14 @@ impl Launcher {
             }
             Loaded::Image(key, path) => {
                 // A refresh that failed (offline) keeps the cached image.
-                if path.is_some() || !matches!(b.images.get(&key), Some(Some(_))) {
-                    b.images.insert(key, path);
+                match path {
+                    Some(p) => {
+                        b.images.insert(key, markdown::ImageState::Ready(p));
+                    }
+                    None if !matches!(b.images.get(&key), Some(markdown::ImageState::Ready(_))) => {
+                        b.images.insert(key, markdown::ImageState::Unavailable);
+                    }
+                    None => {}
                 }
             }
             Loaded::Tags(key, Ok(tags)) => {
@@ -314,7 +320,10 @@ impl Launcher {
         let everything = self.mods.everything || self.mods.browse.filters.other_version();
         self.mods.browse.request += 1;
         let request = self.mods.browse.request;
+        let instance_home = self.mods.home();
         std::thread::spawn(move || {
+            let _game = (p.source == SourceId::Horizon)
+                .then(|| horizon_launcher::game_shader_api::for_home(&instance_home));
             let Some(source) = browser::source(p.source) else {
                 return;
             };
@@ -350,9 +359,10 @@ impl Launcher {
         self.mods.browse.open = Some(Opened::new(project, request));
     }
 
-    /// The image of `url` at `size` when it is on disk; else asks for it once. One cached longer
-    /// than `images::FRESH` is shown and asked for again, with its validators.
-    pub(super) fn mods_image(&mut self, url: &str, size: u32) -> Option<PathBuf> {
+    /// The image of `url` at `size`: ready on disk, loading in the background, or unavailable
+    /// (refused by host policy or failed). One cached longer than `images::FRESH` is shown and
+    /// asked for again, with its validators.
+    pub(super) fn mods_image_state(&mut self, url: &str, size: u32) -> markdown::ImageState {
         let key = (url.to_owned(), size);
         if let Some(state) = self.mods.browse.images.get(&key) {
             return state.clone();
@@ -360,18 +370,37 @@ impl Launcher {
         // The launcher's data folder, shared by every instance.
         let home = backend::data_dir();
         if let Some(p) = images::cached(&home, url, size) {
-            self.mods.browse.images.insert(key.clone(), Some(p.clone()));
+            self.mods
+                .browse
+                .images
+                .insert(key.clone(), markdown::ImageState::Ready(p.clone()));
             if images::stale(&home, url, size) {
                 let _ = self.mods_image_queue().send(key);
             }
-            return Some(p);
+            return markdown::ImageState::Ready(p);
         }
-        self.mods.browse.images.insert(key.clone(), None);
         if images::refuse(url).is_some() {
-            return None;
+            self.mods
+                .browse
+                .images
+                .insert(key, markdown::ImageState::Unavailable);
+            return markdown::ImageState::Unavailable;
         }
+        self.mods
+            .browse
+            .images
+            .insert(key.clone(), markdown::ImageState::Loading);
         let _ = self.mods_image_queue().send(key);
-        None
+        markdown::ImageState::Loading
+    }
+
+    /// The image of `url` at `size` when it is on disk; else asks for it once. One cached longer
+    /// than `images::FRESH` is shown and asked for again, with its validators.
+    pub(super) fn mods_image(&mut self, url: &str, size: u32) -> Option<PathBuf> {
+        match self.mods_image_state(url, size) {
+            markdown::ImageState::Ready(p) => Some(p),
+            markdown::ImageState::Loading | markdown::ImageState::Unavailable => None,
+        }
     }
 
     /// The image workers' queue, started the first time an image is asked for.
@@ -482,8 +511,6 @@ impl Launcher {
                 .px(px(14.))
                 // The button's bottom lip isn't part of its face: centre the text on the face.
                 .pb(px(theme::LIP))
-                .border_2()
-                .border_color(t.outline)
                 .bg(t.button)
                 .children(blocks::edges(t.button_bevel, t.lip, theme::LIP))
                 .cursor_pointer()
@@ -510,8 +537,6 @@ impl Launcher {
                 .left_0()
                 .w(px(220.))
                 .p(px(6.))
-                .border_2()
-                .border_color(t.outline)
                 .bg(t.surface)
                 .flex()
                 .flex_col()
@@ -958,7 +983,9 @@ impl Launcher {
             caps(if checking {
                 tr("Checking")
             } else {
-                tr(support.label())
+                self.mods
+                    .fit_label(&p)
+                    .unwrap_or_else(|| tr(support.label()))
             })
             .flex_none()
             .text_color(color),
@@ -1222,7 +1249,11 @@ impl Launcher {
             Tab::Description => match &details {
                 None => centered(tr("Loading…"), &t),
                 Some(Err(e)) => notice(e.clone(), &t),
-                Some(Ok(d)) => div().max_w(px(760.)).child(markdown::render(&d.body, &t)),
+                Some(Ok(d)) => div()
+                    .max_w(px(760.))
+                    .child(markdown::render(&d.body, &t, |url| {
+                        self.mods_image_state(url, images::GALLERY)
+                    })),
             },
             Tab::Gallery => match &details {
                 None => centered(tr("Loading…"), &t),
@@ -1235,7 +1266,7 @@ impl Launcher {
                 Some(Err(e)) => notice(e.clone(), &t),
                 Some(Ok(list)) => version_list.column(
                     &self.content_scroll.handle,
-                    list.len().min(50),
+                    list.len().min(browser::horizon::fit::VISIBLE_VERSIONS),
                     8.,
                     |_| false,
                     |i| {
@@ -1256,6 +1287,36 @@ impl Launcher {
                         if let Some(f) = file {
                             detail.push(format!("{} · {:.1} MB", f.name, f.size as f64 / 1e6));
                         }
+                        if let Some(report) = self.mods.about(&p).and_then(|a| a.report(v)) {
+                            detail.insert(0, report.target.clone());
+                            let title = format!("{} {}", p.title, v.number);
+                            let report = report.clone();
+                            let row = index_row(
+                                i + 1,
+                                v.number.clone(),
+                                Some(detail.join(" · ").into_any_element()),
+                                Some(
+                                    caps(report.verdict.label())
+                                        .text_color(t.muted)
+                                        .into_any_element(),
+                                ),
+                                &t,
+                            );
+                            return keyboard(div().id(("mods-release-fit", i)), &t)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.surface))
+                                .child(row)
+                                .on_click(move |_, window, cx| {
+                                    drop(window.prompt(
+                                        gpui::PromptLevel::Info,
+                                        &title,
+                                        Some(&report.details()),
+                                        &[tr("Close")],
+                                        cx,
+                                    ));
+                                })
+                                .into_any_element();
+                        }
                         index_row(
                             i + 1,
                             v.number.clone(),
@@ -1267,6 +1328,7 @@ impl Launcher {
                             }),
                             &t,
                         )
+                        .into_any_element()
                     },
                 ),
             },
@@ -1415,9 +1477,8 @@ impl Launcher {
                     .id(SharedString::from(format!("mods-shot-{i}")))
                     .flex_none()
                     .overflow_hidden()
-                    .border_2()
-                    .border_color(if i == shot { t.accent } else { t.outline })
                     .cursor_pointer()
+                    .when(i != shot, |d| d.opacity(0.5).hover(|s| s.opacity(0.8)))
                     .child(thumb)
                     .on_click(pick(i)),
             );
@@ -1462,89 +1523,4 @@ impl Opened {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filter_sections_match_each_browse_context() {
-        let registry = FilterSections {
-            tags: true,
-            ..FilterSections::default()
-        };
-        let external = FilterSections {
-            loader: true,
-            game_version: true,
-            environment: true,
-            ..FilterSections::default()
-        };
-        for everything in [false, true] {
-            let grouped = FilterSections {
-                group_categories: true,
-                ..FilterSections::default()
-            };
-            let resource_packs = FilterSections {
-                game_version: everything,
-                hide_modded: !everything,
-                ..grouped
-            };
-            let data_packs = FilterSections {
-                game_version: everything,
-                ..FilterSections::default()
-            };
-            let java_mods = FilterSections {
-                environment: true,
-                ..FilterSections::default()
-            };
-            for (kind, modrinth, java_instance) in [
-                (PackKind::Mod, &external, &java_mods),
-                (PackKind::Modpack, &external, &FilterSections::default()),
-                (PackKind::ResourcePack, &resource_packs, &grouped),
-                (PackKind::Shader, &grouped, &FilterSections::default()),
-                (PackKind::DataPack, &data_packs, &FilterSections::default()),
-            ] {
-                for (source, horizon, java_instance) in [
-                    (SourceId::Horizon, &registry, &registry),
-                    (SourceId::Modrinth, modrinth, java_instance),
-                    (SourceId::CurseForge, &external, java_instance),
-                ] {
-                    for (java, expected) in [(false, horizon), (true, java_instance)] {
-                        assert_eq!(
-                            &FilterSections::for_browse(source, kind, java, everything),
-                            expected,
-                            "{source:?} {kind:?}, Java={java}, Show everything={everything}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn reopening_the_same_project_rejects_the_old_versions_response() {
-        let project = Project {
-            source: SourceId::Modrinth,
-            id: "pack".into(),
-            slug: "pack".into(),
-            title: "Pack".into(),
-            summary: String::new(),
-            author: String::new(),
-            downloads: 0,
-            page: String::new(),
-            icon: None,
-            license: String::new(),
-            kind: PackKind::ResourcePack,
-            game_versions: Vec::new(),
-            loaders: Vec::new(),
-            built_for: None,
-            blocked: None,
-        };
-        let mut browse = Browse {
-            open: Some(Opened::new(project.clone(), 1)),
-            ..Browse::default()
-        };
-        browse.open = Some(Opened::new(project, 2));
-        browse.load_versions(2, Ok(Vec::new()));
-        browse.load_versions(1, Err("stale response".into()));
-        assert!(matches!(browse.open.unwrap().versions, Some(Ok(_))));
-    }
-}
+mod tests;

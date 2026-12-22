@@ -12,6 +12,36 @@ impl Drop for Scratch {
     }
 }
 
+fn render_assets(catalog: crate::models::StateModels) -> RenderAssets {
+    RenderAssets {
+        sprite_size: 1,
+        sprite_minimum_size: 1,
+        pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
+        texture_layers: 1,
+        model_catalog: catalog,
+        model_library: Err("unused synthetic item models".into()),
+        model_placements: vec![],
+        model_gallery: vec![],
+        animations: vec![],
+        sprite_layers: BTreeMap::new(),
+        missing_sprites: Default::default(),
+        emissive: vec![],
+        translucent_layers: vec![false],
+        sprite_mips: vec![],
+        pbr_normals: vec![],
+        pbr_specular: vec![],
+        pbr_size: 1,
+        connected: Default::default(),
+        fusion: Default::default(),
+        better_grass: None,
+        lightmaps: None,
+        mod_animations: Default::default(),
+        mod_pipelines: Default::default(),
+        generation: 1,
+    }
+}
+
 pub(crate) fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
     let path = std::env::temp_dir().join(format!(
         "terrain-source-{}-{}",
@@ -83,33 +113,7 @@ pub(crate) fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         &facts,
     )
     .unwrap();
-    let render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        oversized_pixels: Default::default(),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        missing_sprites: Default::default(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        lightmaps: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -160,7 +164,7 @@ pub(crate) fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
     let ao_info = lighting::AoInfo::build_table(&info);
     let state_flags = StateFlags::build_table(&info);
     let tables = MeshTables {
-        info,
+        info: info.into(),
         solid: vec![false; 3],
         full_faces: vec![0; 3],
         ao_info,
@@ -177,6 +181,7 @@ pub(crate) fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         mod_fluids: vec![],
         mod_tints: Default::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
     };
     let maps = path.join("assets/minecraft/textures/colormap");
     std::fs::create_dir_all(&maps).unwrap();
@@ -548,33 +553,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         &facts,
     )
     .unwrap();
-    let render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        oversized_pixels: Default::default(),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        missing_sprites: Default::default(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        lightmaps: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -631,7 +610,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
             Vec::new()
         },
         state_flags: StateFlags::build_table(&info),
-        info,
+        info: info.into(),
         visibility: FaceVisibility::empty(),
         water_still: 0,
         water_flow: 0,
@@ -644,6 +623,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         mod_fluids: vec![],
         mod_tints: Default::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
     };
     let base_info = vec![
         air,
@@ -920,33 +900,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         &facts,
     )
     .unwrap();
-    let mut render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        oversized_pixels: Default::default(),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        missing_sprites: Default::default(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        lightmaps: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let mut render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -1018,7 +972,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
             .collect(),
         ao_info: lighting::AoInfo::build_table(&info),
         state_flags: StateFlags::build_table(&info),
-        info,
+        info: info.into(),
         visibility: FaceVisibility::empty(),
         water_still: 0,
         water_flow: 0,
@@ -1031,6 +985,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         mod_fluids: vec![],
         mod_tints: Default::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
     };
 
     let mut chunk = Chunk::with_layout(0, 0, crate::chunk::ColumnLayout::new(0, 16).unwrap());
@@ -1225,33 +1180,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         &facts,
     )
     .unwrap();
-    let render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        oversized_pixels: Default::default(),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        missing_sprites: Default::default(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        lightmaps: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -1342,7 +1271,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
             .collect(),
         ao_info: lighting::AoInfo::build_table(&info),
         state_flags: StateFlags::build_table(&info),
-        info,
+        info: info.into(),
         visibility: FaceVisibility::empty(),
         water_still: 0,
         water_flow: 0,
@@ -1355,6 +1284,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         mod_fluids: vec![],
         mod_tints: Default::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
     };
 
     let layout = crate::chunk::ColumnLayout::new(0, 48).unwrap();

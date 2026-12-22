@@ -121,6 +121,15 @@ impl CheckedStage {
         (self.scene.as_ref()).is_some_and(|module| binds(module, RAY_LIGHTS_BINDING))
     }
 
+    /// Whether the stage reads the blocks around the camera: its pack has `blocks = true` and its
+    /// own files name them (`stages::BLOCK_NAMES`), so the renderer binds the grid in this pass's
+    /// layout (bindings 85 and 86) and keeps it for the pack.
+    pub fn reads_blocks(&self) -> bool {
+        binds(&self.module, crate::stages::BLOCK_IDS_BINDING)
+            || (self.scene.as_ref())
+                .is_some_and(|module| binds(module, crate::stages::BLOCK_IDS_BINDING))
+    }
+
     /// Whether the stage against the scene reads a terrain hit's look (`RAY_LOOK_FIELDS`), so the
     /// renderer binds the scene's looks for it (`RAY_LOOKS_BINDING`).
     pub fn traces_looks(&self) -> bool {
@@ -605,6 +614,34 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             Err(e) => problems.push(problem(&t.file, e)),
         }
     }
+    let mut manifest = m.clone();
+    // One copy of each file, however many resources name it: the files stay within
+    // `package::MAX_DATA` together.
+    let mut read: std::collections::BTreeMap<String, crate::kept::Data> = Default::default();
+    for r in &mut manifest.kept.resources {
+        let Some(file) = &r.file else { continue };
+        // `file` is a buffer's (`kept::resource`).
+        let crate::kept::Shape::Buffer {
+            bytes: declared, ..
+        } = r.shape
+        else {
+            continue;
+        };
+        let bytes = pack.source_bytes(file).unwrap_or_default();
+        if bytes.len() as u64 == declared {
+            let data = read
+                .entry(file.clone())
+                .or_insert_with(|| crate::kept::Data::new(bytes));
+            r.data = Some(data.clone());
+        } else {
+            let why = format!(
+                "{} bytes, but resource {:?} has buffer = {declared}",
+                bytes.len(),
+                r.name
+            );
+            problems.push(problem(file, why));
+        }
+    }
     if problems.is_empty() {
         Ok(Report {
             sky: pack.manifest.sky.clone(),
@@ -613,7 +650,7 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             reflection: m.reflection.clone(),
             shadow: m.shadow.clone(),
             material_fog: m.fog == crate::Fog::Engine,
-            manifest: m.clone(),
+            manifest,
         })
     } else {
         Err(problems)

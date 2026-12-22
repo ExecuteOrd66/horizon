@@ -73,16 +73,18 @@ impl Sections {
     pub fn sections_mut(&mut self) -> impl Iterator<Item = &mut resident::Visible> {
         self.visible.iter_mut().flatten()
     }
-    /// `Flat::prepare`'s marks: where the shadow camera's solid and translucent draws begin,
-    /// then each view's solid and translucent ones (`usize::MAX` for a view not asked for).
-    pub fn marks(&self, shadow: [u32; 2]) -> [usize; super::flat::MARKS] {
+    /// `Flat::prepare`'s marks: where the shadow camera's solid (opaque), cutout, and translucent
+    /// draws begin, then each view's solid and translucent ones (`usize::MAX` for a view not asked
+    /// for).
+    pub fn marks(&self, shadow: [u32; 3]) -> [usize; super::flat::MARKS] {
         let mut marks = [usize::MAX; super::flat::MARKS];
         marks[0] = shadow[0] as usize;
         marks[1] = shadow[1] as usize;
+        marks[2] = shadow[2] as usize;
         let views = self.views.views().len();
         for (k, [solid, translucent, _]) in self.draws[..views].iter().enumerate() {
-            marks[2 + 2 * k] = *solid as usize;
-            marks[3 + 2 * k] = *translucent as usize;
+            marks[3 + 2 * k] = *solid as usize;
+            marks[4 + 2 * k] = *translucent as usize;
         }
         marks
     }
@@ -94,6 +96,7 @@ impl Sections {
         resident: &resident::Resident<super::SectionGpu>,
         draws: &mut Vec<[u32; 5]>,
         pages: &mut Vec<(u32, Option<u32>)>,
+        index_quads: u32,
         mut instance: u32,
     ) {
         for (visible, at) in self.visible.iter().zip(&mut self.draws) {
@@ -109,10 +112,17 @@ impl Sections {
             let translucent = draws.len() as u32;
             for (i, v) in visible.iter().enumerate().rev() {
                 let s = resident.get(v.slot);
-                if let Some((index_page, index_start)) = s.sorted_indices {
+                if s.translucent > 0 {
                     let (page, first) = s.translucent_at;
+                    let (index_page, index_start) = match s.sorted_indices {
+                        Some((p, off)) => (p, off as u32),
+                        None if s.translucent <= index_quads => {
+                            (super::UNSORTED_TRANSLUCENT_INDEX, 0)
+                        }
+                        None => continue,
+                    };
                     let i = instance + i as u32;
-                    draws.push([s.translucent * 6, 1, index_start as u32, first as u32, i]);
+                    draws.push([s.translucent * 6, 1, index_start, first as u32, i]);
                     pages.push((page, Some(index_page)));
                 }
             }
