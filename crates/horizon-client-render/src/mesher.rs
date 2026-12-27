@@ -951,8 +951,9 @@ impl SectionMesh {
     /// Merges coplanar opaque unit-cube faces into maximal rectangles of area at least
     /// `min_area` (clamped to `>= 2`). Under narrow packing, each `RECT | GREEDY` quad
     /// spills to a 12-byte indirect pointer plus a 24-byte wide record (36 bytes), whereas
-    /// an unmerged cube face takes 12 bytes direct; `min_area = 4` guarantees every
-    /// committed merge strictly saves at least 12 bytes and 3 quads.
+    /// an unmerged cube face takes 12 bytes direct; `min_area = 4` keeps the unaligned
+    /// marginal record delta strictly positive (`4 * 12 - 36 = 12` bytes and 3 fewer quads),
+    /// subject to `narrow::narrow_with`'s 4-slot section alignment padding.
     fn greedy_merge_solid_with_min_area(&mut self, min_area: usize) {
         let min_area = min_area.max(2);
         let quads_len = self.solid.len() / 4;

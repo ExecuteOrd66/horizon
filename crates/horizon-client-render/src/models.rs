@@ -375,4 +375,71 @@ mod tests {
             ["lanef:block/a".to_owned(), "lanef:block/b".to_owned()]
         );
     }
+
+    #[test]
+    fn face_shade_respects_shade_flag_and_direction_override() {
+        use super::catalog::BakedFace;
+        use horizon_assets::{
+            bake::ModelQuad,
+            model::{Direction, Material},
+        };
+
+        let make_face =
+            |facing: Direction, shade: bool, shade_direction_override: Option<Direction>| {
+                BakedFace::new(
+                    ModelQuad {
+                        positions: [
+                            [0.0, 0.0, 0.0],
+                            [1.0, 0.0, 0.0],
+                            [1.0, 1.0, 0.0],
+                            [0.0, 1.0, 0.0],
+                        ],
+                        uv: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                        facing,
+                        cull: None,
+                        material: Material {
+                            sprite: "test:face".into(),
+                            force_translucent: false,
+                        },
+                        tint_index: -1,
+                        shade_direction_override,
+                        light_emission: 0,
+                        light: [0; 2],
+                        color: None,
+                        ambient_occlusion: None,
+                        render_type: None,
+                        shade,
+                    },
+                    0,
+                    true,
+                    false,
+                    None,
+                )
+            };
+
+        assert_eq!(
+            super::face_shade(&make_face(Direction::Down, true, None)),
+            0.5
+        );
+        assert_eq!(
+            super::face_shade(&make_face(Direction::Up, true, None)),
+            1.0
+        );
+        assert_eq!(
+            super::face_shade(&make_face(Direction::North, true, None)),
+            0.8
+        );
+        assert_eq!(
+            super::face_shade(&make_face(Direction::East, true, None)),
+            0.6
+        );
+        assert_eq!(
+            super::face_shade(&make_face(Direction::Down, true, Some(Direction::North))),
+            0.8
+        );
+        assert_eq!(
+            super::face_shade(&make_face(Direction::Down, false, Some(Direction::East))),
+            1.0
+        );
+    }
 }
