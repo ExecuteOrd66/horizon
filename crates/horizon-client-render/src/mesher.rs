@@ -748,12 +748,25 @@ impl GreedyEntry {
     };
 }
 
-/// A mesh worker's reusable buffers for `SectionMesh::greedy_merge_solid_with_min_area`.
+#[derive(Clone, Copy)]
+struct GreedyPair {
+    rep: u32,
+    partner: u32,
+    u_axis: u8,
+    w_axis: u8,
+    u: u8,
+    w: u8,
+    width: u8,
+    height: u8,
+}
+
+/// A mesh worker's reusable buffers for `SectionMesh::greedy_merge_solid_inner`.
 struct GreedyScratch {
     entries: Vec<GreedyEntry>,
     ordered: Vec<GreedyEntry>,
     keep: Vec<bool>,
     dims: Vec<[u8; 2]>,
+    pairs: Vec<GreedyPair>,
 }
 
 thread_local! {
@@ -763,6 +776,7 @@ thread_local! {
             ordered: Vec::new(),
             keep: Vec::new(),
             dims: Vec::new(),
+            pairs: Vec::new(),
         })
     };
 }
@@ -837,8 +851,7 @@ impl SectionMesh {
     pub fn sort_solid(&mut self) {
         self.solid_greedy.clear();
         if (self.merge || greedy_meshing()) && packed::packing() && packed::greedy_decodable() {
-            let min_area = if narrow::narrowing() { 4 } else { 2 };
-            self.greedy_merge_solid_with_min_area(min_area);
+            self.greedy_merge_solid_inner(narrow::narrowing());
         }
         let quads = self.solid.len() / 4;
         // Quads past the last block's have none; the sort needs one a quad.
@@ -945,19 +958,36 @@ impl SectionMesh {
     /// sides) are detected via stack bitsets and kept 1x1 so depth interpolation stays
     /// bit-identical and never z-fights.
     pub fn greedy_merge_solid(&mut self) {
-        self.greedy_merge_solid_with_min_area(2);
+        self.greedy_merge_solid_inner(false);
     }
 
-    /// Merges coplanar opaque unit-cube faces into maximal rectangles of area at least
-    /// `min_area` (clamped to `>= 2`). Under narrow packing, each `RECT | GREEDY` quad
-    /// spills to a 12-byte indirect pointer plus a 24-byte wide record (36 bytes), whereas
-    /// an unmerged cube face takes 12 bytes direct; `min_area = 4` keeps the unaligned
-    /// marginal record delta strictly positive (`4 * 12 - 36 = 12` bytes and 3 fewer quads),
-    /// subject to `narrow::narrow_with`'s 4-slot section alignment padding.
-    fn greedy_merge_solid_with_min_area(&mut self, min_area: usize) {
-        let min_area = min_area.max(2);
+    /// Merges coplanar opaque unit-cube faces into maximal rectangles within each
+    /// `(axis * 2 + dir, plane)` slice.
+    ///
+    /// When `narrow_mode` is `false`, every rectangle of area `>= 2` is merged (wide
+    /// 24-byte `packed` records always save `24 * (area - 1)` bytes).
+    ///
+    /// When `narrow_mode` is `true`, each `RECT | GREEDY` quad spills to a 12-byte
+    /// indirect pointer plus a 24-byte wide record (36 bytes), whereas an unmerged
+    /// cube face takes 12 bytes direct:
+    /// - `area >= 3` is always committed: `area == 3` is byte-neutral in narrow
+    ///   (`3 * 12 = 36` B, 2 fewer quads) and saves 48 B in wide fallback; `area >= 4`
+    ///   strictly shrinks both layouts (subject to `narrow::narrow_with`'s 4-slot
+    ///   section alignment padding).
+    /// - `area == 2` costs +12 B in narrow (`24 -> 36` B) but saves 24 B in wide
+    ///   (`48 -> 24` B). Candidate pairs are deferred in `GREEDY_SCRATCH.pairs`
+    ///   (retiring only the starting cell so adjacent `area >= 3` strips stay intact).
+    ///   Comparing narrow with pairs unmerged (`12 * (u_cube + 2 * n_pairs) + 36 *
+    ///   (u_noncube + merged_3plus) + P`) against wide with pairs merged (`24 *
+    ///   (u_cube + u_noncube + n_pairs + merged_3plus)`), the `24 * n_pairs` term
+    ///   cancels out: wide beats narrow whenever `u_cube <= u_noncube + merged_3plus
+    ///   + palette_margin`, in which case disjoint pairs are committed too.
+    fn greedy_merge_solid_inner(&mut self, narrow_mode: bool) {
+        // Approximate narrow palette + 4-slot section alignment overhead (~6 slots = 144 B = 12 cube faces).
+        const NARROW_PALETTE_MARGIN: usize = 12;
+
         let quads_len = self.solid.len() / 4;
-        if quads_len < min_area || !self.solid_sources.is_empty() {
+        if quads_len < 2 || !self.solid_sources.is_empty() {
             return;
         }
         let has_tints = !self.solid_tints.is_empty();
@@ -975,19 +1005,25 @@ impl SectionMesh {
                 ordered,
                 keep,
                 dims,
+                pairs,
             } = scratch;
             entries.clear();
+            pairs.clear();
 
             // Single pass over solid quads:
             // 1. Decode unit-grid coplanar geometry once and mark any (slice_id, cell)
             //    occupied by more than one coplanar unit quad (including non-opaque
             //    overlay faces such as biome-tinted grass block sides) so overlay pairs
             //    stay bit-identical 1x1 and never z-fight with a merged base.
-            // 2. Collect eligible opaque uniform-corner quads whose cell is not yet
+            // 2. When `narrow_mode` is set, count unit-cube faces whose color/tint can
+            //    pack as 12-byte direct narrow records so the final narrow-vs-wide check
+            //    distinguishes narrow sections from wide-fallback sections.
+            // 3. Collect eligible opaque uniform-corner quads whose cell is not yet
             //    overlapped; entries overlapped by a later quad are filtered out in the
             //    counting/bucketing step below.
             let mut seen_once = [[0u64; 4]; 102];
             let mut has_overlap = [[0u64; 4]; 102];
+            let mut cube_like_quads = 0usize;
             for (idx, q) in self.solid.as_chunks::<4>().0.iter().enumerate() {
                 let mut p = [[0u32; 3]; 4];
                 let mut ok = true;
@@ -1059,6 +1095,46 @@ impl SectionMesh {
                 } else {
                     continue;
                 };
+                let tint = if has_tints {
+                    let t = self.solid_tints[idx];
+                    if t == packed::UNKNOWN_TINT {
+                        t
+                    } else {
+                        t & packed::WHITE
+                    }
+                } else {
+                    packed::UNKNOWN_TINT
+                };
+                if narrow_mode {
+                    let a0 = q[0].color & 0xFF00_0000;
+                    if (q[1].color & 0xFF00_0000) == a0
+                        && (q[2].color & 0xFF00_0000) == a0
+                        && (q[3].color & 0xFF00_0000) == a0
+                    {
+                        let rgb0 = q[0].color & 0x00FF_FFFF;
+                        let r = rgb0 & 255;
+                        let g = (rgb0 >> 8) & 255;
+                        let b = (rgb0 >> 16) & 255;
+                        if tint == packed::WHITE {
+                            if r == g && r == b {
+                                cube_like_quads += 1;
+                            }
+                        } else if tint != packed::UNKNOWN_TINT {
+                            let tr = (tint >> 16) & 255;
+                            let tg = (tint >> 8) & 255;
+                            let tb = tint & 255;
+                            if (r == 0 || tr > 0)
+                                && (g == 0 || tg > 0)
+                                && (b == 0 || tb > 0)
+                                && (r * tg).abs_diff(g * tr) <= tr.max(tg)
+                                && (r * tb).abs_diff(b * tr) <= tr.max(tb)
+                            {
+                                cube_like_quads += 1;
+                            }
+                        }
+                    }
+                }
+
                 let plane = p[0][axis] as usize;
                 let slice_id = (axis * 2 + usize::from(dir)) * 17 + plane;
                 let cell = (lo_w as usize) * 16 + (lo_u as usize);
@@ -1123,16 +1199,6 @@ impl SectionMesh {
                     | (u8::from(swapped) << 2)
                     | (u8::from(c00[0] != 0) << 1)
                     | u8::from(c00[1] != 0);
-                let tint = if has_tints {
-                    let t = self.solid_tints[idx];
-                    if t == packed::UNKNOWN_TINT {
-                        t
-                    } else {
-                        t & packed::WHITE
-                    }
-                } else {
-                    packed::UNKNOWN_TINT
-                };
                 entries.push(GreedyEntry {
                     slice_id: slice_id as u8,
                     quad_idx: idx as u32,
@@ -1148,7 +1214,7 @@ impl SectionMesh {
                 });
             }
 
-            if entries.len() < min_area {
+            if entries.len() < 2 {
                 return;
             }
 
@@ -1166,7 +1232,7 @@ impl SectionMesh {
             let mut total = 0usize;
             for s in 0..102 {
                 let c = counts[s];
-                if c >= min_area {
+                if c >= 2 {
                     offsets[s] = total;
                     total += c;
                 }
@@ -1179,7 +1245,7 @@ impl SectionMesh {
             let mut write_pos = offsets;
             for &e in entries.iter() {
                 let s = usize::from(e.slice_id);
-                if counts[s] < min_area {
+                if counts[s] < 2 {
                     continue;
                 }
                 let cell = usize::from(e.w) * 16 + usize::from(e.u);
@@ -1190,10 +1256,13 @@ impl SectionMesh {
                 write_pos[s] += 1;
             }
 
+            let immediate_min = if narrow_mode { 3 } else { 2 };
             let mut any_merged = false;
+            let mut merged_3plus = 0usize;
+            let mut consumed_3plus = 0usize;
 
             for (slice_id, &count) in counts.iter().enumerate() {
-                if count < min_area {
+                if count < 2 {
                     continue;
                 }
                 let start = offsets[slice_id];
@@ -1234,7 +1303,8 @@ impl SectionMesh {
                             }
                             height += 1;
                         }
-                        if width * height >= min_area {
+                        let area = width * height;
+                        if area >= immediate_min {
                             if !any_merged {
                                 any_merged = true;
                                 keep.clear();
@@ -1242,6 +1312,8 @@ impl SectionMesh {
                                 dims.clear();
                                 dims.resize(quads_len, [1u8; 2]);
                             }
+                            merged_3plus += 1;
+                            consumed_3plus += area;
                             let rep_idx = rep as usize;
                             dims[rep_idx] = [width as u8, height as u8];
                             let u_end = (u + width) as f32;
@@ -1265,11 +1337,76 @@ impl SectionMesh {
                                     grid[c] = u32::MAX;
                                 }
                             }
-                        } else {
-                            // Only retire the starting cell so an adjacent cell (such as
-                            // (u + 1, w) or (u, w + 1)) can still start a strip meeting
-                            // `min_area`.
+                        } else if narrow_mode && area == 2 {
+                            // Defer 1x2 pairs and retire only the starting cell so an
+                            // adjacent cell can still start an `area >= 3` strip.
+                            let partner_cell = if width == 2 { cell + 1 } else { cell + 16 };
+                            pairs.push(GreedyPair {
+                                rep,
+                                partner: grid[partner_cell],
+                                u_axis: u_axis as u8,
+                                w_axis: w_axis as u8,
+                                u: u as u8,
+                                w: w as u8,
+                                width: width as u8,
+                                height: height as u8,
+                            });
                             grid[cell] = u32::MAX;
+                        } else {
+                            grid[cell] = u32::MAX;
+                        }
+                    }
+                }
+            }
+
+            if narrow_mode && !pairs.is_empty() {
+                let valid_pairs = if any_merged {
+                    pairs
+                        .iter()
+                        .filter(|p| {
+                            let r = p.rep as usize;
+                            let q = p.partner as usize;
+                            keep[r] && keep[q] && dims[r] == [1, 1] && dims[q] == [1, 1]
+                        })
+                        .count()
+                } else {
+                    pairs.len()
+                };
+                let non_cube = quads_len.saturating_sub(cube_like_quads);
+                let unmerged_cube = cube_like_quads
+                    .saturating_sub(consumed_3plus)
+                    .saturating_sub(valid_pairs * 2);
+                if valid_pairs > 0
+                    && unmerged_cube <= non_cube + merged_3plus + NARROW_PALETTE_MARGIN
+                {
+                    if !any_merged {
+                        any_merged = true;
+                        keep.clear();
+                        keep.resize(quads_len, true);
+                        dims.clear();
+                        dims.resize(quads_len, [1u8; 2]);
+                    }
+                    for p in pairs.iter() {
+                        let r = p.rep as usize;
+                        let q = p.partner as usize;
+                        if !keep[r] || !keep[q] || dims[r] != [1, 1] || dims[q] != [1, 1] {
+                            continue;
+                        }
+                        dims[r] = [p.width, p.height];
+                        keep[q] = false;
+                        let u_end = (usize::from(p.u) + usize::from(p.width)) as f32;
+                        let w_end = (usize::from(p.w) + usize::from(p.height)) as f32;
+                        let u_hi_orig = (usize::from(p.u) + 1) as f32;
+                        let w_hi_orig = (usize::from(p.w) + 1) as f32;
+                        let ua = usize::from(p.u_axis);
+                        let wa = usize::from(p.w_axis);
+                        for v in &mut self.solid[r * 4..r * 4 + 4] {
+                            if v.pos[ua] == u_hi_orig {
+                                v.pos[ua] = u_end;
+                            }
+                            if v.pos[wa] == w_hi_orig {
+                                v.pos[wa] = w_end;
+                            }
                         }
                     }
                 }
@@ -4916,8 +5053,8 @@ mod quarter_tests {
         };
 
         // 32 non-merging cube faces + 8 disconnected 1x2 pairs (48 quads).
-        // Under narrow packing, keeping the 1x2 pairs unmerged (min_area = 4) avoids
-        // spilling them to 36-byte indirect RECT|GREEDY records and uses fewer bytes.
+        // Under narrow packing, keeping the 1x2 pairs unmerged avoids spilling them to
+        // 36-byte indirect RECT|GREEDY records and uses fewer bytes.
         let mut pairs_unmerged = SectionMesh::default();
         add_checkerboard_background(&mut pairs_unmerged);
         for i in 0..8 {
@@ -4939,11 +5076,11 @@ mod quarter_tests {
             ..Default::default()
         };
 
-        pairs_unmerged.greedy_merge_solid_with_min_area(4);
+        pairs_unmerged.greedy_merge_solid_inner(true);
         assert_eq!(pairs_unmerged.solid.len() / 4, 48);
         assert!(pairs_unmerged.solid_greedy.is_empty());
 
-        pairs_eager.greedy_merge_solid_with_min_area(2);
+        pairs_eager.greedy_merge_solid_inner(false);
         assert_eq!(pairs_eager.solid.len() / 4, 40);
 
         let (unmerged_ok, unmerged_packed) = pack_narrow(&pairs_unmerged);
@@ -4951,13 +5088,13 @@ mod quarter_tests {
         assert!(unmerged_ok && eager_ok);
         assert!(
             unmerged_packed.len() < eager_packed.len(),
-            "expected min_area=4 ({} slots) < min_area=2 ({} slots)",
+            "expected narrow_mode=true ({} slots) < narrow_mode=false ({} slots)",
             unmerged_packed.len(),
             eager_packed.len(),
         );
 
         // 32 non-merging cube faces + 8 disconnected 2x2 patches (64 quads).
-        // With min_area = 4, every 2x2 patch merges into 1 RECT|GREEDY quad and
+        // Under narrow_mode = true, every 2x2 patch merges into 1 RECT|GREEDY quad and
         // strictly reduces both quad count and narrow packed size.
         let mut patches = SectionMesh::default();
         add_checkerboard_background(&mut patches);
@@ -4977,7 +5114,7 @@ mod quarter_tests {
             }
         }
         let (base_ok, base_packed) = pack_narrow(&patches);
-        patches.greedy_merge_solid_with_min_area(4);
+        patches.greedy_merge_solid_inner(true);
         assert_eq!(patches.solid.len() / 4, 40);
         assert_eq!(
             patches
@@ -5002,6 +5139,29 @@ mod quarter_tests {
             })
             .count();
         assert_eq!(greedy_records, 8);
+
+        // 16 disconnected 1x2 pairs with no unmerged cube faces (32 quads -> 16 merged):
+        // narrow would lose to wide even with pairs unmerged, so narrow_mode = true still
+        // commits the pairs instead of regressing to unmerged narrow + palette overhead.
+        let mut wide_pairs = SectionMesh::default();
+        for i in 0..16 {
+            let x = ((i % 4) * 3) as f32;
+            let z = ((i / 4) * 3) as f32;
+            wide_pairs
+                .solid
+                .extend_from_slice(&make_quad(x, 2.0, z, OPAQUE_LAYER | 2));
+            wide_pairs
+                .solid
+                .extend_from_slice(&make_quad(x + 1.0, 2.0, z, OPAQUE_LAYER | 2));
+            wide_pairs
+                .solid_tints
+                .extend_from_slice(&[packed::WHITE; 2]);
+        }
+        wide_pairs.greedy_merge_solid_inner(true);
+        assert_eq!(wide_pairs.solid.len() / 4, 16);
+        let (wide_narrow_ok, wide_packed) = pack_narrow(&wide_pairs);
+        assert!(!wide_narrow_ok);
+        assert_eq!(wide_packed.len(), 16);
     }
 
     #[test]
@@ -5068,9 +5228,10 @@ mod quarter_tests {
         }
 
         // For plane y = 1 (axis = 1), u = z and w = x.
-        // Cell (u=0, w=0) forms a 2x1 horizontal candidate with (u=1, w=0) that fails
-        // min_area = 4. Only (u=0, w=0) is retired, leaving (u=1, w=0) free to merge
-        // with (u=1, w=1..4) into a 1x4 vertical strip.
+        // Cell (u=0, w=0) forms a 2x1 horizontal candidate with (u=1, w=0) that is deferred
+        // under narrow_mode = true. Only (u=0, w=0) is retired, leaving (u=1, w=0) free to
+        // merge with (u=1, w=1..4) into a 1x4 vertical strip (which then invalidates the
+        // deferred pair).
         let mut strip = SectionMesh::default();
         for (x, z) in [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (2.0, 1.0), (3.0, 1.0)] {
             strip
@@ -5078,7 +5239,7 @@ mod quarter_tests {
                 .extend_from_slice(&make_quad(x, z, OPAQUE_LAYER | 1, 0xFFFF_FFFF));
             strip.solid_tints.push(packed::WHITE);
         }
-        strip.greedy_merge_solid_with_min_area(4);
+        strip.greedy_merge_solid_inner(true);
         assert_eq!(strip.solid.len() / 4, 2);
         assert_eq!(strip.solid_greedy, [[1, 1], [1, 4]]);
     }
