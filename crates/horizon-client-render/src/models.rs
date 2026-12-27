@@ -238,6 +238,9 @@ pub(crate) fn prepare_with_models(
     })
 }
 fn face_shade(face: &catalog::BakedFace) -> f32 {
+    if !face.quad.shade {
+        return 1.0;
+    }
     match face
         .quad
         .shade_direction_override
