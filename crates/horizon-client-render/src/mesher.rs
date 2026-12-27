@@ -709,6 +709,64 @@ impl Default for SectionMesh {
         }
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GreedyMergeKey {
+    layer: u16,
+    light: u16,
+    color: u32,
+    tint: u32,
+    uv_key: u8,
+}
+
+impl GreedyMergeKey {
+    const EMPTY: Self = Self {
+        layer: 0,
+        light: 0,
+        color: 0,
+        tint: 0,
+        uv_key: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct GreedyEntry {
+    slice_id: u8,
+    quad_idx: u32,
+    u: u8,
+    w: u8,
+    key: GreedyMergeKey,
+}
+
+impl GreedyEntry {
+    const EMPTY: Self = Self {
+        slice_id: 0,
+        quad_idx: 0,
+        u: 0,
+        w: 0,
+        key: GreedyMergeKey::EMPTY,
+    };
+}
+
+/// A mesh worker's reusable buffers for `SectionMesh::greedy_merge_solid_with_min_area`.
+struct GreedyScratch {
+    entries: Vec<GreedyEntry>,
+    ordered: Vec<GreedyEntry>,
+    keep: Vec<bool>,
+    dims: Vec<[u8; 2]>,
+}
+
+thread_local! {
+    static GREEDY_SCRATCH: std::cell::RefCell<GreedyScratch> = const {
+        std::cell::RefCell::new(GreedyScratch {
+            entries: Vec::new(),
+            ordered: Vec::new(),
+            keep: Vec::new(),
+            dims: Vec::new(),
+        })
+    };
+}
+
 impl SectionMesh {
     /// Record a sprite layer used by a quad. Opaque is a vertex-only flag and
     /// is removed here so the renderer can compare the actual atlas layer.
@@ -779,7 +837,8 @@ impl SectionMesh {
     pub fn sort_solid(&mut self) {
         self.solid_greedy.clear();
         if (self.merge || greedy_meshing()) && packed::packing() && packed::greedy_decodable() {
-            self.greedy_merge_solid();
+            let min_area = if narrow::narrowing() { 4 } else { 2 };
+            self.greedy_merge_solid_with_min_area(min_area);
         }
         let quads = self.solid.len() / 4;
         // Quads past the last block's have none; the sort needs one a quad.
@@ -886,8 +945,18 @@ impl SectionMesh {
     /// sides) are detected via stack bitsets and kept 1x1 so depth interpolation stays
     /// bit-identical and never z-fights.
     pub fn greedy_merge_solid(&mut self) {
+        self.greedy_merge_solid_with_min_area(2);
+    }
+
+    /// Merges coplanar opaque unit-cube faces into maximal rectangles of area at least
+    /// `min_area` (clamped to `>= 2`). Under narrow packing, each `RECT | GREEDY` quad
+    /// spills to a 12-byte indirect pointer plus a 24-byte wide record (36 bytes), whereas
+    /// an unmerged cube face takes 12 bytes direct; `min_area = 4` guarantees every
+    /// committed merge strictly saves at least 12 bytes and 3 quads.
+    fn greedy_merge_solid_with_min_area(&mut self, min_area: usize) {
+        let min_area = min_area.max(2);
         let quads_len = self.solid.len() / 4;
-        if quads_len <= 1 || !self.solid_sources.is_empty() {
+        if quads_len < min_area || !self.solid_sources.is_empty() {
             return;
         }
         let has_tints = !self.solid_tints.is_empty();
@@ -899,302 +968,244 @@ impl SectionMesh {
             self.solid_looks.resize(quads_len, QuadLook::default());
         }
 
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        struct MergeKey {
-            layer: u16,
-            light: u16,
-            color: u32,
-            tint: u32,
-            uv_key: u8,
-        }
+        GREEDY_SCRATCH.with_borrow_mut(|scratch| {
+            let GreedyScratch {
+                entries,
+                ordered,
+                keep,
+                dims,
+            } = scratch;
+            entries.clear();
 
-        // Mark any (slice_id, u, w) cell occupied by more than one coplanar unit quad
-        // (including non-opaque overlay faces such as biome-tinted grass block sides)
-        // so overlay pairs stay bit-identical 1x1 and never z-fight with a merged base.
-        let mut seen_once = [[0u64; 4]; 102];
-        let mut has_overlap = [[0u64; 4]; 102];
-        let quads = self.solid.as_chunks::<4>().0;
-        for q in quads {
-            let mut p = [[0u32; 3]; 4];
-            let mut ok = true;
-            for (dst, v) in p.iter_mut().zip(q) {
-                for (c, &x) in dst.iter_mut().zip(&v.pos) {
-                    if !(0.0..=16.0).contains(&x) {
-                        ok = false;
+            // Single pass over solid quads:
+            // 1. Decode unit-grid coplanar geometry once and mark any (slice_id, cell)
+            //    occupied by more than one coplanar unit quad (including non-opaque
+            //    overlay faces such as biome-tinted grass block sides) so overlay pairs
+            //    stay bit-identical 1x1 and never z-fight with a merged base.
+            // 2. Collect eligible opaque uniform-corner quads whose cell is not yet
+            //    overlapped; entries overlapped by a later quad are filtered out in the
+            //    counting/bucketing step below.
+            let mut seen_once = [[0u64; 4]; 102];
+            let mut has_overlap = [[0u64; 4]; 102];
+            for (idx, q) in self.solid.as_chunks::<4>().0.iter().enumerate() {
+                let mut p = [[0u32; 3]; 4];
+                let mut ok = true;
+                for (dst, v) in p.iter_mut().zip(q) {
+                    for (c, &x) in dst.iter_mut().zip(&v.pos) {
+                        if !(0.0..=16.0).contains(&x) {
+                            ok = false;
+                            break;
+                        }
+                        let n = x as u32;
+                        if x.to_bits() != (n as f32).to_bits() {
+                            ok = false;
+                            break;
+                        }
+                        *c = n;
+                    }
+                    if !ok {
                         break;
                     }
-                    let n = x as u32;
-                    if x.to_bits() != (n as f32).to_bits() {
-                        ok = false;
-                        break;
-                    }
-                    *c = n;
                 }
                 if !ok {
-                    break;
+                    continue;
                 }
-            }
-            if !ok {
-                continue;
-            }
-            let axis = if p[1][0] == p[0][0] && p[2][0] == p[0][0] && p[3][0] == p[0][0] {
-                0usize
-            } else if p[1][1] == p[0][1] && p[2][1] == p[0][1] && p[3][1] == p[0][1] {
-                1usize
-            } else if p[1][2] == p[0][2] && p[2][2] == p[0][2] && p[3][2] == p[0][2] {
-                2usize
-            } else {
-                continue;
-            };
-            let (u_axis, w_axis) = ((axis + 1) % 3, (axis + 2) % 3);
-            let lo_u = p[0][u_axis]
-                .min(p[1][u_axis])
-                .min(p[2][u_axis])
-                .min(p[3][u_axis]);
-            let lo_w = p[0][w_axis]
-                .min(p[1][w_axis])
-                .min(p[2][w_axis])
-                .min(p[3][w_axis]);
-            if lo_u > 15 || lo_w > 15 {
-                continue;
-            }
-            let mut steps = [0u32; 4];
-            for (c, step) in steps.iter_mut().enumerate() {
-                let du = p[c][u_axis] - lo_u;
-                let dw = p[c][w_axis] - lo_w;
-                if (du | dw) > 1 {
-                    ok = false;
-                    break;
-                }
-                *step = (dw << 1) | (du ^ dw);
-            }
-            if !ok {
-                continue;
-            }
-            let start = steps[0];
-            let dir = if steps[1] == ((start + 1) & 3)
-                && steps[2] == ((start + 2) & 3)
-                && steps[3] == ((start + 3) & 3)
-            {
-                0usize
-            } else if steps[1] == ((start + 3) & 3)
-                && steps[2] == ((start + 2) & 3)
-                && steps[3] == ((start + 1) & 3)
-            {
-                1usize
-            } else {
-                continue;
-            };
-            let plane = p[0][axis] as usize;
-            let slice_id = (axis * 2 + dir) * 17 + plane;
-            let cell = (lo_w as usize) * 16 + (lo_u as usize);
-            let word = cell >> 6;
-            let bit = 1u64 << (cell & 63);
-            if (seen_once[slice_id][word] & bit) != 0 {
-                has_overlap[slice_id][word] |= bit;
-            } else {
-                seen_once[slice_id][word] |= bit;
-            }
-        }
-
-        // Group eligible 1x1 unit-grid opaque faces by (dir6 * 17 + plane) in 0..102.
-        let mut entries: Vec<(u8, u32, u8, u8, MergeKey)> = Vec::new();
-        for (idx, q) in quads.iter().enumerate() {
-            let layer = q[0].layer;
-            if (layer & OPAQUE_LAYER) == 0 {
-                continue;
-            }
-            let light = q[0].light;
-            let color = q[0].color;
-            if q[1].layer != layer
-                || q[2].layer != layer
-                || q[3].layer != layer
-                || q[1].light != light
-                || q[2].light != light
-                || q[3].light != light
-                || q[1].color != color
-                || q[2].color != color
-                || q[3].color != color
-            {
-                continue;
-            }
-            let mut p = [[0u32; 3]; 4];
-            let mut ok = true;
-            for (dst, v) in p.iter_mut().zip(q) {
-                for (c, &x) in dst.iter_mut().zip(&v.pos) {
-                    if !(0.0..=16.0).contains(&x) {
-                        ok = false;
-                        break;
-                    }
-                    let n = x as u32;
-                    if x.to_bits() != (n as f32).to_bits() {
-                        ok = false;
-                        break;
-                    }
-                    *c = n;
-                }
-                if !ok {
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            let axis = if p[1][0] == p[0][0] && p[2][0] == p[0][0] && p[3][0] == p[0][0] {
-                0usize
-            } else if p[1][1] == p[0][1] && p[2][1] == p[0][1] && p[3][1] == p[0][1] {
-                1usize
-            } else if p[1][2] == p[0][2] && p[2][2] == p[0][2] && p[3][2] == p[0][2] {
-                2usize
-            } else {
-                continue;
-            };
-            let (u_axis, w_axis) = ((axis + 1) % 3, (axis + 2) % 3);
-            let lo_u = p[0][u_axis]
-                .min(p[1][u_axis])
-                .min(p[2][u_axis])
-                .min(p[3][u_axis]);
-            let lo_w = p[0][w_axis]
-                .min(p[1][w_axis])
-                .min(p[2][w_axis])
-                .min(p[3][w_axis]);
-            if lo_u > 15 || lo_w > 15 {
-                continue;
-            }
-            let mut steps = [0u32; 4];
-            let mut uv_00 = None;
-            let mut uv_10 = None;
-            let mut uv_01 = None;
-            let mut uv_11 = None;
-            for (c, step) in steps.iter_mut().enumerate() {
-                let du = p[c][u_axis] - lo_u;
-                let dw = p[c][w_axis] - lo_w;
-                if (du | dw) > 1 {
-                    ok = false;
-                    break;
-                }
-                *step = (dw << 1) | (du ^ dw);
-                let u_val = q[c].uv[0];
-                let v_val = q[c].uv[1];
-                if (u_val != 0 && u_val != 32768) || (v_val != 0 && v_val != 32768) {
-                    ok = false;
-                    break;
-                }
-                let slot = match (du, dw) {
-                    (0, 0) => &mut uv_00,
-                    (1, 0) => &mut uv_10,
-                    (0, 1) => &mut uv_01,
-                    _ => &mut uv_11,
-                };
-                if slot.replace([u_val, v_val]).is_some() {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            let (Some(c00), Some(c10), Some(c01), Some(c11)) = (uv_00, uv_10, uv_01, uv_11) else {
-                continue;
-            };
-            let unswapped = c00[0] == c01[0]
-                && c10[0] == c11[0]
-                && c00[0] != c10[0]
-                && c00[1] == c10[1]
-                && c01[1] == c11[1]
-                && c00[1] != c01[1];
-            let swapped = c00[0] == c10[0]
-                && c01[0] == c11[0]
-                && c00[0] != c01[0]
-                && c00[1] == c01[1]
-                && c10[1] == c11[1]
-                && c00[1] != c10[1];
-            if !unswapped && !swapped {
-                continue;
-            }
-            let start = steps[0];
-            let dir = if steps[1] == ((start + 1) & 3)
-                && steps[2] == ((start + 2) & 3)
-                && steps[3] == ((start + 3) & 3)
-            {
-                0u8
-            } else if steps[1] == ((start + 3) & 3)
-                && steps[2] == ((start + 2) & 3)
-                && steps[3] == ((start + 1) & 3)
-            {
-                1u8
-            } else {
-                continue;
-            };
-            let plane = p[0][axis] as u8;
-            let slice_id = ((axis * 2 + usize::from(dir)) * 17 + usize::from(plane)) as u8;
-            let cell = (lo_w as usize) * 16 + (lo_u as usize);
-            if (has_overlap[usize::from(slice_id)][cell >> 6] & (1u64 << (cell & 63))) != 0 {
-                continue;
-            }
-            let uv_key = ((start as u8) << 4)
-                | (dir << 3)
-                | (u8::from(swapped) << 2)
-                | (u8::from(c00[0] != 0) << 1)
-                | u8::from(c00[1] != 0);
-            let tint = if has_tints {
-                let t = self.solid_tints[idx];
-                if t == packed::UNKNOWN_TINT {
-                    t
+                let axis = if p[1][0] == p[0][0] && p[2][0] == p[0][0] && p[3][0] == p[0][0] {
+                    0usize
+                } else if p[1][1] == p[0][1] && p[2][1] == p[0][1] && p[3][1] == p[0][1] {
+                    1usize
+                } else if p[1][2] == p[0][2] && p[2][2] == p[0][2] && p[3][2] == p[0][2] {
+                    2usize
                 } else {
-                    t & packed::WHITE
+                    continue;
+                };
+                let (u_axis, w_axis) = ((axis + 1) % 3, (axis + 2) % 3);
+                let lo_u = p[0][u_axis]
+                    .min(p[1][u_axis])
+                    .min(p[2][u_axis])
+                    .min(p[3][u_axis]);
+                let lo_w = p[0][w_axis]
+                    .min(p[1][w_axis])
+                    .min(p[2][w_axis])
+                    .min(p[3][w_axis]);
+                if lo_u > 15 || lo_w > 15 {
+                    continue;
                 }
-            } else {
-                packed::UNKNOWN_TINT
-            };
-            entries.push((
-                slice_id,
-                idx as u32,
-                lo_u as u8,
-                lo_w as u8,
-                MergeKey {
-                    layer,
-                    light,
-                    color,
-                    tint,
-                    uv_key,
-                },
-            ));
-        }
+                let mut steps = [0u32; 4];
+                for (c, step) in steps.iter_mut().enumerate() {
+                    let du = p[c][u_axis] - lo_u;
+                    let dw = p[c][w_axis] - lo_w;
+                    if (du | dw) > 1 {
+                        ok = false;
+                        break;
+                    }
+                    *step = (dw << 1) | (du ^ dw);
+                }
+                if !ok {
+                    continue;
+                }
+                let start = steps[0];
+                let dir = if steps[1] == ((start + 1) & 3)
+                    && steps[2] == ((start + 2) & 3)
+                    && steps[3] == ((start + 3) & 3)
+                {
+                    0u8
+                } else if steps[1] == ((start + 3) & 3)
+                    && steps[2] == ((start + 2) & 3)
+                    && steps[3] == ((start + 1) & 3)
+                {
+                    1u8
+                } else {
+                    continue;
+                };
+                let plane = p[0][axis] as usize;
+                let slice_id = (axis * 2 + usize::from(dir)) * 17 + plane;
+                let cell = (lo_w as usize) * 16 + (lo_u as usize);
+                let word = cell >> 6;
+                let bit = 1u64 << (cell & 63);
+                if (seen_once[slice_id][word] & bit) != 0 {
+                    has_overlap[slice_id][word] |= bit;
+                    continue;
+                }
+                seen_once[slice_id][word] |= bit;
 
-        if entries.len() <= 1 {
-            return;
-        }
-        entries.sort_unstable_by_key(|e| e.0);
-
-        let mut keep = vec![true; quads_len];
-        let mut dims = vec![[1u8; 2]; quads_len];
-        let mut any_merged = false;
-
-        let mut i = 0;
-        while i < entries.len() {
-            let slice_id = entries[i].0;
-            let mut end = i + 1;
-            while end < entries.len() && entries[end].0 == slice_id {
-                end += 1;
+                let layer = q[0].layer;
+                if (layer & OPAQUE_LAYER) == 0 {
+                    continue;
+                }
+                let light = q[0].light;
+                let color = q[0].color;
+                if q[1].layer != layer
+                    || q[2].layer != layer
+                    || q[3].layer != layer
+                    || q[1].light != light
+                    || q[2].light != light
+                    || q[3].light != light
+                    || q[1].color != color
+                    || q[2].color != color
+                    || q[3].color != color
+                {
+                    continue;
+                }
+                // `steps` is a cyclic permutation of 0..4: 0=(0,0), 1=(1,0), 2=(1,1), 3=(0,1).
+                let mut corner_uv = [[0u16; 2]; 4];
+                for c in 0..4 {
+                    let u_val = q[c].uv[0];
+                    let v_val = q[c].uv[1];
+                    if (u_val != 0 && u_val != 32768) || (v_val != 0 && v_val != 32768) {
+                        ok = false;
+                        break;
+                    }
+                    corner_uv[steps[c] as usize] = [u_val, v_val];
+                }
+                if !ok {
+                    continue;
+                }
+                let [c00, c10, c11, c01] = corner_uv;
+                let unswapped = c00[0] == c01[0]
+                    && c10[0] == c11[0]
+                    && c00[0] != c10[0]
+                    && c00[1] == c10[1]
+                    && c01[1] == c11[1]
+                    && c00[1] != c01[1];
+                let swapped = c00[0] == c10[0]
+                    && c01[0] == c11[0]
+                    && c00[0] != c01[0]
+                    && c00[1] == c01[1]
+                    && c10[1] == c11[1]
+                    && c00[1] != c10[1];
+                if !unswapped && !swapped {
+                    continue;
+                }
+                let uv_key = ((start as u8) << 4)
+                    | (dir << 3)
+                    | (u8::from(swapped) << 2)
+                    | (u8::from(c00[0] != 0) << 1)
+                    | u8::from(c00[1] != 0);
+                let tint = if has_tints {
+                    let t = self.solid_tints[idx];
+                    if t == packed::UNKNOWN_TINT {
+                        t
+                    } else {
+                        t & packed::WHITE
+                    }
+                } else {
+                    packed::UNKNOWN_TINT
+                };
+                entries.push(GreedyEntry {
+                    slice_id: slice_id as u8,
+                    quad_idx: idx as u32,
+                    u: lo_u as u8,
+                    w: lo_w as u8,
+                    key: GreedyMergeKey {
+                        layer,
+                        light,
+                        color,
+                        tint,
+                        uv_key,
+                    },
+                });
             }
-            if end - i > 1 {
-                let dir6 = usize::from(slice_id) / 17;
+
+            if entries.len() < min_area {
+                return;
+            }
+
+            // O(n) 102-bucket counting scatter over slice_id in 0..102, dropping any
+            // entry whose cell became overlapped by a later coplanar quad.
+            let mut counts = [0usize; 102];
+            for e in entries.iter() {
+                let s = usize::from(e.slice_id);
+                let cell = usize::from(e.w) * 16 + usize::from(e.u);
+                if (has_overlap[s][cell >> 6] & (1u64 << (cell & 63))) == 0 {
+                    counts[s] += 1;
+                }
+            }
+            let mut offsets = [0usize; 102];
+            let mut total = 0usize;
+            for s in 0..102 {
+                let c = counts[s];
+                if c >= min_area {
+                    offsets[s] = total;
+                    total += c;
+                }
+            }
+            if total == 0 {
+                return;
+            }
+            ordered.clear();
+            ordered.resize(total, GreedyEntry::EMPTY);
+            let mut write_pos = offsets;
+            for &e in entries.iter() {
+                let s = usize::from(e.slice_id);
+                if counts[s] < min_area {
+                    continue;
+                }
+                let cell = usize::from(e.w) * 16 + usize::from(e.u);
+                if (has_overlap[s][cell >> 6] & (1u64 << (cell & 63))) != 0 {
+                    continue;
+                }
+                ordered[write_pos[s]] = e;
+                write_pos[s] += 1;
+            }
+
+            let mut any_merged = false;
+
+            for (slice_id, &count) in counts.iter().enumerate() {
+                if count < min_area {
+                    continue;
+                }
+                let start = offsets[slice_id];
+                let bucket = &ordered[start..start + count];
+                let dir6 = slice_id / 17;
                 let axis = dir6 / 2;
                 let (u_axis, w_axis) = ((axis + 1) % 3, (axis + 2) % 3);
                 let mut grid = [u32::MAX; 256];
-                for &(.., q_idx, u, w, _) in &entries[i..end] {
-                    grid[usize::from(w) * 16 + usize::from(u)] = q_idx;
-                }
-                let mut keys = [MergeKey {
-                    layer: 0,
-                    light: 0,
-                    color: 0,
-                    tint: 0,
-                    uv_key: 0,
-                }; 256];
-                for &(.., u, w, key) in &entries[i..end] {
-                    keys[usize::from(w) * 16 + usize::from(u)] = key;
+                let mut keys = [GreedyMergeKey::EMPTY; 256];
+                for e in bucket {
+                    let cell = usize::from(e.w) * 16 + usize::from(e.u);
+                    grid[cell] = e.quad_idx;
+                    keys[cell] = e.key;
                 }
                 for w in 0..16usize {
                     for u in 0..16usize {
@@ -1222,8 +1233,14 @@ impl SectionMesh {
                             }
                             height += 1;
                         }
-                        if width > 1 || height > 1 {
-                            any_merged = true;
+                        if width * height >= min_area {
+                            if !any_merged {
+                                any_merged = true;
+                                keep.clear();
+                                keep.resize(quads_len, true);
+                                dims.clear();
+                                dims.resize(quads_len, [1u8; 2]);
+                            }
                             let rep_idx = rep as usize;
                             dims[rep_idx] = [width as u8, height as u8];
                             let u_end = (u + width) as f32;
@@ -1248,44 +1265,46 @@ impl SectionMesh {
                                 }
                             }
                         } else {
+                            // Only retire the starting cell so an adjacent cell (such as
+                            // (u + 1, w) or (u, w + 1)) can still start a strip meeting
+                            // `min_area`.
                             grid[cell] = u32::MAX;
                         }
                     }
                 }
             }
-            i = end;
-        }
 
-        if !any_merged {
-            return;
-        }
+            if !any_merged {
+                return;
+            }
 
-        let mut write = 0usize;
-        for read in 0..quads_len {
-            if !keep[read] {
-                continue;
-            }
-            if write != read {
-                self.solid.copy_within(read * 4..read * 4 + 4, write * 4);
-                if has_tints {
-                    self.solid_tints[write] = self.solid_tints[read];
+            let mut write = 0usize;
+            for read in 0..quads_len {
+                if !keep[read] {
+                    continue;
                 }
-                if has_looks {
-                    self.solid_looks[write] = self.solid_looks[read];
+                if write != read {
+                    self.solid.copy_within(read * 4..read * 4 + 4, write * 4);
+                    if has_tints {
+                        self.solid_tints[write] = self.solid_tints[read];
+                    }
+                    if has_looks {
+                        self.solid_looks[write] = self.solid_looks[read];
+                    }
                 }
+                dims[write] = dims[read];
+                write += 1;
             }
-            dims[write] = dims[read];
-            write += 1;
-        }
-        self.solid.truncate(write * 4);
-        if has_tints {
-            self.solid_tints.truncate(write);
-        }
-        if has_looks {
-            self.solid_looks.truncate(write);
-        }
-        dims.truncate(write);
-        self.solid_greedy = dims;
+            self.solid.truncate(write * 4);
+            if has_tints {
+                self.solid_tints.truncate(write);
+            }
+            if has_looks {
+                self.solid_looks.truncate(write);
+            }
+            self.solid_greedy.clear();
+            self.solid_greedy.extend_from_slice(&dims[..write]);
+        });
     }
 
     /// Every face emitted since `start` belongs to this block, including multipart,
@@ -4831,5 +4850,235 @@ mod quarter_tests {
         // Cells (1, 0) and (2, 0) merge into 1 quad; (0, 0) base + overlay stay 2 separate 1x1 quads.
         assert_eq!(overlay.solid.len(), 3 * 4);
         assert_eq!(overlay.solid_greedy, [[1, 1], [1, 1], [1, 2]]);
+    }
+
+    #[test]
+    fn greedy_merge_min_area_prevents_narrow_vram_regression_and_merges_2x2() {
+        let make_quad = |x: f32, y: f32, z: f32, layer: u16| {
+            [
+                TerrainVertex {
+                    pos: [x, y, z],
+                    uv: [0, 0],
+                    layer,
+                    light: 0xF000,
+                    color: 0xFFFF_FFFF,
+                },
+                TerrainVertex {
+                    pos: [x + 1.0, y, z],
+                    uv: [32768, 0],
+                    layer,
+                    light: 0xF000,
+                    color: 0xFFFF_FFFF,
+                },
+                TerrainVertex {
+                    pos: [x + 1.0, y, z + 1.0],
+                    uv: [32768, 32768],
+                    layer,
+                    light: 0xF000,
+                    color: 0xFFFF_FFFF,
+                },
+                TerrainVertex {
+                    pos: [x, y, z + 1.0],
+                    uv: [0, 32768],
+                    layer,
+                    light: 0xF000,
+                    color: 0xFFFF_FFFF,
+                },
+            ]
+        };
+        let add_checkerboard_background = |mesh: &mut SectionMesh| {
+            for x in 0..8 {
+                for z in 0..8 {
+                    if (x + z) % 2 == 0 {
+                        mesh.solid.extend_from_slice(&make_quad(
+                            x as f32,
+                            1.0,
+                            z as f32,
+                            OPAQUE_LAYER | 1,
+                        ));
+                        mesh.solid_tints.push(packed::WHITE);
+                    }
+                }
+            }
+        };
+        let pack_narrow = |mesh: &SectionMesh| {
+            let mut layout = Vec::new();
+            packed::layout_into_with_greedy(
+                &mesh.solid,
+                &mesh.solid_tints,
+                &mesh.solid_greedy,
+                &mut layout,
+            );
+            let quads = mesh.solid.len() / 4;
+            let ok = narrow::narrow(&mut layout, quads, &[]);
+            (ok, layout)
+        };
+
+        // 32 non-merging cube faces + 8 disconnected 1x2 pairs (48 quads).
+        // Under narrow packing, keeping the 1x2 pairs unmerged (min_area = 4) avoids
+        // spilling them to 36-byte indirect RECT|GREEDY records and uses fewer bytes.
+        let mut pairs_unmerged = SectionMesh::default();
+        add_checkerboard_background(&mut pairs_unmerged);
+        for i in 0..8 {
+            let x = ((i % 4) * 3) as f32;
+            let z = ((i / 4) * 3) as f32;
+            pairs_unmerged
+                .solid
+                .extend_from_slice(&make_quad(x, 2.0, z, OPAQUE_LAYER | 2));
+            pairs_unmerged
+                .solid
+                .extend_from_slice(&make_quad(x + 1.0, 2.0, z, OPAQUE_LAYER | 2));
+            pairs_unmerged
+                .solid_tints
+                .extend_from_slice(&[packed::WHITE; 2]);
+        }
+        let mut pairs_eager = SectionMesh {
+            solid: pairs_unmerged.solid.clone(),
+            solid_tints: pairs_unmerged.solid_tints.clone(),
+            ..Default::default()
+        };
+
+        pairs_unmerged.greedy_merge_solid_with_min_area(4);
+        assert_eq!(pairs_unmerged.solid.len() / 4, 48);
+        assert!(pairs_unmerged.solid_greedy.is_empty());
+
+        pairs_eager.greedy_merge_solid_with_min_area(2);
+        assert_eq!(pairs_eager.solid.len() / 4, 40);
+
+        let (unmerged_ok, unmerged_packed) = pack_narrow(&pairs_unmerged);
+        let (eager_ok, eager_packed) = pack_narrow(&pairs_eager);
+        assert!(unmerged_ok && eager_ok);
+        assert!(
+            unmerged_packed.len() < eager_packed.len(),
+            "expected min_area=4 ({} slots) < min_area=2 ({} slots)",
+            unmerged_packed.len(),
+            eager_packed.len(),
+        );
+
+        // 32 non-merging cube faces + 8 disconnected 2x2 patches (64 quads).
+        // With min_area = 4, every 2x2 patch merges into 1 RECT|GREEDY quad and
+        // strictly reduces both quad count and narrow packed size.
+        let mut patches = SectionMesh::default();
+        add_checkerboard_background(&mut patches);
+        for i in 0..8 {
+            let x0 = ((i % 4) * 3) as f32;
+            let z0 = ((i / 4) * 3) as f32;
+            for dx in 0..2 {
+                for dz in 0..2 {
+                    patches.solid.extend_from_slice(&make_quad(
+                        x0 + dx as f32,
+                        2.0,
+                        z0 + dz as f32,
+                        OPAQUE_LAYER | 2,
+                    ));
+                    patches.solid_tints.push(packed::WHITE);
+                }
+            }
+        }
+        let (base_ok, base_packed) = pack_narrow(&patches);
+        patches.greedy_merge_solid_with_min_area(4);
+        assert_eq!(patches.solid.len() / 4, 40);
+        assert_eq!(
+            patches
+                .solid_greedy
+                .iter()
+                .filter(|&&d| d == [2, 2])
+                .count(),
+            8
+        );
+        let (merged_ok, merged_packed) = pack_narrow(&patches);
+        assert!(base_ok && merged_ok);
+        assert!(
+            merged_packed.len() < base_packed.len(),
+            "expected merged 2x2 ({} slots) < unmerged ({} slots)",
+            merged_packed.len(),
+            base_packed.len(),
+        );
+        let greedy_records = (0..40)
+            .filter(|&q| {
+                let (w, _) = narrow::wide_record(&merged_packed, q, false);
+                w[5] & (packed::RECT | packed::GREEDY) == (packed::RECT | packed::GREEDY)
+            })
+            .count();
+        assert_eq!(greedy_records, 8);
+    }
+
+    #[test]
+    fn greedy_merge_handles_both_overlay_orders_and_preserves_adjacent_strips() {
+        let make_quad = |x: f32, z: f32, layer: u16, color: u32| {
+            [
+                TerrainVertex {
+                    pos: [x, 1.0, z],
+                    uv: [0, 0],
+                    layer,
+                    light: 0xF000,
+                    color,
+                },
+                TerrainVertex {
+                    pos: [x + 1.0, 1.0, z],
+                    uv: [32768, 0],
+                    layer,
+                    light: 0xF000,
+                    color,
+                },
+                TerrainVertex {
+                    pos: [x + 1.0, 1.0, z + 1.0],
+                    uv: [32768, 32768],
+                    layer,
+                    light: 0xF000,
+                    color,
+                },
+                TerrainVertex {
+                    pos: [x, 1.0, z + 1.0],
+                    uv: [0, 32768],
+                    layer,
+                    light: 0xF000,
+                    color,
+                },
+            ]
+        };
+
+        // Overlay emitted BEFORE base must exclude cell (0, 0) identically to base-before-overlay.
+        for overlay_first in [false, true] {
+            let mut mesh = SectionMesh::default();
+            if overlay_first {
+                mesh.solid
+                    .extend_from_slice(&make_quad(0.0, 0.0, 2, 0xFF7F_BF55));
+                mesh.solid
+                    .extend_from_slice(&make_quad(0.0, 0.0, OPAQUE_LAYER | 1, 0xFFFF_FFFF));
+            } else {
+                mesh.solid
+                    .extend_from_slice(&make_quad(0.0, 0.0, OPAQUE_LAYER | 1, 0xFFFF_FFFF));
+                mesh.solid
+                    .extend_from_slice(&make_quad(0.0, 0.0, 2, 0xFF7F_BF55));
+            }
+            mesh.solid
+                .extend_from_slice(&make_quad(1.0, 0.0, OPAQUE_LAYER | 1, 0xFFFF_FFFF));
+            mesh.solid
+                .extend_from_slice(&make_quad(2.0, 0.0, OPAQUE_LAYER | 1, 0xFFFF_FFFF));
+            mesh.solid_tints.extend_from_slice(&[packed::WHITE; 4]);
+            mesh.greedy_merge_solid();
+            assert_eq!(mesh.solid.len() / 4, 3, "overlay_first={overlay_first}");
+            assert_eq!(
+                mesh.solid_greedy,
+                [[1, 1], [1, 1], [1, 2]],
+                "overlay_first={overlay_first}"
+            );
+        }
+
+        // For plane y = 1 (axis = 1), u = z and w = x.
+        // Cell (u=0, w=0) forms a 2x1 horizontal candidate with (u=1, w=0) that fails
+        // min_area = 4. Only (u=0, w=0) is retired, leaving (u=1, w=0) free to merge
+        // with (u=1, w=1..4) into a 1x4 vertical strip.
+        let mut strip = SectionMesh::default();
+        for (x, z) in [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (2.0, 1.0), (3.0, 1.0)] {
+            strip
+                .solid
+                .extend_from_slice(&make_quad(x, z, OPAQUE_LAYER | 1, 0xFFFF_FFFF));
+            strip.solid_tints.push(packed::WHITE);
+        }
+        strip.greedy_merge_solid_with_min_area(4);
+        assert_eq!(strip.solid.len() / 4, 2);
+        assert_eq!(strip.solid_greedy, [[1, 1], [1, 4]]);
     }
 }

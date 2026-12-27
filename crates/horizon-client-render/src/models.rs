@@ -1,10 +1,9 @@
 //! A blockstate-driven inspection gallery, separate from gameplay simulation.
 pub mod catalog;
-mod cube;
 use crate::{Result, sprites::Sprites};
 pub use catalog::StateModels;
 use catalog::descriptor;
-pub use cube::CubeStyle;
+use horizon_assets::model::Direction;
 use horizon_core::position::BlockPos;
 use horizon_world::registry::{BlockRegistry, BlockStateId};
 use serde_json::{Value, json};
@@ -238,6 +237,19 @@ pub(crate) fn prepare_with_models(
         states,
     })
 }
+fn face_shade(face: &catalog::BakedFace) -> f32 {
+    match face
+        .quad
+        .shade_direction_override
+        .unwrap_or(face.quad.facing)
+    {
+        Direction::Down => 0.5,
+        Direction::Up => 1.0,
+        Direction::North | Direction::South => 0.8,
+        Direction::West | Direction::East => 0.6,
+    }
+}
+
 pub fn instance(face: &catalog::BakedFace, position: BlockPos) -> ModelInstance {
     let origin = [position.x as f32, position.y as f32, position.z as f32];
     ModelInstance {
@@ -247,7 +259,7 @@ pub fn instance(face: &catalog::BakedFace, position: BlockPos) -> ModelInstance 
             .map(|v| std::array::from_fn(|i| v[i] + origin[i])),
         uv: face.quad.uv,
         layer: face.layer,
-        shade: cube::shade(face),
+        shade: face_shade(face),
     }
 }
 
