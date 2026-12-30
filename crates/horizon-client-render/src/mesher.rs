@@ -1417,9 +1417,14 @@ impl SectionMesh {
                                     covered_start,
                                     covered_end,
                                 });
-                            } else if narrow_mode && area == 2 {
-                                // Defer 1x2 pairs and retire only the starting cell so an
-                                // adjacent cell can still start an `area >= 3` strip.
+                            } else if narrow_mode
+                                && area == 2
+                                && matches!(plan, greedy_policy::GreedyPlan::Legacy)
+                            {
+                                // Defer 1x2 pairs under Legacy and retire only the starting cell
+                                // so an adjacent cell can still start an `area >= 3` strip.
+                                // Under Adaptive, deferred pairs stay unmerged so `yield_dir`
+                                // matches every merge committed in the direction.
                                 let partner_cell = if width == 2 { cell + 1 } else { cell + 16 };
                                 pairs.push(GreedyPair {
                                     rep,
