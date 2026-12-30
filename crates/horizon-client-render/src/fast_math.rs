@@ -222,8 +222,9 @@ mod tests {
             for scale in [0.01_f32, 1.0, 100.0] {
                 let got = f64::from(atan2_f32(y * scale, x * scale));
                 let expected = f64::from(y * scale).atan2(f64::from(x * scale));
-                // Handle +-PI wrap on the negative X axis.
-                let diff = (got - expected).abs().min((got + expected).abs());
+                // Handle +-PI wrap via modulo-2pi angular distance (never accept reflected signs).
+                let raw = (got - expected).abs();
+                let diff = raw.min(std::f64::consts::TAU - raw);
                 max_abs = max_abs.max(diff);
             }
         }
@@ -232,6 +233,7 @@ mod tests {
         assert!((atan2_f32(1.0, 0.0) - FRAC_PI_2).abs() < 1e-6);
         assert!((atan2_f32(-1.0, 0.0) + FRAC_PI_2).abs() < 1e-6);
         assert!((atan2_f32(0.0, -1.0) - PI).abs() < 1e-6);
+        assert!((atan2_f32(-1.0, -1.0) + 3.0 * FRAC_PI_4).abs() < 1e-6);
         assert_eq!(atan2_f32(0.0, 0.0), 0.0);
     }
 }

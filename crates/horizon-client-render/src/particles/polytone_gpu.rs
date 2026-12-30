@@ -191,12 +191,25 @@ fn motion_with_drag(
     let mut moving = [0.0; 3];
     if drag > 1.0e-9 {
         // Original: `let e = (-drag * t).exp();` inside the 3-axis loop.
-        // Hoisted once per record and approximated via 5th-order range-reduced `exp_f32`
-        // (max rel err < 5e-7; flushes to 0.0 beyond -87.3, matching terminal velocity).
-        let e = f64::from(crate::fast_math::exp_f32((-drag * t) as f32));
-        let inv_drag = 1.0 / drag;
-        let one_minus_e_over_drag = (1.0 - e) * inv_drag;
-        let gravity_pos_coeff = (t - one_minus_e_over_drag) * inv_drag;
+        // Hoisted once per record with zero `libm` calls. For small `u = drag * t`
+        // (including near-one friction like `0.99999` where `(t - (1 - e)/drag)/drag`
+        // suffers catastrophic cancellation when dividing by `drag^2`), evaluate the
+        // cancellation-free 5-term Taylor series directly; otherwise use `exp_f32`
+        // (max rel err < 2.5e-5 for position and < 6.5e-7 for velocity across all frictions).
+        let u = drag * t;
+        let (e, one_minus_e_over_drag, gravity_pos_coeff) = if u < 0.05 {
+            let om_e_d = t * (1.0 - u * (0.5 - u * (1.0 / 6.0 - u * (1.0 / 24.0 - u / 120.0))));
+            let g_coeff =
+                t * t * (0.5 - u * (1.0 / 6.0 - u * (1.0 / 24.0 - u * (1.0 / 120.0 - u / 720.0))));
+            let e = 1.0 - drag * om_e_d;
+            (e, om_e_d, g_coeff)
+        } else {
+            let e = f64::from(crate::fast_math::exp_f32((-u) as f32));
+            let inv_drag = 1.0 / drag;
+            let om_e_d = (1.0 - e) * inv_drag;
+            let g_coeff = (t - om_e_d) * inv_drag;
+            (e, om_e_d, g_coeff)
+        };
         for i in 0..3 {
             let (v, g) = (velocity[i], gravity[i]);
             at[i] = position[i] + v * one_minus_e_over_drag + g * gravity_pos_coeff;
@@ -448,6 +461,10 @@ mod tests {
         let friction = 0.9;
         let (_, v) = motion(&gpu(0.1, friction), [0.0; 3], [0.0; 3], 1000.0);
         assert!((v[1] + 0.1 / -f64::ln(friction)).abs() < 1e-9);
+        // Near-one friction: small-u Taylor path avoids 1/drag^2 cancellation.
+        let (at, v) = motion(&gpu(0.1, 0.99999), [0.0; 3], [0.0; 3], 1.0);
+        assert!((at[1] - -0.049_999_83).abs() < 1e-6, "got y={}", at[1]);
+        assert!((v[1] - -0.099_999_5).abs() < 1e-6, "got vy={}", v[1]);
     }
 
     /// Measured in Java on a line of particles whose age grows with x: a quarter of the way

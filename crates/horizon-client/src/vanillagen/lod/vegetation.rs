@@ -351,8 +351,11 @@ impl Vegetation {
             //           .exp();
             //   if coverage >= 0.25 { ... }
             // Equivalent algebraic form: `total * r^2 >= 256 * ln(4/3) / PI`.
-            const MIN_TOTAL_RADIUS_SQ: f64 = 23.442_444_221_246_308;
-            if total * f64::from(tree.radius * tree.radius) >= MIN_TOTAL_RADIUS_SQ {
+            // The real value (~23.4424442212463088) lies strictly above the rounded f64
+            // `23.442_444_221_246_31` (`0x1.7714406448e9dp+4`), so strict `>` matches the
+            // exact real inequality and the original `exp()` threshold across boundary ULPs.
+            const MIN_TOTAL_RADIUS_SQ: f64 = 23.442_444_221_246_31;
+            if total * f64::from(tree.radius * tree.radius) > MIN_TOTAL_RADIUS_SQ {
                 let height = tree.height + ((n >> 32) & 1) as i32;
                 // The cell's representative tree stands in it: its trunk
                 // is drawn under the crown.
