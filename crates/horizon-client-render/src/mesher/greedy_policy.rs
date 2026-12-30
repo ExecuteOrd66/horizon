@@ -227,7 +227,7 @@ fn quantize_texel_log2(sprite_texels: u16) -> u8 {
 /// using an integer `[1/1]` Padé approximation of `sqrt(1 + t^2)` (zero `sqrt`, within ±1 for
 /// all `1..=16`).
 #[inline]
-pub(crate) fn rect_edge(w: u8, h: u8) -> u16 {
+pub fn rect_edge(w: u8, h: u8) -> u16 {
     let hi = u32::from(w.max(h));
     let lo = u32::from(w.min(h));
     if hi == 0 {
@@ -425,16 +425,6 @@ pub fn adaptive_enabled() -> bool {
             "always" | "0" | "false"
         ),
         Err(_) => true,
-    })
-}
-
-/// `HORIZON_GREEDY_DEBUG=tint`: committed merged faces drawn tinted (debug captures only).
-pub(crate) fn debug_tint() -> bool {
-    static TINT: OnceLock<bool> = OnceLock::new();
-    *TINT.get_or_init(|| {
-        std::env::var("HORIZON_GREEDY_DEBUG")
-            .map(|v| v.trim().eq_ignore_ascii_case("tint"))
-            .unwrap_or(false)
     })
 }
 
