@@ -6,11 +6,12 @@
 //! [--mipmaps N] [--lod-distance CHUNKS] [--render-distance CHUNKS] [--size WxH]
 //! [--section-draws flat|indirect] [--section-cull on|off] [--section-sides on|off]
 //! [--gpu-culling on|off] [--root RESOURCES] [--screenshot PNG]
-//! [--world SAVE --leaf-culling MODE] [--memory on] [--gpu-detail on|off]`
+//! [--world SAVE --leaf-culling MODE [--greedy-policy off|always|adaptive]] [--memory on] [--gpu-detail on|off]`
 //! `--screenshot` saves the first view's last frame, after the timed frames.
 //! `--world` meshes the captured sections again from that save's region files
 //! (blocks, biomes and saved light; `ao`, `biomeBlendRadius` and `cutoutLeaves`
-//! from `./options.txt`) with `--leaf-culling` (default `off`), so a mesher
+//! from `./options.txt`) with `--leaf-culling` (default `off`) and optional
+//! `--greedy-policy` (`off`, `always`, `adaptive`), so a mesher
 //! change can be measured on the captured view. A section whose 3x3 columns are
 //! not all saved keeps its captured mesh.
 //! `--gpu-detail on` adds GPU culling's dispatch times and, on Vulkan, the world passes' counters.
@@ -31,7 +32,11 @@ use horizon_client_render::{
     graphics::LeafCullingMode,
     hud::HudBatch,
     lod::TileKey,
-    mesher::{MeshScratch, MeshTables, Mesher, SectionMesh, packed},
+    mesher::{
+        MeshScratch, MeshTables, Mesher, SectionMesh,
+        greedy_policy::{GreedyPlan, GreedyView, section_view},
+        packed, set_greedy_meshing,
+    },
     models,
 };
 use horizon_core::{
@@ -66,6 +71,41 @@ static ALLOCATOR: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCAT
 /// Frames drawn with detail on, enough for a few timed frames of each kind.
 const DETAIL_FRAMES: usize = 60;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GreedyPolicyMode {
+    Off,
+    Always,
+    Adaptive,
+}
+
+impl GreedyPolicyMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "off" => Ok(Self::Off),
+            "always" => Ok(Self::Always),
+            "adaptive" => Ok(Self::Adaptive),
+            other => Err(format!(
+                "expected off, always or adaptive for --greedy-policy, got {other}"
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Always => "always",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GreedyRemesh {
+    Off,
+    Always,
+    Adaptive { view: GreedyView, min_y: i32 },
+}
+
 #[derive(Default)]
 struct Options {
     dir: PathBuf,
@@ -86,6 +126,7 @@ struct Options {
     screenshot: Option<PathBuf>,
     world: Option<PathBuf>,
     leaf_culling: LeafCullingMode,
+    greedy_policy: Option<GreedyPolicyMode>,
     memory: bool,
     gpu_detail: bool,
 }
@@ -147,6 +188,7 @@ fn options() -> Result<Options, String> {
                     .find(|mode| mode.name() == value)
                     .ok_or(format!("no leaf culling mode {value}"))?;
             }
+            "--greedy-policy" => o.greedy_policy = Some(GreedyPolicyMode::parse(&value)?),
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -294,15 +336,58 @@ fn replay(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
             .into_iter()
             .filter(|&[x, _, z]| near(x, z))
             .collect();
+        let greedy = o.greedy_policy.map(|mode| match mode {
+            GreedyPolicyMode::Off => GreedyRemesh::Off,
+            GreedyPolicyMode::Always => GreedyRemesh::Always,
+            GreedyPolicyMode::Adaptive => {
+                let scale = settings.resolution_scale.clamp(0.25, 2.0);
+                let ratio = if settings.taa {
+                    settings.upscale.clamp(1.0, 4.0)
+                } else {
+                    1.0
+                };
+                let internal_height = ((height as f32 * scale) / ratio).max(1.0);
+                let fov = if scene.frame.fov_degrees.is_finite() {
+                    scene.frame.fov_degrees.clamp(1.0, 175.0)
+                } else {
+                    70.0
+                };
+                let focal_px = internal_height / (2.0 * (fov.to_radians() * 0.5).tan());
+                let (filtering_u8, max_aniso, sprite_texels, msaa) =
+                    renderer.greedy_render_inputs();
+                GreedyRemesh::Adaptive {
+                    view: GreedyView {
+                        eye: glam::DVec3::from_array(camera),
+                        focal_px,
+                        filtering: filtering_u8,
+                        max_aniso,
+                        sprite_texels,
+                        msaa,
+                    },
+                    min_y: state.min_y,
+                }
+            }
+        });
         let started = Instant::now();
-        remeshed = remesh(world, &root, &assets, &render, o.leaf_culling, &keys)?;
+        remeshed = remesh(
+            world,
+            &root,
+            &assets,
+            &render,
+            o.leaf_culling,
+            greedy,
+            &keys,
+        )?;
         world_report = json!({
             "save": world.display().to_string(),
             "leaf_culling": o.leaf_culling.name(),
+            "greedy_policy": o.greedy_policy.map(GreedyPolicyMode::name),
             "remeshed": remeshed.len(),
             "kept": keys.len() - remeshed.len(),
             "remesh_ms": ms(started.elapsed()),
         });
+    } else if o.greedy_policy.is_some() {
+        notes.push("greedy-policy: ignored without --world".into());
     }
     let leaf_layers = leaf_layers(&render);
     let (mut sections, mut quads, mut leaf_quads) = (0, 0usize, 0usize);
@@ -485,6 +570,7 @@ fn replay(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
             "section_cull": renderer.section_cull(),
             "section_sides": renderer.section_sides(),
             "gpu_culling": renderer.gpu_culling(),
+            "greedy_policy": o.greedy_policy.map(GreedyPolicyMode::name),
             "shader_pack_left_out": state.shader_pack,
         },
         "notes": notes,
@@ -595,6 +681,7 @@ fn remesh(
     assets: &Assets,
     render: &RenderAssets,
     leaf_culling: LeafCullingMode,
+    greedy: Option<GreedyRemesh>,
     keys: &[[i32; 3]],
 ) -> Result<FxHashMap<[i32; 3], SectionMesh>, Box<dyn std::error::Error>> {
     let facts = BlockFacts::load(root, assets.registry)?;
@@ -683,6 +770,9 @@ fn remesh(
             (-1..=1).all(|dz| (-1..=1).all(|dx| chunks.contains_key(&(x + dx, z + dz))))
         })
         .collect();
+    if let Some(mode) = greedy {
+        set_greedy_meshing(!matches!(mode, GreedyRemesh::Off));
+    }
     let next = AtomicUsize::new(0);
     let meshes = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
@@ -724,6 +814,14 @@ fn remesh(
                         });
                         let mut mesh =
                             mesher.mesh_reusing(&region, y, SectionMesh::default(), &mut scratch);
+                        let plan = match greedy {
+                            Some(GreedyRemesh::Adaptive { view, min_y }) => GreedyPlan::Adaptive {
+                                view: section_view(&view, (x, y, z), min_y),
+                                prev: 0,
+                            },
+                            _ => GreedyPlan::Legacy,
+                        };
+                        mesh.set_greedy_plan(plan);
                         mesh.sort_solid();
                         out.push(([x, y, z], mesh));
                     }

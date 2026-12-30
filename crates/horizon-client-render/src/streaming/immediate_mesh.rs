@@ -340,6 +340,7 @@ impl Streaming {
         }
         let context = self.shared.context.read().unwrap().clone();
         let settings = self.mesh_settings();
+        let min_y = world.layout().min_y();
         let mut uploads = Vec::with_capacity(player.len() + nearby.len());
         let budget = NEARBY_MESH_BUDGET;
         #[cfg(feature = "test-support")]
@@ -356,9 +357,11 @@ impl Streaming {
                 // `Done::Meshed` is discarded when it finishes.
                 self.meshing.remove(&(x, sy, z));
                 let recycled = self.shared.meshes.lock().unwrap().take();
+                let mut s = settings.clone();
+                s.greedy = self.greedy.plan((x, sy, z), min_y, &self.alias);
                 let mesh = mesh_section(
                     &context,
-                    &settings,
+                    &s,
                     &mut self.immediate_faces,
                     &mut self.immediate_scratch,
                     region_for(&regions, x, z)
@@ -371,6 +374,7 @@ impl Streaming {
                     sy,
                     recycled,
                 );
+                self.greedy.record((x, sy, z), &mesh.greedy_report);
                 self.sequence += 1;
                 self.compile_started.insert((x, sy, z), self.sequence);
                 self.deferral.keep(x, sy, z);

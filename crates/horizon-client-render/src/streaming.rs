@@ -372,6 +372,8 @@ struct MeshSettings {
     translucent_layers: Arc<[bool]>,
     block_layers: Arc<crate::mesher::BlockLayerTable>,
     leaf_culling: LeafCullingMode,
+    /// Per-section near-terrain greedy-meshing plan (`Adaptive` or `Legacy`).
+    greedy: crate::mesher::greedy_policy::GreedyPlan,
     /// The job may answer with the section's visibility alone (`deferred`).
     defer: bool,
     /// Meshed with less detail ([`DistantDetail`]).
@@ -1503,6 +1505,8 @@ pub struct Streaming {
     pub block_layers: Arc<crate::mesher::BlockLayerTable>,
     /// What the mesher does with leaf faces inside a canopy (`LeafCullingMode`).
     pub leaf_culling: LeafCullingMode,
+    /// Distance- and resolution-aware near-terrain greedy meshing policy state.
+    pub greedy: greedy_policy::GreedyGovernor,
     /// The Simple Distant Chunks setting and the columns it applies to.
     pub distant_detail: DistantDetail,
     /// Incremental relighting of block edits on lit chunks (see `light::relight`).
@@ -2191,6 +2195,7 @@ pub use queue_census::QueueCensus;
 mod deferred;
 mod forced_cover;
 mod forced_ring;
+pub mod greedy_policy;
 pub mod immediate_mesh;
 pub use deferred::NEAR_CHUNKS;
 mod job_order;
@@ -2402,6 +2407,7 @@ impl Streaming {
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
+            greedy: Default::default(),
             distant_detail: DistantDetail::default(),
             light_tables,
             light_log: Vec::new(),
@@ -3509,6 +3515,13 @@ impl Streaming {
                     // Meshed in full though it could have waited: it had block entities.
                     if !mesh.deferred {
                         self.deferral.keep(x, sy, z);
+                        if mesh.merge {
+                            self.greedy.forget((x, sy, z));
+                        } else {
+                            self.greedy.record((x, sy, z), &mesh.greedy_report);
+                        }
+                    } else {
+                        self.greedy.forget((x, sy, z));
                     }
                     resume.uploads.push(((x, sy, z), mesh));
                 }
@@ -4100,6 +4113,10 @@ impl Streaming {
             let fit = budget * workers as u64 / cost;
             room = room.max(fit.min(REFILL_LIMIT as u64) as usize);
         }
+        let greedy_budget = self.greedy_requeue_budget(room, self.upload_backlog, workers);
+        let min_y = world.layout().min_y();
+        self.greedy
+            .requeue(world, min_y, &self.alias, now, greedy_budget);
         // Column by column: skip scanning dirty columns entirely when no mesh
         // room is available or nothing is dirty.
         if room > 0 && !world.dirty_sections.is_empty() {
@@ -4227,6 +4244,10 @@ impl Streaming {
                 }
             }
             self.restore_mesh_priority = lower_extra_mesh_priority(&mut batch, usual);
+            self.assign_greedy_plans(&mut batch, min_y);
+            for &(key, _) in &uploads[uploads.len() - resolved..] {
+                self.greedy.forget(key);
+            }
             if !batch.is_empty() {
                 self.shared.queue.lock().unwrap().extend(batch.drain(..));
             }
@@ -8176,6 +8197,7 @@ mod tests {
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
+            greedy: Default::default(),
             defer: false,
             distant: false,
             merge_distant: false,

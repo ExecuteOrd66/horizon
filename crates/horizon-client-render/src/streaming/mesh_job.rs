@@ -68,6 +68,7 @@ pub(super) fn mesh_section(
     // Solid leaves beside another column's cutout ones must keep the faces toward them.
     scratch.seal_leaf_borders = settings.distant && settings.cutout_leaves;
     let mut mesh = mesher.mesh_reusing(&borrow(region), sy, recycled, scratch);
+    mesh.greedy = settings.greedy;
     if settings.shader_pack {
         mesh.apply_block_layers(&settings.block_layers, &context.tables);
     }
@@ -96,6 +97,7 @@ impl Streaming {
             translucent_layers: self.translucent_layers.clone(),
             block_layers: self.block_layers.clone(),
             leaf_culling: self.leaf_culling,
+            greedy: Default::default(),
             defer: false,
             distant: false,
             // A shader pack's decoder and the ray scene's vertices do not take merged quads,
@@ -168,6 +170,7 @@ mod tests {
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
+            greedy: Default::default(),
             defer: false,
             distant,
             merge_distant: false,

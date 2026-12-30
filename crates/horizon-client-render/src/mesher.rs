@@ -9,6 +9,7 @@ pub use block_layers::BlockLayerTable;
 pub use mod_api::client::mesher::TintSource;
 mod fluid;
 pub mod fluid_records;
+pub mod greedy_policy;
 mod leaf_culling;
 mod lighting;
 pub mod meshlet;
@@ -662,6 +663,10 @@ pub struct SectionMesh {
     /// Merge this mesh's faces in `sort_solid` without the Greedy Meshing option: a distant
     /// section of Simple Distant Chunks.
     pub(crate) merge: bool,
+    /// Near-terrain adaptive greedy-meshing plan for `sort_solid`.
+    pub(crate) greedy: greedy_policy::GreedyPlan,
+    /// Per-direction merge yield and committed-direction bitmask from the last `sort_solid`.
+    pub greedy_report: greedy_policy::GreedyReport,
     /// VisGraph: bit `a * 6 + b` is set when faces `a` and `b` (Direction
     /// order) are connected through non-opaque blocks.
     pub visibility: u64,
@@ -704,6 +709,8 @@ impl Default for SectionMesh {
             solid_tints: Vec::new(),
             solid_greedy: Vec::new(),
             merge: false,
+            greedy: greedy_policy::GreedyPlan::Legacy,
+            greedy_report: greedy_policy::GreedyReport::default(),
             visibility: ALL_VISIBLE,
             block_entities: Vec::new(),
             lights: Vec::new(),
@@ -763,6 +770,20 @@ struct GreedyPair {
     w: u8,
     width: u8,
     height: u8,
+    dir6: u8,
+}
+
+#[derive(Clone, Copy)]
+struct GreedyRect {
+    rep: u32,
+    u_axis: u8,
+    w_axis: u8,
+    u: u8,
+    w: u8,
+    width: u8,
+    height: u8,
+    covered_start: u32,
+    covered_end: u32,
 }
 
 /// A mesh worker's reusable buffers for `SectionMesh::greedy_merge_solid_inner`.
@@ -772,6 +793,8 @@ struct GreedyScratch {
     keep: Vec<bool>,
     dims: Vec<[u8; 2]>,
     pairs: Vec<GreedyPair>,
+    rects: Vec<GreedyRect>,
+    covered: Vec<u32>,
 }
 
 thread_local! {
@@ -782,6 +805,8 @@ thread_local! {
             keep: Vec::new(),
             dims: Vec::new(),
             pairs: Vec::new(),
+            rects: Vec::new(),
+            covered: Vec::new(),
         })
     };
 }
@@ -826,6 +851,8 @@ impl SectionMesh {
         self.solid_tints.clear();
         self.solid_greedy.clear();
         self.merge = false;
+        self.greedy = greedy_policy::GreedyPlan::Legacy;
+        self.greedy_report = greedy_policy::GreedyReport::default();
         self.block_entities.clear();
         self.lights.clear();
         self.sprite_layers.clear();
@@ -853,6 +880,16 @@ impl SectionMesh {
             + self.lights.capacity() * std::mem::size_of::<([i32; 3], u32)>()
             + self.sprite_layers.capacity() * std::mem::size_of::<u16>()
     }
+    /// Sets the near-terrain greedy-meshing plan for the next [`Self::sort_solid`] pass.
+    pub fn set_greedy_plan(&mut self, plan: greedy_policy::GreedyPlan) {
+        self.greedy = plan;
+    }
+
+    /// Per-direction merge yield and committed directions from the last [`Self::sort_solid`] pass.
+    pub fn greedy_report(&self) -> &greedy_policy::GreedyReport {
+        &self.greedy_report
+    }
+
     /// Sorts the solid quads by the side they face, for the renderer to
     /// leave out those facing away from the eye (`sides`).
     /// Then lays them out compactly (`packed`) while the renderer reads that.
@@ -863,6 +900,7 @@ impl SectionMesh {
     /// directly from `solid_looks` and needs no room for them on the arena page.
     pub(crate) fn sort_solid_for_frame(&mut self, raster_looks: bool) {
         self.solid_greedy.clear();
+        self.greedy_report = greedy_policy::GreedyReport::default();
         if (self.merge || greedy_meshing()) && packed::packing() && packed::greedy_decodable() {
             // A pack here leaves all terrain to Horizon. Block layer routing has
             // already used the sources, and merged faces have no single owner.
@@ -871,7 +909,14 @@ impl SectionMesh {
             }
             // Keep the same merged faces a pack's vertex and material stages saw before
             // narrow records could carry their separate shading inputs.
-            self.greedy_merge_solid_inner(narrow::narrowing() && !raster_looks);
+            self.greedy_merge_solid_inner(
+                narrow::narrowing() && !raster_looks,
+                if self.merge {
+                    greedy_policy::GreedyPlan::Legacy
+                } else {
+                    self.greedy
+                },
+            );
         }
         let quads = self.solid.len() / 4;
         // Quads past the last block's have none; the sort needs one a quad.
@@ -992,7 +1037,7 @@ impl SectionMesh {
     /// sides) are detected via stack bitsets and kept 1x1 so depth interpolation stays
     /// bit-identical and never z-fights.
     pub fn greedy_merge_solid(&mut self) {
-        self.greedy_merge_solid_inner(false);
+        self.greedy_merge_solid_inner(false, greedy_policy::GreedyPlan::Legacy);
     }
 
     /// Merges coplanar opaque unit-cube faces into maximal rectangles within each
@@ -1016,9 +1061,11 @@ impl SectionMesh {
     ///   (u_cube + u_noncube + n_pairs + merged_3plus)`), the `24 * n_pairs` term
     ///   cancels out: wide beats narrow whenever `u_cube <= u_noncube + merged_3plus
     ///   + palette_margin`, in which case disjoint pairs are committed too.
-    fn greedy_merge_solid_inner(&mut self, narrow_mode: bool) {
+    fn greedy_merge_solid_inner(&mut self, narrow_mode: bool, plan: greedy_policy::GreedyPlan) {
         // Approximate narrow palette + 4-slot section alignment overhead (~6 slots = 144 B = 12 cube faces).
         const NARROW_PALETTE_MARGIN: usize = 12;
+
+        self.greedy_report = greedy_policy::GreedyReport::default();
 
         let quads_len = self.solid.len() / 4;
         if quads_len < 2 || !self.solid_sources.is_empty() {
@@ -1040,6 +1087,8 @@ impl SectionMesh {
                 keep,
                 dims,
                 pairs,
+                rects,
+                covered,
             } = scratch;
             entries.clear();
             pairs.clear();
@@ -1290,106 +1339,162 @@ impl SectionMesh {
                 write_pos[s] += 1;
             }
 
+            let mut report = greedy_policy::GreedyReport::default();
             let immediate_min = if narrow_mode { 3 } else { 2 };
             let mut any_merged = false;
             let mut merged_3plus = 0usize;
             let mut consumed_3plus = 0usize;
 
-            for (slice_id, &count) in counts.iter().enumerate() {
-                if count < 2 {
-                    continue;
-                }
-                let start = offsets[slice_id];
-                let bucket = &ordered[start..start + count];
-                let dir6 = slice_id / 17;
+            for dir6 in 0..6usize {
+                rects.clear();
+                covered.clear();
+                let pairs_start = pairs.len();
                 let axis = dir6 / 2;
                 let (u_axis, w_axis) = ((axis + 1) % 3, (axis + 2) % 3);
-                let mut grid = [u32::MAX; 256];
-                let mut keys = [GreedyMergeKey::EMPTY; 256];
-                for e in bucket {
-                    let cell = usize::from(e.w) * 16 + usize::from(e.u);
-                    grid[cell] = e.quad_idx;
-                    keys[cell] = e.key;
-                }
-                for w in 0..16usize {
-                    for u in 0..16usize {
-                        let cell = w * 16 + u;
-                        let rep = grid[cell];
-                        if rep == u32::MAX {
-                            continue;
-                        }
-                        let key = keys[cell];
-                        let mut width = 1usize;
-                        while u + width < 16 {
-                            let c = w * 16 + u + width;
-                            if grid[c] == u32::MAX || keys[c] != key {
-                                break;
+
+                for plane in 0..17usize {
+                    let slice_id = dir6 * 17 + plane;
+                    let count = counts[slice_id];
+                    if count < 2 {
+                        continue;
+                    }
+                    let start = offsets[slice_id];
+                    let bucket = &ordered[start..start + count];
+                    let mut grid = [u32::MAX; 256];
+                    let mut keys = [GreedyMergeKey::EMPTY; 256];
+                    for e in bucket {
+                        let cell = usize::from(e.w) * 16 + usize::from(e.u);
+                        grid[cell] = e.quad_idx;
+                        keys[cell] = e.key;
+                    }
+                    for w in 0..16usize {
+                        for u in 0..16usize {
+                            let cell = w * 16 + u;
+                            let rep = grid[cell];
+                            if rep == u32::MAX {
+                                continue;
                             }
-                            width += 1;
-                        }
-                        let mut height = 1usize;
-                        'outer: while w + height < 16 {
-                            for du in 0..width {
-                                let c = (w + height) * 16 + u + du;
+                            let key = keys[cell];
+                            let mut width = 1usize;
+                            while u + width < 16 {
+                                let c = w * 16 + u + width;
                                 if grid[c] == u32::MAX || keys[c] != key {
-                                    break 'outer;
+                                    break;
                                 }
+                                width += 1;
                             }
-                            height += 1;
-                        }
-                        let area = width * height;
-                        if area >= immediate_min {
-                            if !any_merged {
-                                any_merged = true;
-                                keep.clear();
-                                keep.resize(quads_len, true);
-                                dims.clear();
-                                dims.resize(quads_len, [1u8; 2]);
-                            }
-                            merged_3plus += 1;
-                            consumed_3plus += area;
-                            let rep_idx = rep as usize;
-                            dims[rep_idx] = [width as u8, height as u8];
-                            let u_end = (u + width) as f32;
-                            let w_end = (w + height) as f32;
-                            let u_hi_orig = (u + 1) as f32;
-                            let w_hi_orig = (w + 1) as f32;
-                            for v in &mut self.solid[rep_idx * 4..rep_idx * 4 + 4] {
-                                if v.pos[u_axis] == u_hi_orig {
-                                    v.pos[u_axis] = u_end;
-                                }
-                                if v.pos[w_axis] == w_hi_orig {
-                                    v.pos[w_axis] = w_end;
-                                }
-                            }
-                            for dw in 0..height {
+                            let mut height = 1usize;
+                            'outer: while w + height < 16 {
                                 for du in 0..width {
-                                    let c = (w + dw) * 16 + u + du;
-                                    if du != 0 || dw != 0 {
-                                        keep[grid[c] as usize] = false;
+                                    let c = (w + height) * 16 + u + du;
+                                    if grid[c] == u32::MAX || keys[c] != key {
+                                        break 'outer;
                                     }
-                                    grid[c] = u32::MAX;
                                 }
+                                height += 1;
                             }
-                        } else if narrow_mode && area == 2 {
-                            // Defer 1x2 pairs and retire only the starting cell so an
-                            // adjacent cell can still start an `area >= 3` strip.
-                            let partner_cell = if width == 2 { cell + 1 } else { cell + 16 };
-                            pairs.push(GreedyPair {
-                                rep,
-                                partner: grid[partner_cell],
-                                u_axis: u_axis as u8,
-                                w_axis: w_axis as u8,
-                                u: u as u8,
-                                w: w as u8,
-                                width: width as u8,
-                                height: height as u8,
-                            });
-                            grid[cell] = u32::MAX;
-                        } else {
-                            grid[cell] = u32::MAX;
+                            let area = width * height;
+                            if area >= immediate_min {
+                                let covered_start = covered.len() as u32;
+                                for dw in 0..height {
+                                    for du in 0..width {
+                                        let c = (w + dw) * 16 + u + du;
+                                        if du != 0 || dw != 0 {
+                                            covered.push(grid[c]);
+                                        }
+                                        grid[c] = u32::MAX;
+                                    }
+                                }
+                                let covered_end = covered.len() as u32;
+                                rects.push(GreedyRect {
+                                    rep,
+                                    u_axis: u_axis as u8,
+                                    w_axis: w_axis as u8,
+                                    u: u as u8,
+                                    w: w as u8,
+                                    width: width as u8,
+                                    height: height as u8,
+                                    covered_start,
+                                    covered_end,
+                                });
+                            } else if narrow_mode && area == 2 {
+                                // Defer 1x2 pairs and retire only the starting cell so an
+                                // adjacent cell can still start an `area >= 3` strip.
+                                let partner_cell = if width == 2 { cell + 1 } else { cell + 16 };
+                                pairs.push(GreedyPair {
+                                    rep,
+                                    partner: grid[partner_cell],
+                                    u_axis: u_axis as u8,
+                                    w_axis: w_axis as u8,
+                                    u: u as u8,
+                                    w: w as u8,
+                                    width: width as u8,
+                                    height: height as u8,
+                                    dir6: dir6 as u8,
+                                });
+                                grid[cell] = u32::MAX;
+                            } else {
+                                grid[cell] = u32::MAX;
+                            }
                         }
                     }
+                }
+
+                let mut yield_dir = greedy_policy::DirYield::default();
+                for r in rects.iter() {
+                    let area = u16::from(r.width) * u16::from(r.height);
+                    yield_dir.merged = yield_dir.merged.saturating_add(area);
+                    yield_dir.rects = yield_dir.rects.saturating_add(1);
+                    yield_dir.edge = yield_dir
+                        .edge
+                        .saturating_add(greedy_policy::rect_edge(r.width, r.height));
+                }
+                report.dirs[dir6] = yield_dir;
+
+                let commit = match plan {
+                    greedy_policy::GreedyPlan::Legacy => true,
+                    greedy_policy::GreedyPlan::Adaptive { view, prev } => {
+                        greedy_policy::commit_dir(&view, dir6, &yield_dir, (prev >> dir6) & 1 != 0)
+                    }
+                };
+
+                if commit {
+                    if !rects.is_empty() {
+                        if !any_merged {
+                            any_merged = true;
+                            keep.clear();
+                            keep.resize(quads_len, true);
+                            dims.clear();
+                            dims.resize(quads_len, [1u8; 2]);
+                        }
+                        for r in rects.iter() {
+                            let area = usize::from(r.width) * usize::from(r.height);
+                            merged_3plus += 1;
+                            consumed_3plus += area;
+                            let rep_idx = r.rep as usize;
+                            dims[rep_idx] = [r.width, r.height];
+                            let u_end = (usize::from(r.u) + usize::from(r.width)) as f32;
+                            let w_end = (usize::from(r.w) + usize::from(r.height)) as f32;
+                            let u_hi_orig = (usize::from(r.u) + 1) as f32;
+                            let w_hi_orig = (usize::from(r.w) + 1) as f32;
+                            let ua = usize::from(r.u_axis);
+                            let wa = usize::from(r.w_axis);
+                            for v in &mut self.solid[rep_idx * 4..rep_idx * 4 + 4] {
+                                if v.pos[ua] == u_hi_orig {
+                                    v.pos[ua] = u_end;
+                                }
+                                if v.pos[wa] == w_hi_orig {
+                                    v.pos[wa] = w_end;
+                                }
+                            }
+                            for &cov in &covered[r.covered_start as usize..r.covered_end as usize] {
+                                keep[cov as usize] = false;
+                            }
+                        }
+                        report.committed |= 1 << dir6;
+                    }
+                } else {
+                    pairs.truncate(pairs_start);
                 }
             }
 
@@ -1428,6 +1533,7 @@ impl SectionMesh {
                         }
                         dims[r] = [p.width, p.height];
                         keep[q] = false;
+                        report.committed |= 1 << p.dir6;
                         let u_end = (usize::from(p.u) + usize::from(p.width)) as f32;
                         let w_end = (usize::from(p.w) + usize::from(p.height)) as f32;
                         let u_hi_orig = (usize::from(p.u) + 1) as f32;
@@ -1445,6 +1551,8 @@ impl SectionMesh {
                     }
                 }
             }
+
+            self.greedy_report = report;
 
             if !any_merged {
                 return;
@@ -1476,6 +1584,26 @@ impl SectionMesh {
             }
             self.solid_greedy.clear();
             self.solid_greedy.extend_from_slice(&dims[..write]);
+
+            if greedy_policy::debug_tint() {
+                // Multiply kept merged reps' RGB channels by `0xFF80C0FF` (ABGR), keeping
+                // the alpha/emission/fluid flag byte intact for debug captures.
+                const TINT_R: u32 = 0xFF;
+                const TINT_G: u32 = 0xC0;
+                const TINT_B: u32 = 0x80;
+                for (q, &d) in self.solid_greedy.iter().enumerate() {
+                    if d == [1, 1] {
+                        continue;
+                    }
+                    for v in &mut self.solid[q * 4..q * 4 + 4] {
+                        let c = v.color;
+                        let r = ((c & 0xFF) * TINT_R + 127) / 255;
+                        let g = (((c >> 8) & 0xFF) * TINT_G + 127) / 255;
+                        let b = (((c >> 16) & 0xFF) * TINT_B + 127) / 255;
+                        v.color = (c & 0xFF00_0000) | r | (g << 8) | (b << 16);
+                    }
+                }
+            }
         });
     }
 
@@ -5059,11 +5187,11 @@ mod quarter_tests {
             ..Default::default()
         };
 
-        pairs_unmerged.greedy_merge_solid_inner(true);
+        pairs_unmerged.greedy_merge_solid_inner(true, greedy_policy::GreedyPlan::Legacy);
         assert_eq!(pairs_unmerged.solid.len() / 4, 48);
         assert!(pairs_unmerged.solid_greedy.is_empty());
 
-        pairs_eager.greedy_merge_solid_inner(false);
+        pairs_eager.greedy_merge_solid_inner(false, greedy_policy::GreedyPlan::Legacy);
         assert_eq!(pairs_eager.solid.len() / 4, 40);
 
         let (unmerged_ok, unmerged_packed) = pack_narrow(&pairs_unmerged);
@@ -5097,7 +5225,7 @@ mod quarter_tests {
             }
         }
         let (base_ok, base_packed) = pack_narrow(&patches);
-        patches.greedy_merge_solid_inner(true);
+        patches.greedy_merge_solid_inner(true, greedy_policy::GreedyPlan::Legacy);
         assert_eq!(patches.solid.len() / 4, 40);
         assert_eq!(
             patches
@@ -5140,7 +5268,7 @@ mod quarter_tests {
                 .solid_tints
                 .extend_from_slice(&[packed::WHITE; 2]);
         }
-        wide_pairs.greedy_merge_solid_inner(true);
+        wide_pairs.greedy_merge_solid_inner(true, greedy_policy::GreedyPlan::Legacy);
         assert_eq!(wide_pairs.solid.len() / 4, 16);
         let (wide_narrow_ok, wide_packed) = pack_narrow(&wide_pairs);
         assert!(!wide_narrow_ok);
@@ -5191,8 +5319,145 @@ mod quarter_tests {
                 .extend_from_slice(&make_quad(x, z, OPAQUE_LAYER | 1, 0xFFFF_FFFF));
             strip.solid_tints.push(packed::WHITE);
         }
-        strip.greedy_merge_solid_inner(true);
+        strip.greedy_merge_solid_inner(true, greedy_policy::GreedyPlan::Legacy);
         assert_eq!(strip.solid.len() / 4, 2);
         assert_eq!(strip.solid_greedy, [[1, 1], [1, 4]]);
+    }
+
+    fn x_wall_quad(x: f32, y: f32, z: f32, layer: u16, color: u32) -> [TerrainVertex; 4] {
+        let vertex = |y, z, uv| TerrainVertex {
+            pos: [x, y, z],
+            uv,
+            layer,
+            light: 0x00F0,
+            color,
+        };
+        [
+            vertex(y, z, [0, 0]),
+            vertex(y + 1.0, z, [32768, 0]),
+            vertex(y + 1.0, z + 1.0, [32768, 32768]),
+            vertex(y, z + 1.0, [0, 32768]),
+        ]
+    }
+
+    fn floor_and_wall_mesh() -> SectionMesh {
+        let mut mesh = SectionMesh::default();
+        // 16x16 floor on y = 1 (axis = 1, dir = 1 -> dir6 = 3).
+        for x in 0..16 {
+            for z in 0..16 {
+                mesh.solid.extend_from_slice(&terrain_quad(
+                    [x as f32, 1.0, z as f32],
+                    OPAQUE_LAYER | 1,
+                    0xFFFF_FFFF,
+                ));
+                mesh.solid_tints.push(packed::WHITE);
+            }
+        }
+        // 4x16 wall on x = 0 (axis = 0, dir = 0 -> dir6 = 0).
+        for y in 1..5 {
+            for z in 0..16 {
+                mesh.solid.extend_from_slice(&x_wall_quad(
+                    0.0,
+                    y as f32,
+                    z as f32,
+                    OPAQUE_LAYER | 2,
+                    0xFFFF_FFFF,
+                ));
+                mesh.solid_tints.push(packed::WHITE);
+            }
+        }
+        mesh
+    }
+
+    /// T8: adaptive commits only the directions that pay (wall merged, floor kept 1x1).
+    #[test]
+    fn adaptive_commits_only_directions_that_pay() {
+        let mut mesh = floor_and_wall_mesh();
+        // s = 32 px/block (scale_q = 104), T = 16, 8x AF:
+        // - axis 1 (floor, dir6 = 3): c_y = 64/255 ≈ 0.25 -> s*c_y ≈ 8 (inside AF veto band) -> revert
+        // - axis 0 (wall, dir6 = 0):  c_x = 240/255 ≈ 0.94 -> s*c_x ≈ 30 (magnified) -> commit
+        let view = greedy_policy::SectionView {
+            scale_q: 104,
+            cos_q: [240, 64, 0],
+            af: 8,
+            texel_log2: 4,
+            msaa: false,
+        };
+        mesh.greedy_merge_solid_inner(false, greedy_policy::GreedyPlan::Adaptive { view, prev: 0 });
+
+        // 256 unmerged floor quads + 1 merged 4x16 wall quad = 257 quads.
+        assert_eq!(mesh.solid.len() / 4, 257);
+        assert_eq!(
+            mesh.solid_greedy.iter().filter(|&&d| d == [1, 1]).count(),
+            256
+        );
+        assert_eq!(
+            mesh.solid_greedy.iter().filter(|&&d| d == [4, 16]).count(),
+            1
+        );
+
+        let report = mesh.greedy_report();
+        assert_eq!(
+            report.dirs[3],
+            greedy_policy::DirYield {
+                merged: 256,
+                rects: 1,
+                edge: greedy_policy::rect_edge(16, 16),
+            }
+        );
+        assert!(
+            (i32::from(report.dirs[3].edge) - (32 + 23)).abs() <= 1,
+            "16x16 edge {} should be within ±1 of 32 + 23",
+            report.dirs[3].edge
+        );
+        assert_eq!(
+            report.dirs[0],
+            greedy_policy::DirYield {
+                merged: 64,
+                rects: 1,
+                edge: greedy_policy::rect_edge(4, 16),
+            }
+        );
+        assert_eq!(
+            report.committed,
+            1 << 0,
+            "only the wall direction must commit"
+        );
+    }
+
+    /// T9: report records yield even when all directions revert, and Legacy commits all yield dirs.
+    #[test]
+    fn report_counts_yield_of_reverted_directions() {
+        // Reject both floor and wall by putting both axes in the AF veto band (`s*c = 8`).
+        let veto_all = greedy_policy::SectionView {
+            scale_q: 104, // s = 32
+            cos_q: [64, 64, 64],
+            af: 8,
+            texel_log2: 4,
+            msaa: false,
+        };
+        let mut reverted = floor_and_wall_mesh();
+        reverted.greedy_merge_solid_inner(
+            false,
+            greedy_policy::GreedyPlan::Adaptive {
+                view: veto_all,
+                prev: 0,
+            },
+        );
+        assert_eq!(reverted.solid.len() / 4, 256 + 64);
+        assert!(reverted.solid_greedy.is_empty());
+        assert_eq!(reverted.greedy_report().committed, 0);
+        assert_eq!(reverted.greedy_report().dirs[3].merged, 256);
+        assert_eq!(reverted.greedy_report().dirs[3].rects, 1);
+        assert_eq!(reverted.greedy_report().dirs[0].merged, 64);
+        assert_eq!(reverted.greedy_report().dirs[0].rects, 1);
+        assert!(reverted.greedy_report().has_yield());
+
+        // Legacy commits every direction that produced rects.
+        let mut legacy = floor_and_wall_mesh();
+        legacy.greedy_merge_solid_inner(false, greedy_policy::GreedyPlan::Legacy);
+        assert_eq!(legacy.solid.len() / 4, 2);
+        assert_eq!(legacy.greedy_report().dirs, reverted.greedy_report().dirs);
+        assert_eq!(legacy.greedy_report().committed, (1 << 0) | (1 << 3));
     }
 }

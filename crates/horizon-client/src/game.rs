@@ -9758,6 +9758,9 @@ impl Game<'_> {
         } else {
             self.fov_degrees(camera_alpha as f32, camera.to_array())
         };
+        if !title {
+            self.feed_greedy_view(camera, fov_degrees, size);
+        }
         let camera_effects = !title;
         let bob = if !camera_effects {
             glam::Mat4::IDENTITY
