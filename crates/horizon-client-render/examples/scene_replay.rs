@@ -341,11 +341,7 @@ fn replay(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
             GreedyPolicyMode::Always => GreedyRemesh::Always,
             GreedyPolicyMode::Adaptive => {
                 let scale = settings.resolution_scale.clamp(0.25, 2.0);
-                let ratio = if settings.taa {
-                    settings.upscale.clamp(1.0, 4.0)
-                } else {
-                    1.0
-                };
+                let ratio = renderer.greedy_upscale_ratio();
                 let internal_height = ((height as f32 * scale) / ratio).max(1.0);
                 let fov = if scene.frame.fov_degrees.is_finite() {
                     scene.frame.fov_degrees.clamp(1.0, 175.0)

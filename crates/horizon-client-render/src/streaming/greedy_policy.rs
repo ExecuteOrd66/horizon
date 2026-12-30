@@ -62,6 +62,9 @@ pub struct GreedyGovernor {
     entries: FxHashMap<(i32, i32, i32), Entry>,
     scan: Vec<(i32, i32, i32)>,
     cursor: usize,
+    /// Bounded nanosecond carry-over so jobs slower than the per-frame budget still make paced
+    /// progress instead of stalling at zero every frame.
+    time_credit_ns: u64,
     last_log: Option<Instant>,
     logged_requeues: usize,
 }
@@ -75,6 +78,7 @@ impl GreedyGovernor {
         self.entries.clear();
         self.scan.clear();
         self.cursor = 0;
+        self.time_credit_ns = 0;
         self.logged_requeues = 0;
     }
 
@@ -345,6 +349,46 @@ impl GreedyGovernor {
 
         dirtied
     }
+
+    /// Per-frame policy remesh budget from current worker admission room, upload backlog, worker
+    /// count, and EWMA mesh job duration. When a single job's EWMA exceeds the per-frame time
+    /// budget (`2 ms * workers`), bounded nanosecond credit carries across frames so remeshing
+    /// still makes paced progress instead of stalling at zero.
+    pub(super) fn requeue_budget_with(
+        &mut self,
+        room: usize,
+        upload_backlog: usize,
+        workers: usize,
+        ewma_mesh_nanos: Option<u64>,
+    ) -> usize {
+        if room == 0 || upload_backlog > UPLOAD_BACKLOG_LIMIT {
+            self.time_credit_ns = 0;
+            return 0;
+        }
+        let by_room = (room / 8).max(1);
+        let by_time = match ewma_mesh_nanos.filter(|&cost| cost > 0) {
+            None => {
+                self.time_credit_ns = 0;
+                MAX_REQUEUE_PER_FRAME
+            }
+            Some(cost) => {
+                let budget_ns = REQUEUE_TIME_BUDGET_NS.saturating_mul(workers.max(1) as u64);
+                if budget_ns >= cost {
+                    self.time_credit_ns = 0;
+                    (budget_ns / cost).min(MAX_REQUEUE_PER_FRAME as u64) as usize
+                } else {
+                    self.time_credit_ns = self.time_credit_ns.saturating_add(budget_ns);
+                    if self.time_credit_ns >= cost {
+                        self.time_credit_ns = (self.time_credit_ns - cost).min(budget_ns);
+                        1
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+        MAX_REQUEUE_PER_FRAME.min(by_room).min(by_time)
+    }
 }
 
 /// Sum `|net_benefit|` across the directions whose merge decision flipped (`diff` bitmask).
@@ -357,27 +401,6 @@ fn flip_score(sv: &SectionView, report: &GreedyReport, diff: u8) -> i64 {
         }
     }
     total
-}
-
-/// Per-frame policy remesh budget from current worker admission room, upload backlog, worker
-/// count, and EWMA mesh job duration.
-pub(super) fn greedy_requeue_budget_with(
-    room: usize,
-    upload_backlog: usize,
-    workers: usize,
-    ewma_mesh_nanos: Option<u64>,
-) -> usize {
-    if room == 0 || upload_backlog > UPLOAD_BACKLOG_LIMIT {
-        return 0;
-    }
-    let by_room = (room / 8).max(1);
-    let by_time = ewma_mesh_nanos
-        .filter(|&cost| cost > 0)
-        .map_or(MAX_REQUEUE_PER_FRAME, |cost| {
-            let budget_ns = REQUEUE_TIME_BUDGET_NS.saturating_mul(workers.max(1) as u64);
-            (budget_ns / cost).min(MAX_REQUEUE_PER_FRAME as u64) as usize
-        });
-    MAX_REQUEUE_PER_FRAME.min(by_room).min(by_time)
 }
 
 /// Assign per-job [`GreedyPlan`]s across a prepared mesh batch. Distant jobs that merge
@@ -408,12 +431,13 @@ impl Streaming {
     }
 
     pub(super) fn greedy_requeue_budget(
-        &self,
+        &mut self,
         room: usize,
         upload_backlog: usize,
         workers: usize,
     ) -> usize {
-        greedy_requeue_budget_with(room, upload_backlog, workers, job_stats::ewma_nanos(5))
+        self.greedy
+            .requeue_budget_with(room, upload_backlog, workers, job_stats::ewma_nanos(5))
     }
 
     pub(super) fn assign_greedy_plans(&self, batch: &mut [Queued], min_y: i32) {
@@ -888,11 +912,59 @@ mod tests {
 
     #[test]
     fn requeue_budget_respects_room_backlog_and_worker_time() {
-        assert_eq!(greedy_requeue_budget_with(0, 0, 4, None), 0);
-        assert_eq!(greedy_requeue_budget_with(64, 65, 4, None), 0);
-        assert_eq!(greedy_requeue_budget_with(4, 64, 4, None), 1);
-        assert_eq!(greedy_requeue_budget_with(128, 0, 4, Some(200_000)), 8);
-        assert_eq!(greedy_requeue_budget_with(128, 0, 2, Some(2_000_000)), 2);
-        assert_eq!(greedy_requeue_budget_with(16, 0, 4, Some(100_000)), 2);
+        let mut gov = GreedyGovernor::default();
+        assert_eq!(gov.requeue_budget_with(0, 0, 4, None), 0);
+        assert_eq!(gov.requeue_budget_with(64, 65, 4, None), 0);
+        assert_eq!(gov.requeue_budget_with(4, 64, 4, None), 1);
+        assert_eq!(gov.requeue_budget_with(128, 0, 4, Some(200_000)), 8);
+        assert_eq!(gov.requeue_budget_with(128, 0, 2, Some(2_000_000)), 2);
+        assert_eq!(gov.requeue_budget_with(16, 0, 4, Some(100_000)), 2);
+    }
+
+    #[test]
+    fn requeue_budget_carries_bounded_credit_above_frame_time_budget() {
+        let mut gov = GreedyGovernor::default();
+        // 1 worker (2 ms/frame budget) with 3 ms EWMA: frame 1 banks 2 ms (0), frame 2 reaches
+        // 4 ms (admits 1, carries 1 ms), frame 3 reaches 3 ms (admits 1, carries 0).
+        assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 0);
+        assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 1);
+        assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 1);
+        assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 0);
+
+        // Zero-budget guards still block and clear carried credit so it cannot stockpile while
+        // backlogged or out of worker room.
+        assert_eq!(gov.requeue_budget_with(0, 0, 1, Some(3_000_000)), 0);
+        assert_eq!(gov.requeue_budget_with(64, 65, 1, Some(3_000_000)), 0);
+        assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 0);
+        assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 1);
+    }
+
+    #[test]
+    fn committed_only_pair_report_stays_tracked_for_re_evaluation() {
+        let key = (2, 0, 0);
+        let mut world = world_with_columns(&[(2, 0)]);
+        let min_y = world.layout().min_y();
+        let alias = LevelAlias::NONE;
+        let t0 = Instant::now();
+        let mut gov = GreedyGovernor::default();
+
+        // A narrow Legacy mesh that committed only area-2 pairs sets `committed` with empty `dirs`.
+        let pair_only = GreedyReport {
+            dirs: [DirYield::default(); 6],
+            committed: 1 << 3,
+        };
+        assert!(pair_only.has_yield());
+        gov.record_when(true, key, &pair_only);
+        assert!(gov.entries.contains_key(&key));
+
+        // Once the first view arrives, Adaptive predicts 0 (saved < 4), so it dirties the section
+        // after DWELL to clear startup pairs.
+        gov.set_view(view_at([0.0, f64::from(min_y) + 30.0, 0.0], 1542.0), t0);
+        assert_eq!(gov.requeue_when(true, &mut world, min_y, &alias, t0, 8), 0);
+        assert_eq!(
+            gov.requeue_when(true, &mut world, min_y, &alias, t0 + DWELL, 8),
+            1
+        );
+        assert!(world.dirty_sections.contains(&key));
     }
 }

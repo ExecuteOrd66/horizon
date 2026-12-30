@@ -28,7 +28,7 @@ const MIN_Y: i32 = -8; // centres section sy=0 ([-8, +8]) on the Y=0 platform
 const SPRITE_SIZE: u32 = 16;
 const MIP_LEVELS: u32 = 5;
 const MAX_ANISO: u8 = 8;
-const DEFAULT_OUT: &str = "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/854af88b-25ed-42d6-b375-5555538f16e4/greedy";
+const DEFAULT_OUT: &str = "target/greedy_sampling_diff";
 
 const WGSL_PRELUDE: &str = "
 struct Globals { view_proj: mat4x4<f32>, filtering: vec4<f32>, hdr_light: vec4<f32> }
@@ -47,7 +47,8 @@ const SPRITE_SPLIT: u32 = 2048u;
 ";
 
 // Exact terrain.wgsl::sample_nearest tap-count heatmap.
-// Alpha encodes path: 0=sky, 1=HW 1-tap, 2=SW 1-tap mag, 3=SW 1-tap iso/mip, 4..10=2..8 SW taps.
+// Alpha encodes path + magnification:
+// 0=sky, 1=HW 1-tap mag, 2=HW 1-tap min, 3=SW 1-tap mag, 4=SW 1-tap iso/mip, 5..11=2..8 SW taps.
 const WGSL_ENTRYPOINTS: &str = "
 struct VsIn { @location(0) pos: vec3<f32>, @location(1) uv: vec2<f32> }
 struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> }
@@ -55,19 +56,22 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> }
 @fragment fn fs_color(in: VsOut) -> @location(0) vec4<f32> { return vec4(sprite(in.uv, 0u).rgb, 1.0); }
 @fragment fn fs_taps(in: VsOut) -> @location(0) vec4<f32> {
     let du = dpdx(in.uv); let dv = dpdy(in.uv); let uv = tile_uv(in.uv);
-    if !any(in.uv - uv >= vec2(0.5)) { return vec4(0.14, 0.42, 0.90, 1.0 / 255.0); }
     let du_sq = dot(du, du); let dv_sq = dot(dv, dv);
     let max_sq = max(du_sq, dv_sq); let min_sq = min(du_sq, dv_sq);
     let iso_lod = max(0.0, 0.5 * log2(max(max_sq, 1e-36)) + globals.filtering.w);
+    if !any(in.uv - uv >= vec2(0.5)) {
+        let hw_code = select(2.0, 1.0, iso_lod <= 0.0) / 255.0;
+        return vec4(0.14, 0.42, 0.90, hw_code);
+    }
     let max_aniso = min(globals.hdr_light.x, 8.0);
-    if iso_lod <= 0.0 { return vec4(0.10, 0.78, 0.86, 2.0 / 255.0); }
-    if max_aniso <= 1.0 || max_sq <= min_sq * 1.5625 { return vec4(0.10, 0.78, 0.86, 3.0 / 255.0); }
+    if iso_lod <= 0.0 { return vec4(0.10, 0.78, 0.86, 3.0 / 255.0); }
+    if max_aniso <= 1.0 || max_sq <= min_sq * 1.5625 { return vec4(0.10, 0.78, 0.86, 4.0 / 255.0); }
     let ratio = sqrt(max_sq / max(min_sq, 1e-36));
     let eff_min_sq = max(min_sq, max_sq / (max_aniso * max_aniso));
     let lod = max(0.0, 0.5 * log2(max(eff_min_sq, 1e-36)) + globals.filtering.w);
-    if globals.filtering.z > 0.0 && floor(lod) >= globals.filtering.z { return vec4(0.10, 0.78, 0.86, 3.0 / 255.0); }
+    if globals.filtering.z > 0.0 && floor(lod) >= globals.filtering.z { return vec4(0.10, 0.78, 0.86, 4.0 / 255.0); }
     let taps = u32(clamp(round(ratio), 2.0, max_aniso));
-    let code = f32(taps + 2u) / 255.0;
+    let code = f32(taps + 3u) / 255.0;
     if taps <= 4u { return vec4(0.95, 0.82, 0.14, code); }
     if taps <= 6u { return vec4(0.96, 0.48, 0.10, code); }
     return vec4(0.92, 0.12, 0.14, code);
@@ -484,12 +488,12 @@ fn analyze(
         let code = taps_px[i + 3];
         if code > 0 {
             floor += 1;
-            if code >= 2 {
+            if code >= 3 {
                 tiled += 1;
             }
-            if code >= 4 {
+            if code >= 5 {
                 sw_af += 1;
-                tap_sum += u64::from(code - 2);
+                tap_sum += u64::from(code - 3);
             } else {
                 tap_sum += 1;
             }
@@ -505,7 +509,7 @@ fn analyze(
         max_d = max_d.max(d);
         if d > 8 {
             over8 += 1;
-            if code <= 2 {
+            if code == 1 || code == 3 {
                 over8_mag += 1;
             }
             out[i..i + 4].copy_from_slice(&[255, 32, 32, 255]);

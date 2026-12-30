@@ -22,4 +22,15 @@ impl Renderer {
         let msaa = self.msaa_samples() > 1;
         (filtering, max_aniso, sprite_texels, msaa)
     }
+
+    /// The renderer's effective TAA upscaling ratio (`1.0` when TAA is disabled, held at native
+    /// resolution for a native pack, or failed to initialise its pipeline).
+    pub fn greedy_upscale_ratio(&self) -> f32 {
+        let ratio = self.world_post.taa_upscale();
+        if ratio.is_finite() {
+            ratio.clamp(1.0, 4.0)
+        } else {
+            1.0
+        }
+    }
 }

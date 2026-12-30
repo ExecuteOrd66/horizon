@@ -102,9 +102,10 @@ pub struct GreedyReport {
 }
 
 impl GreedyReport {
-    /// Whether any direction found mergeable rects.
+    /// Whether any direction found mergeable rects or committed merged quads (including narrow
+    /// area-2 pairs committed under `GreedyPlan::Legacy`).
     pub fn has_yield(&self) -> bool {
-        self.dirs.iter().any(|d| d.merged >= 2)
+        self.committed != 0 || self.dirs.iter().any(|d| d.merged >= 2)
     }
 }
 

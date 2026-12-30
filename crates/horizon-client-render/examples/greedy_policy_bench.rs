@@ -260,6 +260,9 @@ fn bench_view(scene: &Scene, view: &GreedyView, mode: u8) -> (usize, usize, usiz
         for &(key, ref verts) in &scene.sections {
             mesh.clear();
             mesh.solid.extend_from_slice(verts);
+            tints.clear();
+            tints.extend(verts.iter().step_by(4).map(|v| tint_of(v.layer)));
+            mesh.set_solid_tints(&tints);
             let sv = section_view(view, key, 0);
             mesh.set_greedy_plan(if mode == 2 {
                 GreedyPlan::Adaptive { view: sv, prev: 0 }
@@ -281,11 +284,15 @@ fn bench_view(scene: &Scene, view: &GreedyView, mode: u8) -> (usize, usize, usiz
                 } else {
                     recs.len() * 24
                 };
-                narrow::narrow(&mut recs, q, &[]);
-                narrow_b += if recs.is_empty() {
-                    q * 96
+                narrow_b += if mesh.packed.is_empty() {
+                    narrow::narrow(&mut recs, q, &[]);
+                    if recs.is_empty() {
+                        q * 96
+                    } else {
+                        recs.len() * 24
+                    }
                 } else {
-                    recs.len() * 24
+                    mesh.packed.len() * 24
                 };
                 let rep = mesh.greedy_report();
                 for d in 0..6 {

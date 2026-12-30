@@ -890,6 +890,13 @@ impl SectionMesh {
         &self.greedy_report
     }
 
+    /// Supplies per-quad tint metadata for synthetic meshes before [`Self::sort_solid`] so compact
+    /// and narrow packing run the same layout path as normal mesher output.
+    pub fn set_solid_tints(&mut self, tints: &[u32]) {
+        self.solid_tints.clear();
+        self.solid_tints.extend_from_slice(tints);
+    }
+
     /// Sorts the solid quads by the side they face, for the renderer to
     /// leave out those facing away from the eye (`sides`).
     /// Then lays them out compactly (`packed`) while the renderer reads that.

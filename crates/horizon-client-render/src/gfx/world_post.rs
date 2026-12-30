@@ -570,7 +570,7 @@ impl Post {
     }
 
     /// The upscaling TAA applies: `upscale`, or 1 while it is held.
-    fn taa_upscale(&self) -> f32 {
+    pub(super) fn taa_upscale(&self) -> f32 {
         if self.upscale_held { 1.0 } else { self.upscale }
     }
 
