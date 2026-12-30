@@ -345,10 +345,14 @@ impl Vegetation {
         if width >= 16 {
             let n = hash(self.seed, x.div_euclid(4), z.div_euclid(4));
             let tree = choose(n);
-            let coverage = 1.
-                - (-total * f64::from(tree.radius * tree.radius) * std::f64::consts::PI / 256.)
-                    .exp();
-            if coverage >= 0.25 {
+            // Original:
+            //   let coverage = 1.
+            //       - (-total * f64::from(tree.radius * tree.radius) * std::f64::consts::PI / 256.)
+            //           .exp();
+            //   if coverage >= 0.25 { ... }
+            // Equivalent algebraic form: `total * r^2 >= 256 * ln(4/3) / PI`.
+            const MIN_TOTAL_RADIUS_SQ: f64 = 23.442_444_221_246_308;
+            if total * f64::from(tree.radius * tree.radius) >= MIN_TOTAL_RADIUS_SQ {
                 let height = tree.height + ((n >> 32) & 1) as i32;
                 // The cell's representative tree stands in it: its trunk
                 // is drawn under the crown.

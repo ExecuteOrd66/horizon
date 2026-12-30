@@ -48,10 +48,40 @@ pub(super) fn orient(
     roll: f32,
     camera: Quat,
 ) -> Quat {
-    let rolled = |q: Quat| q * Quat::from_rotation_z(roll);
+    // Original: `let rolled = |q: Quat| q * Quat::from_rotation_z(roll);`
+    // Skipping `from_rotation_z(0.0)` avoids a `sincosf` call for unrolled quads.
+    let rolled = |q: Quat| {
+        if roll == 0.0 {
+            q
+        } else {
+            q * Quat::from_rotation_z(roll)
+        }
+    };
     match mode {
         Orientation::Camera => rolled(camera),
-        Orientation::AroundY => rolled(Quat::from_rotation_y((-center.x).atan2(-center.z))),
+        Orientation::AroundY => {
+            // Original: `rolled(Quat::from_rotation_y((-center.x).atan2(-center.z)))`.
+            // Exact half-angle quaternion for Y-rotation to angle `theta = atan2(-center.x, -center.z)`:
+            // `Quat::from_xyzw(0, sin(theta/2), 0, cos(theta/2))` without `atan2f` or `sincosf`.
+            let (sx, cz) = (-center.x, -center.z);
+            let h = (sx * sx + cz * cz).sqrt();
+            let q = if h == 0.0 {
+                Quat::IDENTITY
+            } else {
+                let c = cz / h;
+                if c >= 0.0 {
+                    let w = (0.5 * (1.0 + c)).sqrt();
+                    let y = (sx / h) / (2.0 * w);
+                    Quat::from_xyzw(0.0, y, 0.0, w)
+                } else {
+                    let ay = (0.5 * (1.0 - c)).sqrt();
+                    let y = ay.copysign(sx);
+                    let w = (sx.abs() / h) / (2.0 * ay);
+                    Quat::from_xyzw(0.0, y, 0.0, w)
+                }
+            };
+            rolled(q)
+        }
         Orientation::Flat => rolled(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
         Orientation::Fixed => rolled(Quat::IDENTITY),
         Orientation::Movement => {
@@ -138,23 +168,45 @@ fn unit(seed: u64, i: u64) -> f64 {
 
 /// Where a record's particle is after `t` ticks, and how fast it moves: gravity pulls down,
 /// friction (`friction` kept per tick, as a continuous drag) slows it toward a terminal velocity.
+#[cfg(test)]
 fn motion(gpu: &Gpu, position: [f64; 3], velocity: [f64; 3], t: f64) -> ([f64; 3], [f64; 3]) {
     let drag = if gpu.friction > 0.0 && gpu.friction < 1.0 {
         -gpu.friction.ln()
     } else {
         0.0
     };
-    let gravity = [0.0, -gpu.gravity, 0.0];
+    motion_with_drag(gpu.gravity, drag, position, velocity, t)
+}
+
+#[inline]
+fn motion_with_drag(
+    gravity_y: f64,
+    drag: f64,
+    position: [f64; 3],
+    velocity: [f64; 3],
+    t: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let gravity = [0.0, -gravity_y, 0.0];
     let mut at = [0.0; 3];
     let mut moving = [0.0; 3];
-    for i in 0..3 {
-        let (v, g) = (velocity[i], gravity[i]);
-        if drag > 1.0e-9 {
-            let e = (-drag * t).exp();
-            at[i] = position[i] + v * (1.0 - e) / drag + g * (t / drag - (1.0 - e) / (drag * drag));
-            moving[i] = v * e + g * (1.0 - e) / drag;
-        } else {
-            at[i] = position[i] + v * t + 0.5 * g * t * t;
+    if drag > 1.0e-9 {
+        // Original: `let e = (-drag * t).exp();` inside the 3-axis loop.
+        // Hoisted once per record and approximated via 5th-order range-reduced `exp_f32`
+        // (max rel err < 5e-7; flushes to 0.0 beyond -87.3, matching terminal velocity).
+        let e = f64::from(crate::fast_math::exp_f32((-drag * t) as f32));
+        let inv_drag = 1.0 / drag;
+        let one_minus_e_over_drag = (1.0 - e) * inv_drag;
+        let gravity_pos_coeff = (t - one_minus_e_over_drag) * inv_drag;
+        for i in 0..3 {
+            let (v, g) = (velocity[i], gravity[i]);
+            at[i] = position[i] + v * one_minus_e_over_drag + g * gravity_pos_coeff;
+            moving[i] = v * e + g * one_minus_e_over_drag;
+        }
+    } else {
+        let half_t2 = 0.5 * t * t;
+        for i in 0..3 {
+            let (v, g) = (velocity[i], gravity[i]);
+            at[i] = position[i] + v * t + g * half_t2;
             moving[i] = v + g * t;
         }
     }
@@ -250,13 +302,20 @@ impl Store {
         };
         let (count, area) = gpu.area.map_or((1, [0.0; 3]), |(size, n)| (n, size));
         let frames = gpu.frames.max(1);
+        let drag = if gpu.friction > 0.0 && gpu.friction < 1.0 {
+            -gpu.friction.ln()
+        } else {
+            0.0
+        };
+        let has_sway = gpu.sway != 0.0;
         for r in &self.records {
             let t = (now.saturating_sub(r.spawn)) as f32 + partial;
             if t >= r.lifetime {
                 continue;
             }
             let life = (t / r.lifetime).clamp(0.0, 1.0);
-            let (at, moving) = motion(gpu, r.position, r.velocity, f64::from(t));
+            let (at, moving) =
+                motion_with_drag(gpu.gravity, drag, r.position, r.velocity, f64::from(t));
             // Fading in and out, and the colour and size toward their ends.
             let [fade_in, fade_out] = gpu.fade.map(|f| f as f32);
             let mut alpha = r.rgba[3];
@@ -291,9 +350,16 @@ impl Store {
                 } else {
                     [0.0; 3]
                 };
-                let phase = unit(r.seed, quad * 8 + 4) * std::f64::consts::TAU;
-                let sway = gpu.sway * (f64::from(t) * 0.1 + phase).sin();
-                let sway_z = gpu.sway * (f64::from(t) * 0.07 + phase).cos();
+                // Skip per-quad `sin`/`cos` when `gpu.sway == 0.0`.
+                let (sway, sway_z) = if has_sway {
+                    let phase = unit(r.seed, quad * 8 + 4) * std::f64::consts::TAU;
+                    (
+                        gpu.sway * (f64::from(t) * 0.1 + phase).sin(),
+                        gpu.sway * (f64::from(t) * 0.07 + phase).cos(),
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
                 let world = [
                     at[0] + offset[0] + sway,
                     at[1] + offset[1],
