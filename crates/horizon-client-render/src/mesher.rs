@@ -109,6 +109,11 @@ pub struct SectionMesh {
     /// Merge this mesh's faces in `sort_solid` without the Greedy Meshing option: a distant
     /// section of Simplify Chunks Past.
     pub(crate) merge: bool,
+    /// Near-terrain adaptive greedy-meshing plan for `sort_solid`.
+    pub(crate) greedy: greedy_policy::GreedyPlan,
+    /// Per-direction merge yield and committed-direction bitmask from the last adaptive
+    /// `sort_solid` pass.
+    pub greedy_report: greedy_policy::GreedyReport,
     /// VisGraph: bit `a * 6 + b` is set when faces `a` and `b` (Direction
     /// order) are connected through non-opaque blocks.
     pub visibility: u64,
@@ -151,6 +156,8 @@ impl Default for SectionMesh {
             solid_tints: Vec::new(),
             solid_greedy: Vec::new(),
             merge: false,
+            greedy: greedy_policy::GreedyPlan::Legacy,
+            greedy_report: greedy_policy::GreedyReport::default(),
             visibility: ALL_VISIBLE,
             block_entities: Vec::new(),
             lights: Vec::new(),

@@ -83,6 +83,8 @@ fn copy(mesh: &SectionMesh) -> SectionMesh {
         solid_tints: Vec::new(),
         solid_greedy: Vec::new(),
         merge: false,
+        greedy: mesh.greedy,
+        greedy_report: mesh.greedy_report,
         solid_looks: mesh.solid_looks.clone(),
         translucent_looks: mesh.translucent_looks.clone(),
         visibility: mesh.visibility,

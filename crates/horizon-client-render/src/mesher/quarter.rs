@@ -349,11 +349,11 @@ mod quarter_tests {
             ..Default::default()
         };
 
-        pairs_unmerged.greedy_merge_solid_inner(true);
+        pairs_unmerged.greedy_merge_solid_inner(true, greedy_policy::GreedyPlan::Legacy);
         assert_eq!(pairs_unmerged.solid.len() / 4, 48);
         assert!(pairs_unmerged.solid_greedy.is_empty());
 
-        pairs_eager.greedy_merge_solid_inner(false);
+        pairs_eager.greedy_merge_solid_inner(false, greedy_policy::GreedyPlan::Legacy);
         assert_eq!(pairs_eager.solid.len() / 4, 40);
 
         let (unmerged_ok, unmerged_packed) = pack_narrow(&pairs_unmerged);
@@ -387,7 +387,7 @@ mod quarter_tests {
             }
         }
         let (base_ok, base_packed) = pack_narrow(&patches);
-        patches.greedy_merge_solid_inner(true);
+        patches.greedy_merge_solid_inner(true, greedy_policy::GreedyPlan::Legacy);
         assert_eq!(patches.solid.len() / 4, 40);
         assert_eq!(
             patches
@@ -430,7 +430,7 @@ mod quarter_tests {
                 .solid_tints
                 .extend_from_slice(&[packed::WHITE; 2]);
         }
-        wide_pairs.greedy_merge_solid_inner(true);
+        wide_pairs.greedy_merge_solid_inner(true, greedy_policy::GreedyPlan::Legacy);
         assert_eq!(wide_pairs.solid.len() / 4, 16);
         let (wide_narrow_ok, wide_packed) = pack_narrow(&wide_pairs);
         assert!(!wide_narrow_ok);
@@ -481,8 +481,151 @@ mod quarter_tests {
                 .extend_from_slice(&make_quad(x, z, OPAQUE_LAYER | 1, 0xFFFF_FFFF));
             strip.solid_tints.push(packed::WHITE);
         }
-        strip.greedy_merge_solid_inner(true);
+        strip.greedy_merge_solid_inner(true, greedy_policy::GreedyPlan::Legacy);
         assert_eq!(strip.solid.len() / 4, 2);
         assert_eq!(strip.solid_greedy, [[1, 1], [1, 4]]);
+    }
+
+    fn floor_and_wall_mesh() -> SectionMesh {
+        let mut mesh = SectionMesh::default();
+        // 16x16 floor on y = 1 (axis = 1, dir = 1 -> dir6 = 3).
+        for z in 0..16 {
+            for x in 0..16 {
+                mesh.solid.extend_from_slice(&terrain_quad(
+                    [x as f32, 1.0, z as f32],
+                    OPAQUE_LAYER | 1,
+                    0xFFFF_FFFF,
+                ));
+                mesh.solid_tints.push(packed::WHITE);
+            }
+        }
+        for z in 0..16 {
+            for y in 2..6 {
+                let (y, z) = (y as f32, z as f32);
+                let q = [
+                    TerrainVertex {
+                        pos: [1.0, y, z],
+                        uv: [0, 0],
+                        layer: OPAQUE_LAYER | 2,
+                        light: 0x00F0,
+                        color: 0xFFFF_FFFF,
+                    },
+                    TerrainVertex {
+                        pos: [1.0, y + 1.0, z],
+                        uv: [32768, 0],
+                        layer: OPAQUE_LAYER | 2,
+                        light: 0x00F0,
+                        color: 0xFFFF_FFFF,
+                    },
+                    TerrainVertex {
+                        pos: [1.0, y + 1.0, z + 1.0],
+                        uv: [32768, 32768],
+                        layer: OPAQUE_LAYER | 2,
+                        light: 0x00F0,
+                        color: 0xFFFF_FFFF,
+                    },
+                    TerrainVertex {
+                        pos: [1.0, y, z + 1.0],
+                        uv: [0, 32768],
+                        layer: OPAQUE_LAYER | 2,
+                        light: 0x00F0,
+                        color: 0xFFFF_FFFF,
+                    },
+                ];
+                mesh.solid.extend_from_slice(&q);
+                mesh.solid_tints.push(packed::WHITE);
+            }
+        }
+        mesh
+    }
+
+    #[test]
+    fn adaptive_commits_only_directions_that_pay_and_reports_reverted_yield() {
+        let mut mesh = floor_and_wall_mesh();
+        let view = greedy_policy::SectionView {
+            scale_q: 104,
+            cos_q: [240, 64, 0],
+            af: 8,
+            texel_log2: 4,
+            msaa: false,
+        };
+        mesh.greedy_merge_solid_inner(false, greedy_policy::GreedyPlan::Adaptive { view, prev: 0 });
+
+        // Floor (dir 3) is vetoed in the AF band; wall (dir 0) is magnified and commits.
+        assert_eq!(mesh.solid.len() / 4, 257);
+        assert_eq!(mesh.greedy_report().committed, 1 << 0);
+        assert_eq!(mesh.greedy_report().dirs[3].merged, 256);
+        assert_eq!(mesh.greedy_report().dirs[3].rects, 1);
+        assert_eq!(mesh.greedy_report().dirs[0].merged, 64);
+        assert_eq!(mesh.greedy_report().dirs[0].rects, 1);
+
+        // Legacy skips scoring/reporting overhead and merges both directions.
+        let mut legacy = floor_and_wall_mesh();
+        legacy.greedy_merge_solid_inner(false, greedy_policy::GreedyPlan::Legacy);
+        assert_eq!(legacy.solid.len() / 4, 2);
+        assert_eq!(
+            legacy.greedy_report(),
+            &greedy_policy::GreedyReport::default()
+        );
+    }
+
+    #[test]
+    fn narrow_pairs_stay_merged_in_legacy_and_unmerged_in_adaptive() {
+        let make_pair = |y: f32| {
+            let mut m = SectionMesh::default();
+            for x in [0.0f32, 1.0] {
+                m.solid.extend_from_slice(&[
+                    TerrainVertex {
+                        pos: [x, y, 0.0],
+                        uv: [0, 0],
+                        layer: OPAQUE_LAYER | 1,
+                        light: 0x00F0,
+                        color: 0xFFFF_FFFF,
+                    },
+                    TerrainVertex {
+                        pos: [x, y, 1.0],
+                        uv: [0, 32768],
+                        layer: OPAQUE_LAYER | 1,
+                        light: 0x00F0,
+                        color: 0xFFFF_FFFF,
+                    },
+                    TerrainVertex {
+                        pos: [x + 1.0, y, 1.0],
+                        uv: [32768, 32768],
+                        layer: OPAQUE_LAYER | 1,
+                        light: 0x00F0,
+                        color: 0xFFFF_FFFF,
+                    },
+                    TerrainVertex {
+                        pos: [x + 1.0, y, 0.0],
+                        uv: [32768, 0],
+                        layer: OPAQUE_LAYER | 1,
+                        light: 0x00F0,
+                        color: 0xFFFF_FFFF,
+                    },
+                ]);
+                m.solid_tints.push(packed::WHITE);
+            }
+            m
+        };
+        let mut legacy = make_pair(1.0);
+        legacy.greedy_merge_solid_inner(true, greedy_policy::GreedyPlan::Legacy);
+        assert_eq!(legacy.solid.len() / 4, 1);
+
+        let mut adaptive = make_pair(1.0);
+        adaptive.greedy_merge_solid_inner(
+            true,
+            greedy_policy::GreedyPlan::Adaptive {
+                view: greedy_policy::SectionView {
+                    scale_q: 48,
+                    cos_q: [255, 255, 255],
+                    af: 0,
+                    texel_log2: 4,
+                    msaa: false,
+                },
+                prev: 0,
+            },
+        );
+        assert_eq!(adaptive.solid.len() / 4, 2);
     }
 }

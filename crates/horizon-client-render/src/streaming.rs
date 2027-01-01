@@ -55,6 +55,7 @@ mod forced;
 mod forced_cover;
 mod forced_ring;
 mod generation_scan;
+pub mod greedy_policy;
 pub mod immediate_mesh;
 mod job_order;
 mod light_backlog;
@@ -317,6 +318,8 @@ pub struct Streaming {
     pub distant_detail: DistantDetail,
     /// The Simplify Lighting Past setting and the columns it applies to.
     pub distant_light: DistantDetail,
+    /// Adaptive near-terrain greedy meshing governor.
+    pub greedy: greedy_policy::GreedyGovernor,
     /// Incremental relighting of block edits on lit chunks (see `light::relight`).
     light_tables: Arc<LightTables>,
     /// Applied edits by sequence: a light job snapshotted before one near it is out of date.
@@ -547,6 +550,7 @@ impl Streaming {
             leaf_culling: LeafCullingMode::Off,
             distant_detail: DistantDetail::default(),
             distant_light: DistantDetail::default(),
+            greedy: greedy_policy::GreedyGovernor::default(),
             light_tables,
             light_log: Vec::new(),
             light_edit_sequence: 0,
@@ -1539,6 +1543,9 @@ fn worker_fixture() -> (crate::mesher::source_tests::Scratch, Arc<WorkerContext>
 #[cfg(test)]
 #[path = "streaming/tests/cover_tests.rs"]
 mod cover_tests;
+#[cfg(test)]
+#[path = "streaming/tests/greedy_policy_tests.rs"]
+mod greedy_policy_tests;
 #[cfg(test)]
 #[path = "streaming/tests/reload_tests.rs"]
 mod reload_tests;

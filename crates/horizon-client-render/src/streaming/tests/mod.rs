@@ -1734,6 +1734,7 @@ fn air_mesh_settings() -> MeshSettings {
         distant: false,
         merge_distant: false,
         flat_light: false,
+        greedy: Default::default(),
     }
 }
 

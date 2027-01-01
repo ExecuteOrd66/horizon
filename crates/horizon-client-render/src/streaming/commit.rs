@@ -270,6 +270,15 @@ impl Streaming {
                     // Meshed in full though it could have waited: it had block entities.
                     if !mesh.deferred {
                         self.deferral.keep(x, sy, z);
+                        if mesh.merge {
+                            self.greedy.forget((x, sy, z));
+                        } else {
+                            let has_solid = !mesh.solid.is_empty() || !mesh.packed.is_empty();
+                            self.greedy
+                                .record_mesh((x, sy, z), &mesh.greedy_report, has_solid);
+                        }
+                    } else {
+                        self.greedy.forget((x, sy, z));
                     }
                     resume.uploads.push(((x, sy, z), mesh));
                 }
@@ -863,6 +872,14 @@ impl Streaming {
             let fit = budget * workers as u64 / cost;
             room = room.max(fit.min(REFILL_LIMIT as u64) as usize);
         }
+        let greedy_budget = self.greedy_requeue_budget(room, self.upload_backlog, workers);
+        self.greedy.requeue(
+            world,
+            world.layout().min_y(),
+            &self.alias,
+            now,
+            greedy_budget,
+        );
         // Column by column: skip scanning dirty columns entirely when no mesh
         // room is available or nothing is dirty.
         if room > 0 && !world.dirty_sections.is_empty() {
@@ -973,6 +990,11 @@ impl Streaming {
                 &mut batch,
             );
             self.meshed_total += resolved as u64;
+            if resolved > 0 {
+                for &((x, sy, z), _) in &uploads[uploads.len() - resolved..] {
+                    self.greedy.forget((x, sy, z));
+                }
+            }
             for job in &mut batch {
                 if let Job::Mesh(x, _, z, .., settings) = &mut job.job {
                     settings.distant =
@@ -984,6 +1006,7 @@ impl Streaming {
                 }
             }
             self.restore_mesh_priority = lower_extra_mesh_priority(&mut batch, usual);
+            self.assign_greedy_plans(&mut batch, world.layout().min_y());
             if !batch.is_empty() || !cancelled.is_empty() {
                 let mut queue = self.shared.queue.lock().unwrap();
                 if !cancelled.is_empty() {

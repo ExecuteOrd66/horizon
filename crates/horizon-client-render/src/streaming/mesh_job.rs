@@ -73,6 +73,7 @@ pub(super) fn mesh_section(
         mesh.apply_block_layers(&settings.block_layers, &context.tables);
     }
     mesh.merge = simple || flat;
+    mesh.greedy = settings.greedy;
     mesh.sort_solid_for_frame(settings.looks);
     *faces = Some((context.tables.clone(), mesher.visibility));
     mesh
@@ -107,6 +108,7 @@ impl Streaming {
                 && packed::packing()
                 && packed::greedy_decodable(),
             flat_light: false,
+            greedy: Default::default(),
         }
     }
 }
@@ -174,6 +176,7 @@ mod tests {
             distant,
             merge_distant: false,
             flat_light: false,
+            greedy: Default::default(),
         }
     }
 

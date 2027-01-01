@@ -42,6 +42,8 @@ pub(super) struct MeshSettings {
     pub(super) merge_distant: bool,
     /// Lit flat and merged (Simplify Lighting Past).
     pub(super) flat_light: bool,
+    /// Per-section adaptive greedy meshing plan (`Legacy` for distant/disabled jobs).
+    pub(super) greedy: crate::mesher::greedy_policy::GreedyPlan,
 }
 pub(super) enum Job {
     /// A chunk to read or generate, and the [`Tenure::since`] it is read under.

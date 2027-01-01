@@ -728,6 +728,7 @@ pub(crate) mod frame_targets;
 mod frustum;
 mod gpu_culling;
 mod gpu_wait;
+mod greedy_view;
 mod hdr;
 mod hdr_icc;
 mod hdr_start;
