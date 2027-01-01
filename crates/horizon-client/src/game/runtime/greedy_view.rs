@@ -52,6 +52,33 @@ impl Game<'_> {
             Instant::now(),
         );
     }
+
+    /// Seed the adaptive greedy meshing view from the spawn/saved position before initial
+    /// chunks mesh behind the loading screen, avoiding a second pass on join.
+    pub(crate) fn seed_greedy_view_if_unset(&mut self) {
+        if self.streaming.greedy.has_view() {
+            return;
+        }
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let size = [renderer.config.width, renderer.config.height];
+        let eye = if let Some(player) = &self.player {
+            DVec3::new(
+                player.position.x,
+                player.position.y + 1.62,
+                player.position.z,
+            )
+        } else if let Some(pos) = self.level.position {
+            DVec3::new(pos[0], pos[1] + 1.62, pos[2])
+        } else if let Some(spawn) = self.spawn {
+            DVec3::new(spawn.x, spawn.y + 1.62, spawn.z)
+        } else {
+            let (cx, cz) = self.streaming.center;
+            DVec3::new(f64::from(cx * 16 + 8), 80.0, f64::from(cz * 16 + 8))
+        };
+        self.feed_greedy_view(eye, self.settings.fov, size);
+    }
 }
 
 #[cfg(test)]

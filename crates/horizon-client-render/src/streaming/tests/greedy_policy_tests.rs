@@ -357,9 +357,8 @@ fn awaiting_entry_does_not_requeue_until_record_or_forget() {
 }
 
 /// Without opt-in or without a view, the governor is inactive and returns `Legacy`;
-/// when opt-in is off, it keeps no entries and clears any buffered ones. Non-empty
-/// load-screen sections meshed under zero-overhead `Legacy` before the first view are
-/// queued for paced `Adaptive` re-evaluation once a view arrives.
+/// empty `Legacy` reports before a view arrives are not stored (avoiding a second mesh pass
+/// on join), and when opt-in is off it clears any tracked entries.
 #[test]
 fn inactive_without_opt_in_or_view_gives_legacy_and_keeps_no_entries() {
     let mut world = world_with_columns(&[(12, 0)]);
@@ -370,35 +369,31 @@ fn inactive_without_opt_in_or_view_gives_legacy_and_keeps_no_entries() {
     let empty_report = GreedyReport::default();
 
     let mut gov = GreedyGovernor::default();
+    assert!(!gov.has_view());
     assert!(!gov.active_when(true));
     assert_eq!(gov.plan_when(true, key, min_y, &alias), GreedyPlan::Legacy);
-    gov.record_mesh_when(true, key, &empty_report, true);
-    assert_eq!(gov.entries.len(), 1);
+    gov.record_when(true, key, &empty_report);
+    assert!(gov.entries.is_empty());
     assert_eq!(gov.requeue_when(true, &mut world, min_y, &alias, t0, 8), 0);
 
     gov.set_view(view_at([0.0, f64::from(min_y) + 30.0, 0.0], 1542.0), t0);
+    assert!(gov.has_view());
     assert!(gov.active_when(true));
     assert!(matches!(
         gov.plan_when(true, key, min_y, &alias),
-        GreedyPlan::Adaptive { prev: 0x3F, .. }
+        GreedyPlan::Adaptive { prev: 0, .. }
     ));
 
-    // After DWELL, the pre-view Legacy section is dirtied for Adaptive re-evaluation.
-    assert_eq!(gov.requeue_when(true, &mut world, min_y, &alias, t0, 8), 0);
-    assert_eq!(
-        gov.requeue_when(true, &mut world, min_y, &alias, t0 + DWELL, 8),
-        1
-    );
-    assert!(world.dirty_sections.contains(&key));
-
-    // With opt-in disabled: inactive, Legacy, requeue clears buffered entries, and record
-    // stores nothing.
+    // Recording a real yield tracks the section; turning opt-in off clears entries and scan.
+    let report = up_report(16, 16, true);
+    gov.record_when(true, key, &report);
+    assert_eq!(gov.entries.len(), 1);
     assert!(!gov.active_when(false));
     assert_eq!(gov.plan_when(false, key, min_y, &alias), GreedyPlan::Legacy);
     assert_eq!(gov.requeue_when(false, &mut world, min_y, &alias, t0, 8), 0);
     assert!(gov.entries.is_empty());
     assert!(gov.scan.is_empty());
-    gov.record_mesh_when(false, key, &up_report(16, 16, true), true);
+    gov.record_when(false, key, &report);
     assert!(gov.entries.is_empty());
     assert!(gov.scan.is_empty());
 }
@@ -462,27 +457,61 @@ fn distant_jobs_keep_legacy() {
 
 #[test]
 fn requeue_budget_respects_room_backlog_and_worker_time() {
+    let dt = Duration::from_micros(16_667);
     let mut gov = GreedyGovernor::default();
-    assert_eq!(gov.requeue_budget_with(0, 0, 4, None), 0);
-    assert_eq!(gov.requeue_budget_with(64, 65, 4, None), 0);
-    assert_eq!(gov.requeue_budget_with(4, 64, 4, None), 1);
-    assert_eq!(gov.requeue_budget_with(128, 0, 4, Some(200_000)), 8);
-    assert_eq!(gov.requeue_budget_with(128, 0, 2, Some(2_000_000)), 2);
-    assert_eq!(gov.requeue_budget_with(16, 0, 4, Some(100_000)), 2);
+    assert_eq!(gov.requeue_budget_with(0, 0, 4, None, dt), 0);
+    assert_eq!(gov.requeue_budget_with(64, 65, 4, None, dt), 0);
+    assert_eq!(gov.requeue_budget_with(4, 64, 4, None, dt), 1);
+    assert_eq!(gov.requeue_budget_with(128, 0, 4, Some(200_000), dt), 8);
+    assert_eq!(gov.requeue_budget_with(128, 0, 2, Some(2_000_000), dt), 2);
+    assert_eq!(gov.requeue_budget_with(16, 0, 4, Some(100_000), dt), 2);
 }
 
 #[test]
 fn requeue_budget_carries_bounded_credit_above_frame_time_budget() {
+    let dt = Duration::from_millis(16);
     let mut gov = GreedyGovernor::default();
-    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 0);
-    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 1);
-    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 1);
-    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 0);
+    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000), dt), 0);
+    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000), dt), 1);
+    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000), dt), 1);
+    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000), dt), 0);
 
-    assert_eq!(gov.requeue_budget_with(0, 0, 1, Some(3_000_000)), 0);
-    assert_eq!(gov.requeue_budget_with(64, 65, 1, Some(3_000_000)), 0);
-    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 0);
-    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000)), 1);
+    assert_eq!(gov.requeue_budget_with(0, 0, 1, Some(3_000_000), dt), 0);
+    assert_eq!(gov.requeue_budget_with(64, 65, 1, Some(3_000_000), dt), 0);
+    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000), dt), 0);
+    assert_eq!(gov.requeue_budget_with(64, 0, 1, Some(3_000_000), dt), 1);
+}
+
+/// 1 second at 60 fps and 1 second at 240 fps admit the same total remesh budget, both when
+/// rate-limited (fast jobs) and when worker-time-limited (slower jobs).
+#[test]
+fn requeue_budget_is_invariant_across_60_and_240_fps() {
+    let simulate = |fps: u64, workers: usize, ewma_ns: Option<u64>| -> usize {
+        let mut gov = GreedyGovernor::default();
+        let t0 = Instant::now();
+        let mut total = 0usize;
+        for frame in 1..=fps {
+            let t = t0 + Duration::from_nanos(frame * 1_000_000_000 / fps);
+            total += gov.requeue_budget_at(128, 0, workers, ewma_ns, t);
+        }
+        total
+    };
+
+    // Rate-limited (fast 200 us jobs): ~480 sections/sec at both 60 and 240 fps.
+    let rate_60 = simulate(60, 4, Some(200_000));
+    let rate_240 = simulate(240, 4, Some(200_000));
+    assert!(
+        rate_60.abs_diff(rate_240) <= 8,
+        "rate-limited 60 fps ({rate_60}) vs 240 fps ({rate_240}) should match within 1 burst"
+    );
+
+    // Time-limited (2 ms jobs, 2 workers -> 250 ms/s budget -> ~125 jobs/s at both 60 and 240 fps).
+    let time_60 = simulate(60, 2, Some(2_000_000));
+    let time_240 = simulate(240, 2, Some(2_000_000));
+    assert!(
+        time_60.abs_diff(time_240) <= 4,
+        "time-limited 60 fps ({time_60}) vs 240 fps ({time_240}) should match"
+    );
 }
 
 #[test]

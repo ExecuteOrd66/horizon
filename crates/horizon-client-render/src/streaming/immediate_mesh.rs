@@ -393,9 +393,7 @@ impl Streaming {
                 self.sequence += 1;
                 self.compile_started.insert((x, sy, z), self.sequence);
                 self.deferral.keep(x, sy, z);
-                let has_solid = !mesh.solid.is_empty() || !mesh.packed.is_empty();
-                self.greedy
-                    .record_mesh((x, sy, z), &mesh.greedy_report, has_solid);
+                self.greedy.record((x, sy, z), &mesh.greedy_report);
                 self.meshed_total += 1;
                 uploads.push(((x, sy, z), mesh));
             },

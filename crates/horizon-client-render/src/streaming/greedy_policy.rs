@@ -11,8 +11,8 @@ use horizon_core::chunk_alias::LevelAlias;
 
 use crate::fast_hash::FxHashMap;
 use crate::mesher::greedy_policy::{
-    DirYield, GreedyPlan, GreedyReport, GreedyView, SectionView, adaptive_enabled, net_benefit,
-    predict, section_view_aliased,
+    GreedyPlan, GreedyReport, GreedyView, SectionView, adaptive_enabled, net_benefit, predict,
+    section_view_aliased,
 };
 use crate::world::World;
 
@@ -31,14 +31,25 @@ pub(super) const DWELL: Duration = Duration::from_millis(400);
 /// Minimum interval between `log::debug!` summaries emitted by [`GreedyGovernor::requeue`].
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Hard upper bound on policy-triggered remeshes queued in a single frame.
-const MAX_REQUEUE_PER_FRAME: usize = 8;
+/// Target policy-triggered remesh rate (sections/second), equivalent to 8/frame at 60 fps and
+/// 2/frame at 240 fps so higher frame rates do not multiply remesh work.
+const TARGET_REQUEUE_PER_SEC: u64 = 480;
+
+/// Maximum sections admitted in a single update after a slow frame or hitch.
+const MAX_REQUEUE_BURST: usize = 8;
 
 /// Upload backlog above which policy remeshes pause so real terrain uploads catch up.
 const UPLOAD_BACKLOG_LIMIT: usize = 64;
 
-/// Worker time budget (nanoseconds per worker) reserved for policy remeshes per frame (2 ms).
-const REQUEUE_TIME_BUDGET_NS: u64 = 2_000_000;
+/// Denominator of elapsed wall time per worker reserved for policy remeshes (`1/8` = 12.5%,
+/// matching 2 ms per 16 ms frame at 60 fps and 0.5 ms per 4 ms frame at 240 fps).
+const REQUEUE_TIME_SHARE_DEN: u64 = 8;
+
+/// Default step used on the very first budget tick when no prior timestamp exists (60 Hz).
+const DEFAULT_BUDGET_STEP: Duration = Duration::from_micros(16_667);
+
+/// Upper clamp on elapsed time fed into a single budget tick so stalls do not cause a burst.
+const MAX_BUDGET_STEP: Duration = Duration::from_millis(50);
 
 /// Whether positive `a` and `b` lie within `num / den` of each other (`den / num <= a / b <= num / den`).
 fn within_ratio(a: f32, b: f32, num: f32, den: f32) -> bool {
@@ -62,8 +73,11 @@ pub struct GreedyGovernor {
     pub(super) entries: FxHashMap<(i32, i32, i32), Entry>,
     pub(super) scan: Vec<(i32, i32, i32)>,
     cursor: usize,
-    /// Bounded nanosecond carry-over so jobs slower than the per-frame budget still make paced
-    /// progress instead of stalling at zero every frame.
+    last_budget_at: Option<Instant>,
+    /// Fractional section credit in thousandths of a section, capped at `MAX_REQUEUE_BURST * 1000`.
+    section_credit_milli: u64,
+    /// Bounded nanosecond carry-over so jobs slower than the per-step time share still make paced
+    /// progress instead of stalling at zero.
     time_credit_ns: u64,
     last_log: Option<Instant>,
     logged_requeues: usize,
@@ -78,8 +92,15 @@ impl GreedyGovernor {
         self.entries.clear();
         self.scan.clear();
         self.cursor = 0;
+        self.last_budget_at = None;
+        self.section_credit_milli = 0;
         self.time_credit_ns = 0;
         self.logged_requeues = 0;
+    }
+
+    /// Whether a frame or initial spawn view has been supplied.
+    pub fn has_view(&self) -> bool {
+        self.view.is_some()
     }
 
     /// Update the frame view. Non-focal fields (`eye`, filtering, anisotropy, texel density, MSAA)
@@ -165,31 +186,6 @@ impl GreedyGovernor {
     /// deferred, or resolves inline as all-air).
     pub fn forget(&mut self, key: (i32, i32, i32)) {
         self.entries.remove(&key);
-    }
-
-    /// Record a finished near section mesh. While `view` is still `None` during load-screen
-    /// meshing, `Legacy` skips yield reporting so non-empty sections are recorded with a
-    /// placeholder all-directions mask and paced through [`Self::requeue`] once a view arrives.
-    pub fn record_mesh(&mut self, key: (i32, i32, i32), report: &GreedyReport, has_solid: bool) {
-        self.record_mesh_when(Self::policy_enabled(), key, report, has_solid);
-    }
-
-    pub(crate) fn record_mesh_when(
-        &mut self,
-        enabled: bool,
-        key: (i32, i32, i32),
-        report: &GreedyReport,
-        has_solid: bool,
-    ) {
-        if enabled && self.view.is_none() && !report.has_yield() && has_solid {
-            let pre_view = GreedyReport {
-                dirs: [DirYield::default(); 6],
-                committed: 0x3F,
-            };
-            self.record_when(true, key, &pre_view);
-            return;
-        }
-        self.record_when(enabled, key, report);
     }
 
     /// Record a finished near section's greedy yield, or remove it if it has no mergeable faces
@@ -371,44 +367,81 @@ impl GreedyGovernor {
         dirtied
     }
 
-    /// Per-frame policy remesh budget from current worker admission room, upload backlog, worker
-    /// count, and EWMA mesh job duration. When a single job's EWMA exceeds the per-frame time
-    /// budget (`2 ms * workers`), bounded nanosecond credit carries across frames so remeshing
-    /// still makes paced progress instead of stalling at zero.
+    /// Elapsed-time policy remesh budget from current worker admission room, upload backlog,
+    /// worker count, EWMA mesh job duration, and elapsed time since the previous tick.
+    ///
+    /// Both the section rate (`480/s`, i.e. 8/frame at 60 fps and 2/frame at 240 fps) and the
+    /// worker time share (`1/8` of elapsed wall time per worker) scale with `dt` so higher frame
+    /// rates do not multiply remesh work, while bounded carry-over credits let slow jobs and fast
+    /// frames make smooth progress without stalling at zero or bursting after stalls.
     pub(super) fn requeue_budget_with(
         &mut self,
         room: usize,
         upload_backlog: usize,
         workers: usize,
         ewma_mesh_nanos: Option<u64>,
+        dt: Duration,
     ) -> usize {
         if room == 0 || upload_backlog > UPLOAD_BACKLOG_LIMIT {
+            self.section_credit_milli = 0;
             self.time_credit_ns = 0;
             return 0;
         }
+        let dt_ns = dt.min(MAX_BUDGET_STEP).as_nanos() as u64;
+        if dt_ns == 0 {
+            return 0;
+        }
         let by_room = (room / 8).max(1);
-        let by_time = match ewma_mesh_nanos.filter(|&cost| cost > 0) {
-            None => {
-                self.time_credit_ns = 0;
-                MAX_REQUEUE_PER_FRAME
-            }
+
+        let added_milli = dt_ns.saturating_mul(TARGET_REQUEUE_PER_SEC) / 1_000_000;
+        let avail_milli = self.section_credit_milli.saturating_add(added_milli);
+        let unclamped_rate = (avail_milli / 1000) as usize;
+
+        let workers_u64 = workers.max(1) as u64;
+        let (unclamped_time, avail_ns) = match ewma_mesh_nanos.filter(|&cost| cost > 0) {
+            None => (MAX_REQUEUE_BURST, 0u64),
             Some(cost) => {
-                let budget_ns = REQUEUE_TIME_BUDGET_NS.saturating_mul(workers.max(1) as u64);
-                if budget_ns >= cost {
-                    self.time_credit_ns = 0;
-                    (budget_ns / cost).min(MAX_REQUEUE_PER_FRAME as u64) as usize
-                } else {
-                    self.time_credit_ns = self.time_credit_ns.saturating_add(budget_ns);
-                    if self.time_credit_ns >= cost {
-                        self.time_credit_ns = (self.time_credit_ns - cost).min(budget_ns);
-                        1
-                    } else {
-                        0
-                    }
-                }
+                let added_ns = (dt_ns / REQUEUE_TIME_SHARE_DEN).saturating_mul(workers_u64);
+                let avail_ns = self.time_credit_ns.saturating_add(added_ns);
+                ((avail_ns / cost) as usize, avail_ns)
             }
         };
-        MAX_REQUEUE_PER_FRAME.min(by_room).min(by_time)
+
+        let admitted = MAX_REQUEUE_BURST
+            .min(by_room)
+            .min(unclamped_rate)
+            .min(unclamped_time);
+
+        self.section_credit_milli = if admitted < unclamped_rate {
+            0
+        } else {
+            avail_milli.saturating_sub((admitted as u64) * 1000)
+        };
+        self.time_credit_ns = match ewma_mesh_nanos.filter(|&cost| cost > 0) {
+            Some(cost) if admitted == unclamped_time => {
+                avail_ns.saturating_sub((admitted as u64).saturating_mul(cost))
+            }
+            _ => 0,
+        };
+        admitted
+    }
+
+    /// Compute elapsed time since the previous budget tick and return this tick's remesh budget.
+    pub(super) fn requeue_budget_at(
+        &mut self,
+        room: usize,
+        upload_backlog: usize,
+        workers: usize,
+        ewma_mesh_nanos: Option<u64>,
+        now: Instant,
+    ) -> usize {
+        let dt = self
+            .last_budget_at
+            .replace(now)
+            .map_or(DEFAULT_BUDGET_STEP, |prev| {
+                now.saturating_duration_since(prev)
+            });
+        self.requeue_budget_with(room, upload_backlog, workers, ewma_mesh_nanos, dt)
     }
 }
 
@@ -458,9 +491,10 @@ impl Streaming {
         room: usize,
         upload_backlog: usize,
         workers: usize,
+        now: Instant,
     ) -> usize {
         self.greedy
-            .requeue_budget_with(room, upload_backlog, workers, job_stats::ewma_nanos(5))
+            .requeue_budget_at(room, upload_backlog, workers, job_stats::ewma_nanos(5), now)
     }
 
     pub(super) fn assign_greedy_plans(&self, batch: &mut [Queued], min_y: i32) {

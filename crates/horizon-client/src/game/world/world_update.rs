@@ -558,6 +558,7 @@ impl Game<'_> {
         }
         // Before the first frame too: most of the view is meshed behind the loading screen.
         self.streaming.defer_hidden(self.cave_culling_decides());
+        self.seed_greedy_view_if_unset();
         let areas = self.streaming.extra.len();
         // Only this level's waiting chunks load here; another level's stay
         // queued for their own update, instead of being drained (and lost

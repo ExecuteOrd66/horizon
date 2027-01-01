@@ -4,8 +4,8 @@
 //! byte for byte, over real terrain.
 //!
 //!     cargo run --release -p horizon-client-lib --example meshing_world_bench -- \
-//!         RESOURCES REGION_DIR [--variant default|pack|looks|ao|hollow|hidden|flat|greedy|all]
-//!         [--repeats N] [--area NAME:CX,CZ,R]... [--states] [--hashes FILE]
+//!         RESOURCES REGION_DIR [--variant default|pack|looks|ao|hollow|hidden|flat|greedy|greedy-flat|adaptive|all]
+//!         [--focal PX] [--aniso N] [--repeats N] [--area NAME:CX,CZ,R]... [--states] [--hashes FILE]
 //!
 //! Only columns with all eight neighbours saved are meshed. `--states` adds a
 //! synthetic level holding every block state, so every model is compared.
@@ -167,6 +167,21 @@ fn main() -> Result<(), Error> {
     }
     println!("{} columns loaded, {} meshed", chunks.len(), keys.len());
 
+    let focal_px: f32 = values("--focal")
+        .first()
+        .map_or(Ok(1542.0), |v| v.parse())?;
+    let max_aniso: u8 = values("--aniso").first().map_or(Ok(8), |v| v.parse())?;
+    let center_x = keys.iter().map(|&(x, _)| f64::from(x)).sum::<f64>() / keys.len() as f64;
+    let center_z = keys.iter().map(|&(_, z)| f64::from(z)).sum::<f64>() / keys.len() as f64;
+    let adaptive_view = mesher::greedy_policy::GreedyView {
+        eye: glam::DVec3::new(center_x * 16.0 + 8.0, 88.0, center_z * 16.0 + 8.0),
+        focal_px,
+        filtering: 2,
+        max_aniso,
+        sprite_texels: 16,
+        msaa: false,
+    };
+
     let variants: &[&str] = if variant == "all" {
         &[
             "default", "pack", "looks", "ao", "hollow", "hidden", "flat", "greedy",
@@ -177,7 +192,8 @@ fn main() -> Result<(), Error> {
     mesher::packed::pack_quads(true);
     mesher::narrow::narrow_quads(true);
     for &variant in variants {
-        mesher::set_greedy_meshing(variant == "greedy");
+        let flat_greedy = matches!(variant, "greedy-flat" | "adaptive");
+        mesher::set_greedy_meshing(matches!(variant, "greedy" | "greedy-flat" | "adaptive"));
         let mut mesher = Mesher {
             nether_shading: false,
             shader_pack_lighting: variant == "pack",
@@ -190,8 +206,8 @@ fn main() -> Result<(), Error> {
             biomes: &biomes,
             visibility: visibility.clone(),
             zoom: BiomeZoom::new(0),
-            blend_radius: 2,
-            smooth_lighting: variant != "flat",
+            blend_radius: if flat_greedy { 0 } else { 2 },
+            smooth_lighting: variant != "flat" && !flat_greedy,
             cutout_leaves: variant != "flat",
             opaque_ice: variant == "flat",
             translucent_layers: &[],
@@ -208,6 +224,8 @@ fn main() -> Result<(), Error> {
         let mut recycled = SectionMesh::default();
         let mut sums: BTreeMap<String, Sum> = BTreeMap::new();
         let mut overall = 0xcbf2_9ce4_8422_2325u64;
+        let mut narrow_sections = 0usize;
+        let mut packed_slots = 0usize;
         let mut hashes = match values("--hashes").first() {
             Some(path) => Some(std::io::BufWriter::new(std::fs::File::create(format!(
                 "{path}.{variant}"
@@ -230,6 +248,17 @@ fn main() -> Result<(), Error> {
                     let t = Instant::now();
                     let mut mesh = mesher.mesh_reusing(&region, sy, recycled, &mut scratch);
                     let meshed = t.elapsed();
+                    if variant == "adaptive" {
+                        let sv = mesher::greedy_policy::section_view(
+                            &adaptive_view,
+                            (x, sy, z),
+                            center.min_y(),
+                        );
+                        mesh.set_greedy_plan(mesher::greedy_policy::GreedyPlan::Adaptive {
+                            view: sv,
+                            prev: 0,
+                        });
+                    }
                     let t = Instant::now();
                     mesh.sort_solid();
                     let sorted = t.elapsed();
@@ -254,6 +283,10 @@ fn main() -> Result<(), Error> {
                     sum.mesh += meshed;
                     sum.sort += sorted;
                     if repeat == 0 {
+                        if mesh.narrow {
+                            narrow_sections += 1;
+                        }
+                        packed_slots += mesh.packed.len();
                         let hash = hash_mesh(&mesh);
                         fnv(&mut overall, &hash.to_le_bytes());
                         if let Some(out) = &mut hashes {
@@ -293,6 +326,12 @@ fn main() -> Result<(), Error> {
                 us / s.sections as f64,
                 us / (s.sections - s.empty).max(1) as f64,
                 s.in_empty.as_secs_f64() * 1e3 / repeats as f64,
+            );
+        }
+        if matches!(variant, "greedy" | "greedy-flat" | "adaptive") {
+            println!(
+                "packed: {narrow_sections} narrow sections, {:.1} KiB ({packed_slots} slots)",
+                (packed_slots * 24) as f64 / 1024.0,
             );
         }
     }

@@ -273,9 +273,7 @@ impl Streaming {
                         if mesh.merge {
                             self.greedy.forget((x, sy, z));
                         } else {
-                            let has_solid = !mesh.solid.is_empty() || !mesh.packed.is_empty();
-                            self.greedy
-                                .record_mesh((x, sy, z), &mesh.greedy_report, has_solid);
+                            self.greedy.record((x, sy, z), &mesh.greedy_report);
                         }
                     } else {
                         self.greedy.forget((x, sy, z));
@@ -872,7 +870,7 @@ impl Streaming {
             let fit = budget * workers as u64 / cost;
             room = room.max(fit.min(REFILL_LIMIT as u64) as usize);
         }
-        let greedy_budget = self.greedy_requeue_budget(room, self.upload_backlog, workers);
+        let greedy_budget = self.greedy_requeue_budget(room, self.upload_backlog, workers, now);
         self.greedy.requeue(
             world,
             world.layout().min_y(),
